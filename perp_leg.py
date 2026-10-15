@@ -223,9 +223,17 @@ class PerpLeg:
         mid all move between ticks, so a tick that traded nothing says nothing
         about the next one."""
         max_step = None if max_step_usd is None else to_decimal(max_step_usd)
-        if max_step is not None and max_step <= 0:
+        # is_finite() first, and not merged into the comparison: Decimal("NaN")
+        # <= 0 raises InvalidOperation rather than answering, and
+        # Decimal("Infinity") answers False -- so an infinite cap would pass,
+        # make max_step_btc infinite, clamp nothing, and send the whole gap as
+        # one order while the operator believed it was bounded. A cap *below*
+        # min_trade_usd is not rejected: it clamps to dust and reports
+        # clamped_by="max_step", which names the knob to change.
+        if max_step is not None and (not max_step.is_finite() or max_step <= 0):
             raise ValueError(
-                f"max_step_usd must be positive, or None for unlimited; got {max_step}"
+                "max_step_usd must be positive and finite, or None for "
+                f"unlimited; got {max_step}"
             )
         target = to_decimal(target_btc)
         if target < 0:

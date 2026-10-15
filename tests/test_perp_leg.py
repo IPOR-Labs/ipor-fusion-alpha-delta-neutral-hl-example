@@ -202,6 +202,18 @@ def test_clamp_that_starves_the_step_reports_the_clamp_not_dust() -> None:
     assert venue.orders == []
 
 
+@pytest.mark.parametrize("max_step", [Decimal("Infinity"), Decimal("NaN")])
+def test_step_towards_rejects_a_cap_that_cannot_bound(max_step: Decimal) -> None:
+    # Infinity clamps nothing and sends the whole gap; NaN answers False to
+    # every comparison rather than raising where the caller would see it. Both
+    # look like a bounded step to the caller. The target is incidental -- the
+    # cap is validated before it is even parsed.
+    venue = StubVenue(position=None)
+    with pytest.raises(ValueError, match="positive and finite"):
+        _leg(venue).step_towards(Decimal("0.001"), max_step_usd=max_step)
+    assert venue.orders == []
+
+
 # fills and failures
 
 

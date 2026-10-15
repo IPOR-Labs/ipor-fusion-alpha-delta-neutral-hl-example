@@ -104,7 +104,7 @@ changing how the bot trades spot.
   universal swapper fuse, routed via WHYPE (`SpotLegConfig.increase_path`,
   `decrease_path`; built with `dex.encode_path`).
 - Limits on one step, reported in `StepReport.clamped_by`:
-  - `max_step_usd` (None: the whole gap);
+  - `max_step_usd`: positive and finite, or None for the whole gap;
   - an increase spends at most the USDC the vault holds;
   - no trade below `SpotLegConfig.min_trade_usd` (dust).
 - Slippage: a `SlippageGuard` gives the minimum output of each swap; inject
@@ -128,7 +128,7 @@ When changing how the bot hedges.
   above it to shrink it; buys are `reduce_only`). Price and size are
   rounded onto the exchange grid.
 - Limits on one step, reported in `PerpStepReport.clamped_by`:
-  - `max_step_usd` (None: the whole gap);
+  - `max_step_usd`: positive and finite, or None for the whole gap;
   - no order below `PerpLegConfig.min_trade_usd` (dust). Hyper Core
     rejects orders under about $10 notional anyway.
 - Order errors are reported, not raised: `PerpStepReport.error`, with

@@ -241,10 +241,19 @@ class SpotLeg:
         cap and pass it to both legs: the perp leg's is `Decimal`, money being
         exact at the Hyper Core boundary. Everything below goes through
         `Fraction`, which takes either without loss."""
-        if max_step_usd is not None and max_step_usd <= 0:
+        # isfinite() first: a NaN Decimal raises InvalidOperation on the
+        # comparison rather than answering it, and an infinite cap answers False
+        # and then clamps nothing -- the whole gap would go out as one swap while
+        # the operator believed it was bounded. math.isfinite takes Decimal and
+        # float alike, which this argument accepts both of. A cap *below*
+        # min_trade_usd is not rejected: it clamps to dust and reports
+        # clamped_by="max_step", which names the knob to change.
+        if max_step_usd is not None and (
+            not math.isfinite(max_step_usd) or max_step_usd <= 0
+        ):
             raise ValueError(
-                "max_step_usd must be positive, or None for unlimited; got "
-                f"{max_step_usd}"
+                "max_step_usd must be positive and finite, or None for "
+                f"unlimited; got {max_step_usd}"
             )
         if int(target_ubtc) < 0:
             raise ValueError(f"target_ubtc must be non-negative; got {target_ubtc}")
