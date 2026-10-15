@@ -5,6 +5,9 @@ executes against. The fork tracks HEAD, so a hardcoded BTC price would drift
 out of every tolerance within days, and a feed disagreeing with the pools
 would make the vault's on-chain 1% value cap fire on healthy swaps.
 
+`UniswapV3Router.exact_input` wraps `dex`'s `exactInput` calldata builder in a
+`Call` for tests that use `.calldata`.
+
 Test-only — never import outside ``tests/``.
 """
 
@@ -17,6 +20,8 @@ from ipor_fusion.core.context import Web3Context
 from ipor_fusion.core.contract import Call, ContractWrapper
 from web3 import Web3
 
+import dex
+
 ZERO_ADDRESS = Web3.to_checksum_address("0x" + "00" * 20)
 
 # slot0() packs price, tick and observation/protocol-fee bookkeeping.
@@ -24,6 +29,8 @@ _SLOT0_TYPES = ["uint160", "int24", "uint16", "uint16", "uint16", "uint8", "bool
 
 
 class UniswapV3Factory(ContractWrapper):
+    """Reads the V3 factory -- resolves a pool from its token pair and fee tier."""
+
     def get_pool(
         self, token_a: ChecksumAddress, token_b: ChecksumAddress, fee: int
     ) -> Call[ChecksumAddress]:
@@ -38,6 +45,8 @@ class UniswapV3Factory(ContractWrapper):
 
 
 class UniswapV3Pool(ContractWrapper):
+    """Reads a single V3 pool -- its `token0` and packed `slot0` price."""
+
     def token0(self) -> Call[ChecksumAddress]:
         return self._view(
             "token0()", output_types=["address"], decoder=Web3.to_checksum_address
@@ -62,27 +71,20 @@ class UniswapV3Router(ContractWrapper):
         amount_in: int,
         amount_out_minimum: int,
     ) -> Call[None]:
-        return self._write(
-            "exactInput((bytes,address,uint256,uint256,uint256))",
-            (path, recipient, deadline, amount_in, amount_out_minimum),
+        """`exactInput` as a `Call`, so tests can read its `.calldata`."""
+        # Wrap dex's calldata builder (one encoding source of truth) in the
+        # `Call`-returning signature the test relies on for `.calldata`. Built
+        # directly rather than via `_write` on purpose -- `_write` would
+        # re-encode from a signature and duplicate dex's builder. This borrows
+        # the SDK-internal `Call(to, data, ctx)` shape, so an SDK refactor of it
+        # breaks here loudly at test time.
+        return Call(
+            to=self._address,
+            data=dex.exact_input_calldata(
+                path, recipient, deadline, amount_in, amount_out_minimum
+            ),
+            ctx=self._ctx,
         )
-
-
-def encode_path(tokens: list[ChecksumAddress], fees: list[int]) -> bytes:
-    """Uniswap V3 multi-hop path: token(20) | fee(3) | token(20) | ... .
-
-    `fees[i]` is the pool between `tokens[i]` and `tokens[i+1]`.
-    """
-    if len(tokens) != len(fees) + 1:
-        raise ValueError(
-            f"{len(tokens)} tokens need {len(tokens) - 1} fees (one per hop), "
-            f"got {len(fees)}"
-        )
-    parts = [bytes.fromhex(tokens[0].removeprefix("0x"))]
-    for fee, token in zip(fees, tokens[1:]):
-        parts.append(fee.to_bytes(3, "big"))
-        parts.append(bytes.fromhex(token.removeprefix("0x")))
-    return b"".join(parts)
 
 
 def spot_price(

@@ -8,6 +8,8 @@ How to change and extend the alpha bot. To set it up and run it, read
 - [Checks](#checks) – formatter, linter, type checker. Before every commit.
 - [Running the tests](#running-the-tests) – the HyperEVM fork, Docker,
   `FORK_PROVIDER_URL`. Before every commit.
+- [The spot leg](#the-spot-leg) – `spot_leg.py`: how the vault's UBTC
+  holding moves towards a target. When changing how the bot trades spot.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
   a local `ipor-fusion.py` checkout. When the bot needs SDK features not on
   PyPI yet.
@@ -71,6 +73,29 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
     owned by root.
 - Test-only code (impersonation, cheat RPCs) lives in `tests/`. Ruff forbids
   importing it from anywhere else (rule `TID251`).
+
+## The spot leg
+
+`spot_leg.py`: how the vault's UBTC holding moves towards a target. When
+changing how the bot trades spot.
+
+- `SpotLeg.step_towards(target_ubtc, max_step_usd)`: at most one swap
+  towards the target, then a `StepReport`. Call it every tick until its
+  `direction` is `"none"`. Each call re-reads the chain, so a missed or
+  repeated call is corrected by the next one.
+- Position: the vault's UBTC balance (`SpotLeg.read_position_ubtc`). UBTC is
+  held unlent.
+- Increase: USDC → UBTC. Decrease: UBTC → USDC. Both through the vault's
+  universal swapper fuse, routed via WHYPE (`SpotLegConfig.increase_path`,
+  `decrease_path`; built with `dex.encode_path`).
+- Limits on one step, reported in `StepReport.clamped_by`:
+  - `max_step_usd` (None: the whole gap);
+  - an increase spends at most the USDC the vault holds;
+  - no trade below `SpotLegConfig.min_trade_usd` (dust).
+- Slippage: a `SlippageGuard` gives the minimum output of each swap; inject
+  your own. `OnChainCapOnlyGuard` returns 0, so the vault's on-chain
+  slippage cap (a swapper-fuse substrate) is the only floor.
+- Not called by the alpha bot yet: a tick only logs.
 
 ## Working against an unreleased SDK
 

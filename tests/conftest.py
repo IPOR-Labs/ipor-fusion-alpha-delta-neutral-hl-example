@@ -17,6 +17,8 @@ from ipor_fusion.core.context import Web3Context
 from ipor_fusion.core.fusion_factory import FusionFactory, FusionInstance
 from ipor_fusion.types import Amount, MarketId, Period
 
+from dex import encode_path
+from spot_leg import OnChainCapOnlyGuard, SpotLeg, SpotLegConfig
 from tests import hyperevm, price_feed, univ3
 from tests.anvil import AnvilForkContainer, pinned_fork_block
 from tests.constants import TEST_PRIVATE_KEY, TEST_WALLET
@@ -30,6 +32,22 @@ ERC20_MARKET = MarketId(IporFusionMarkets.ERC20_VAULT_BALANCE)
 NO_DELAY = Period(0)
 
 DEPOSIT_USDC = Amount(100_000 * 10**hyperevm.USDC_DECIMALS)
+
+# Small so the dust-floor tests still exercise real swaps; production
+# (main.py) sets SpotLegConfig.min_trade_usd from env instead.
+# TODO: when main.py builds SpotLegConfig, add min_trade_usd (and the other
+# config fields) to .env.example -- none of them exist there yet.
+MIN_TRADE_USD = 1.0
+
+GAS_CEILING = 1_600_000  # HyperEVM small blocks cap near 2M; margin to react
+
+
+def assert_gas_ok(gas_used: int | None) -> None:
+    """A sent batch (gas_used not None) must stay under the small-block ceiling."""
+    if gas_used is not None:
+        assert gas_used < GAS_CEILING, (
+            f"batch used {gas_used} gas, near the ~2M small-block cap"
+        )
 
 
 def _plain_substrate(address: str) -> bytes:
@@ -158,6 +176,12 @@ def sandbox(anvil: AnvilForkContainer, alpha_ctx: Web3Context) -> Sandbox:
             UniversalTokenSwapperSubstrates.token(hyperevm.USDC),
             UniversalTokenSwapperSubstrates.token(hyperevm.UBTC),
             UniversalTokenSwapperSubstrates.target(hyperevm.USDC),
+            # UBTC as a target too: the fuse validates every *targets[i]*
+            # entry against Target substrates specifically (not Token), and
+            # a decrease (UBTC -> USDC) batch's first call is
+            # UBTC.approve(router, amount) -- so UBTC must be granted here,
+            # not just as a swap Token.
+            UniversalTokenSwapperSubstrates.target(hyperevm.UBTC),
             UniversalTokenSwapperSubstrates.target(hyperevm.PROJECTX_ROUTER),
             UniversalTokenSwapperSubstrates.slippage(hyperevm.SLIPPAGE_WAD),
         ],
@@ -205,6 +229,37 @@ def funded_sandbox(anvil: AnvilForkContainer, sandbox: Sandbox) -> Sandbox:
     sandbox.usdc.approve(sandbox.instance.plasma_vault, DEPOSIT_USDC).send()
     sandbox.vault.deposit(DEPOSIT_USDC, TEST_WALLET).send()
     return sandbox
+
+
+@pytest.fixture
+def spot_leg(alpha_ctx: Web3Context, funded_sandbox: Sandbox) -> SpotLeg:
+    """SpotLeg wired over the funded sandbox vault. Config sourced from
+    tests/hyperevm.py; production (main.py) populates the same fields from
+    env instead."""
+    config = SpotLegConfig(
+        usdc=hyperevm.USDC,
+        ubtc=hyperevm.UBTC,
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+        swapper_fuse=hyperevm.SWAPPER_FUSE,
+        router=hyperevm.PROJECTX_ROUTER,
+        increase_path=encode_path(
+            [hyperevm.USDC, hyperevm.WHYPE, hyperevm.UBTC],
+            [hyperevm.FEE_USDC_WHYPE, hyperevm.FEE_WHYPE_UBTC],
+        ),
+        decrease_path=encode_path(
+            [hyperevm.UBTC, hyperevm.WHYPE, hyperevm.USDC],
+            [hyperevm.FEE_WHYPE_UBTC, hyperevm.FEE_USDC_WHYPE],
+        ),
+        min_trade_usd=MIN_TRADE_USD,
+    )
+    return SpotLeg(
+        vault=funded_sandbox.vault,
+        ctx=alpha_ctx,
+        price_manager=funded_sandbox.price_manager,
+        guard=OnChainCapOnlyGuard(),
+        config=config,
+    )
 
 
 @pytest.fixture

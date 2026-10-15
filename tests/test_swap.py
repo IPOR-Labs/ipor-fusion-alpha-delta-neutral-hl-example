@@ -11,8 +11,9 @@ from ipor_fusion import (
     Web3Context,
 )
 
-from tests import hyperevm, swapper_fuse, univ3
-from tests.conftest import Sandbox, latest_timestamp, usdc_per_ubtc
+from dex import encode_path, read_executor
+from tests import hyperevm, univ3
+from tests.conftest import Sandbox, assert_gas_ok, latest_timestamp, usdc_per_ubtc
 
 AMOUNT_IN = Amount(10_000 * 10**hyperevm.USDC_DECIMALS)
 DEADLINE_BUFFER_SECONDS = 1200
@@ -23,10 +24,6 @@ DEADLINE_BUFFER_SECONDS = 1200
 # does not exercise it firing -- a negative test for that is deferred. This
 # proves the path end-to-end, not the cap.
 MIN_AMOUNT_OUT = Amount(0)
-
-# Fork runs at 30M gas; HyperEVM small blocks cap near 2M. Ceiling set below
-# 2M so a regression is caught with room to react.
-GAS_CEILING = 1_600_000
 
 # Realized fill vs the pool mid price. A swap always pays fee + impact, so it
 # fills a little under mid (measured ~0.4% at this size); the band is wide
@@ -40,8 +37,8 @@ def test_swap_usdc_to_ubtc(funded_sandbox: Sandbox, alpha_ctx: Web3Context):
     vault = funded_sandbox.vault
     vault_address = funded_sandbox.instance.plasma_vault
 
-    executor = swapper_fuse.read_executor(alpha_ctx, hyperevm.SWAPPER_FUSE)
-    path = univ3.encode_path(
+    executor = read_executor(alpha_ctx, hyperevm.SWAPPER_FUSE)
+    path = encode_path(
         [hyperevm.USDC, hyperevm.WHYPE, hyperevm.UBTC],
         [hyperevm.FEE_USDC_WHYPE, hyperevm.FEE_WHYPE_UBTC],
     )
@@ -79,9 +76,7 @@ def test_swap_usdc_to_ubtc(funded_sandbox: Sandbox, alpha_ctx: Web3Context):
     # session-scoped sandbox stays pristine for order-independent reuse.
     receipt = vault.execute([action]).send()
 
-    assert receipt["gasUsed"] < GAS_CEILING, (
-        f"batch used {receipt['gasUsed']} gas, near the ~2M small-block cap"
-    )
+    assert_gas_ok(receipt["gasUsed"])
 
     usdc_after = funded_sandbox.usdc.balance_of(vault_address).call()
     ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call()

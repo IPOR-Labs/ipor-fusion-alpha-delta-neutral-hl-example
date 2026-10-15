@@ -35,6 +35,7 @@ def test_swapper_substrates(sandbox: Sandbox):
         UniversalTokenSwapperSubstrates.token(hyperevm.USDC),
         UniversalTokenSwapperSubstrates.token(hyperevm.UBTC),
         UniversalTokenSwapperSubstrates.target(hyperevm.USDC),
+        UniversalTokenSwapperSubstrates.target(hyperevm.UBTC),
         UniversalTokenSwapperSubstrates.target(hyperevm.PROJECTX_ROUTER),
         UniversalTokenSwapperSubstrates.slippage(hyperevm.SLIPPAGE_WAD),
     }
