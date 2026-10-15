@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 from typing import Literal, Protocol
 
@@ -222,14 +223,24 @@ class SpotLeg:
         return int(timestamp) + DEADLINE_BUFFER_SECONDS
 
     def step_towards(
-        self, target_ubtc: Amount, max_step_usd: float | None = None
+        self, target_ubtc: Amount, max_step_usd: Decimal | float | None = None
     ) -> StepReport:
         """Take at most one bounded swap toward holding `target_ubtc` UBTC.
 
         Swaps USDC->UBTC to increase or UBTC->USDC to decrease, capped at
         `max_step_usd` of the gap (None = the whole gap). Sends nothing when
-        already within the dust floor. Idempotent: safe to call every tick until
-        the returned report's `direction` is "none"."""
+        already within the dust floor.
+
+        The tick loop calls this every tick and never stops calling it:
+        `direction == "none"` means "nothing to do at this target, at this
+        price", not "converged, we are done". The target, the position and the
+        price all move between ticks, so a tick that swapped nothing says
+        nothing about the next one.
+
+        `Decimal` is accepted alongside `float` so the controller can hold one
+        cap and pass it to both legs: the perp leg's is `Decimal`, money being
+        exact at the Hyper Core boundary. Everything below goes through
+        `Fraction`, which takes either without loss."""
         if max_step_usd is not None and max_step_usd <= 0:
             raise ValueError(
                 "max_step_usd must be positive, or None for unlimited; got "

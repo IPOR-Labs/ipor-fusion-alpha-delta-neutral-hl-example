@@ -92,9 +92,12 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
 changing how the bot trades spot.
 
 - `SpotLeg.step_towards(target_ubtc, max_step_usd)`: at most one swap
-  towards the target, then a `StepReport`. Call it every tick until its
-  `direction` is `"none"`. Each call re-reads the chain, so a missed or
-  repeated call is corrected by the next one.
+  towards the target, then a `StepReport`. Call it every tick, without end:
+  `direction == "none"` means nothing to do at this target and price, not
+  done. Each call re-reads the chain, so a missed or repeated call is
+  corrected by the next one.
+- `max_step_usd` takes `Decimal` or `float`, so one cap can serve both
+  legs (the perp leg's is `Decimal`).
 - Position: the vault's UBTC balance (`SpotLeg.read_position_ubtc`). UBTC is
   held unlent.
 - Increase: USDC → UBTC. Decrease: UBTC → USDC. Both through the vault's
