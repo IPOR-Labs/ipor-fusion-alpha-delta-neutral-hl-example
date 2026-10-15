@@ -1,0 +1,162 @@
+"""Reusable `CoreVenue` stubs for offline branch tests.
+
+Canned reads and recorded writes -- no book, no state that moves between calls.
+Anything that needs the venue to *react* belongs in `test_core_venue_mainnet.py`
+against the real exchange: a stateful Core fake is a plausible-but-wrong venue,
+which is the failure mode the test conventions exist to avoid.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+
+from core_venue import Fill, VenuePerpPosition, require_positive
+from hl_precision import normalize_px, normalize_sz
+
+BTC_SZ_DECIMALS = 5
+
+# The account a StubVenue writes on, and so the address a PerpLeg config must
+# carry to construct against it.
+MASTER_ADDRESS = "0x" + "ab" * 20
+
+
+def short_position(
+    size: str,
+    coin: str = "BTC",
+    entry_px: Decimal = Decimal("97000"),
+    margin_used: Decimal = Decimal("100"),
+    position_value: Decimal = Decimal("970"),
+    liquidation_px: Decimal | None = Decimal("120000"),
+) -> VenuePerpPosition:
+    """A short of `size` (a positive magnitude; the sign is applied here)."""
+    return VenuePerpPosition(
+        coin=coin,
+        szi=-Decimal(size),
+        entry_px=entry_px,
+        margin_used=margin_used,
+        position_value=position_value,
+        liquidation_px=liquidation_px,
+    )
+
+
+@dataclass(frozen=True)
+class SentOrder:
+    """What `StubVenue.order` was asked to send."""
+
+    coin: str
+    is_buy: bool
+    size: Decimal
+    limit_px: Decimal
+    reduce_only: bool
+
+
+@dataclass(frozen=True)
+class ReadCall:
+    """Which account and coin a read was issued for.
+
+    Recorded because the stub answers every read the same way: without this,
+    a leg that read the wrong account -- or hardcoded a coin -- would satisfy
+    every assertion about the order it then sent."""
+
+    method: str
+    address: str | None  # None for reads that take no account
+    coin: str | None  # None for reads that take no coin
+
+
+class StubVenue:
+    """A `CoreVenue` answering with fixed values and recording every write.
+
+    `order` returns `fill` when one is given, otherwise a full fill at the limit
+    price, so a test that cares only about *what was sent* need not describe a
+    response. `order_raises`, when set, is raised instead -- the uncertain-send
+    branch.
+
+    `order` enforces the size and price grids before recording, as the venue
+    and the real wrapper do: a stub that accepted an off-grid order would let
+    every rounding regression through as a plausible-looking order, which is
+    the one thing a test against a fake cannot afford to miss."""
+
+    def __init__(
+        self,
+        mid: Decimal = Decimal("100000"),
+        position: VenuePerpPosition | None = None,
+        account_value: Decimal = Decimal("1000"),
+        sz_decimals: int = BTC_SZ_DECIMALS,
+        fill: Fill | None = None,
+        order_raises: Exception | None = None,
+        account_address: str = MASTER_ADDRESS,
+    ) -> None:
+        self._mid = mid
+        self._position = position
+        self._account_value = account_value
+        self._sz_decimals = sz_decimals
+        self._fill = fill
+        self._order_raises = order_raises
+        self._account_address = account_address
+        self.orders: list[SentOrder] = []
+        self.leverages: list[tuple[str, int, bool]] = []
+        self.reads: list[ReadCall] = []
+
+    @property
+    def account_address(self) -> str:
+        return self._account_address
+
+    @property
+    def position_reads(self) -> int:
+        """How many times `venue_position` was called -- the convergent design
+        promises exactly one per `step_towards`."""
+        return sum(1 for read in self.reads if read.method == "venue_position")
+
+    def account_value(self, address: str) -> Decimal:
+        self.reads.append(ReadCall("account_value", address, None))
+        return self._account_value
+
+    def venue_position(self, address: str, coin: str) -> VenuePerpPosition | None:
+        self.reads.append(ReadCall("venue_position", address, coin))
+        return self._position
+
+    def mid(self, coin: str) -> Decimal:
+        self.reads.append(ReadCall("mid", None, coin))
+        return self._mid
+
+    def sz_decimals(self, coin: str) -> int:
+        self.reads.append(ReadCall("sz_decimals", None, coin))
+        return self._sz_decimals
+
+    def set_leverage(self, coin: str, leverage: int, is_cross: bool = True) -> None:
+        self.leverages.append((coin, leverage, is_cross))
+
+    def order(
+        self,
+        coin: str,
+        is_buy: bool,
+        size: Decimal,
+        limit_px: Decimal,
+        reduce_only: bool = False,
+    ) -> Fill:
+        require_positive("order size", size)
+        if normalize_sz(size, self._sz_decimals) != size:
+            raise ValueError(
+                f"order size {size} is off the lot grid "
+                f"(szDecimals={self._sz_decimals})"
+            )
+        if normalize_px(limit_px, self._sz_decimals) != limit_px:
+            raise ValueError(
+                f"limit price {limit_px} is off the price grid "
+                f"(szDecimals={self._sz_decimals})"
+            )
+        self.orders.append(
+            SentOrder(
+                coin=coin,
+                is_buy=is_buy,
+                size=size,
+                limit_px=limit_px,
+                reduce_only=reduce_only,
+            )
+        )
+        if self._order_raises is not None:
+            raise self._order_raises
+        if self._fill is not None:
+            return self._fill
+        return Fill(avg_px=limit_px, size=size, ref_id=1)

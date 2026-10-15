@@ -10,6 +10,8 @@ How to change and extend the alpha bot. To set it up and run it, read
   `FORK_PROVIDER_URL`. Before every commit.
 - [The spot leg](#the-spot-leg) – `spot_leg.py`: how the vault's UBTC
   holding moves towards a target. When changing how the bot trades spot.
+- [The perp leg](#the-perp-leg) – `perp_leg.py`: how the short BTC perp on
+  Hyper Core moves towards a target. When changing how the bot hedges.
 - [The Hyper Core venue](#the-hyper-core-venue) – `core_venue.py`,
   `core_venue_hl.py`, `hl_precision.py`: how the bot talks to the exchange
   the hedge lives on; agent wallets. When changing what the perp leg asks of
@@ -107,6 +109,35 @@ changing how the bot trades spot.
   slippage cap (a swapper-fuse substrate) is the only floor.
 - Not called by the alpha bot yet: a tick only logs.
 
+## The perp leg
+
+`perp_leg.py`: how the short BTC perp on Hyper Core moves towards a target.
+When changing how the bot hedges.
+
+- `PerpLeg.step_towards(target_btc, max_step_usd)`: at most one order
+  towards the target short, then a `PerpStepReport`. Same contract as the
+  spot leg: call it every tick; each call re-reads the venue.
+- Position: the short held on the master account (`PerpLeg.read_short_btc`,
+  a positive size, 0 when flat). A long position raises: this leg only ever
+  holds a short.
+- Orders: immediate-or-cancel, limit price = mid shifted by
+  `PerpLegConfig.perp_slippage_bps` (sell below mid to grow the short, buy
+  above it to shrink it; buys are `reduce_only`). Price and size are
+  rounded onto the exchange grid.
+- Limits on one step, reported in `PerpStepReport.clamped_by`:
+  - `max_step_usd` (None: the whole gap);
+  - no order below `PerpLegConfig.min_trade_usd` (dust). Hyper Core
+    rejects orders under about $10 notional anyway.
+- Order errors are reported, not raised: `PerpStepReport.error`, with
+  `uncertain` true when the outcome is unknown. The caller must log them.
+- At startup, once: `PerpLeg.apply_leverage` checks the account is funded,
+  then sets `PerpLegConfig.leverage`.
+- `PerpLegConfig.address` must be the account the venue writes on (the
+  master, not the agent wallet); the constructor checks it.
+- Integer settings must be `int`: a float leverage signs for the wrong
+  address.
+- Not called by the alpha bot yet.
+
 ## The Hyper Core venue
 
 `core_venue.py`, `core_venue_hl.py`, `hl_precision.py`: how the bot talks
@@ -118,7 +149,8 @@ perp leg asks of it.
   the exchange API.
 - Callers use only the `CoreVenue` protocol: reads (`account_value`,
   `venue_position`, `mid`, `sz_decimals`) and writes (`set_leverage`,
-  `order`). A test stub or the real exchange can stand behind it.
+  `order`). A test stub (`tests/core_stubs.py`) or the real exchange can
+  stand behind it.
 - Money is `Decimal` at this boundary, never `float`.
 - One venue position per (account, coin): `venue_position` returns it as a
   `VenuePerpPosition`, or `None` when flat. "Venue position" vs "slice":
