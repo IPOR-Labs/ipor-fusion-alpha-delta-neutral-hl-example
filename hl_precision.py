@@ -38,7 +38,7 @@ _SPOT_MAX_DECIMALS = 8
 _PRICE_SIG_FIGS = 5
 
 
-def _dec(x: Number) -> Decimal:
+def to_decimal(x: Number) -> Decimal:
     """Coerce to Decimal via str, so a float keeps its printed value rather than
     its binary approximation (`Decimal(0.1) != Decimal("0.1")`)."""
     return x if isinstance(x, Decimal) else Decimal(str(x))
@@ -64,7 +64,7 @@ def normalize_sz(size: Number, sz_decimals: int) -> Decimal:
     that as dust."""
     # size takes no is_spot, so bound by the looser of the two caps (spot's 8).
     _check_sz_decimals(sz_decimals, _SPOT_MAX_DECIMALS)
-    size = _dec(size)
+    size = to_decimal(size)
     if not size.is_finite():
         # NaN/Infinity would otherwise raise decimal.InvalidOperation from
         # quantize, not our clean ValueError.
@@ -92,7 +92,7 @@ def normalize_px(price: Number, sz_decimals: int, is_spot: bool = False) -> Deci
     market."""
     max_total_decimals = _SPOT_MAX_DECIMALS if is_spot else _PERP_MAX_DECIMALS
     _check_sz_decimals(sz_decimals, max_total_decimals)
-    px = _dec(price)
+    px = to_decimal(price)
     if not px.is_finite():
         # Infinity would slip past the checks below (inf > 0, and
         # inf == inf.to_integral_value() takes the integer-exception branch);

@@ -11,8 +11,9 @@ How to change and extend the alpha bot. To set it up and run it, read
 - [The spot leg](#the-spot-leg) – `spot_leg.py`: how the vault's UBTC
   holding moves towards a target. When changing how the bot trades spot.
 - [The Hyper Core venue](#the-hyper-core-venue) – `core_venue.py`,
-  `hl_precision.py`: how the bot talks to the exchange the hedge lives on.
-  When changing what the perp leg asks of it.
+  `core_venue_hl.py`, `hl_precision.py`: how the bot talks to the exchange
+  the hedge lives on; agent wallets. When changing what the perp leg asks of
+  it.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
   a local `ipor-fusion.py` checkout. When the bot needs SDK features not on
   PyPI yet.
@@ -76,6 +77,12 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
     owned by root.
 - Test-only code (impersonation, cheat RPCs) lives in `tests/`. Ruff forbids
   importing it from anywhere else (rule `TID251`).
+- `tests/test_core_venue_mainnet.py`: an order round trip against Hyper Core
+  mainnet, the only check that signing is right. Opt-in: skipped unless
+  `HL_MAINNET_AGENT_KEY` and `HL_MAINNET_MASTER_ADDRESS` are set (optionally
+  `HL_MAINNET_AGENT_ADDRESS`). Use a burner master account: the test refuses
+  a funded one or one holding a position. Its order cannot fill (a bid 10%
+  under mid), so it costs nothing.
 
 ## The spot leg
 
@@ -102,8 +109,9 @@ changing how the bot trades spot.
 
 ## The Hyper Core venue
 
-`core_venue.py`, `hl_precision.py`: how the bot talks to the exchange the
-hedge lives on. When changing what the perp leg asks of it.
+`core_venue.py`, `core_venue_hl.py`, `hl_precision.py`: how the bot talks
+to the exchange the hedge lives on; agent wallets. When changing what the
+perp leg asks of it.
 
 - Hyper Core is Hyperliquid's exchange layer; the BTC perp lives there, not
   on HyperEVM. It has no contracts: every action is signed JSON posted to
@@ -125,6 +133,26 @@ hedge lives on. When changing what the perp leg asks of it.
   - price: at most 5 significant figures and at most
     6 - `sz_decimals` decimals for perps (8 - `sz_decimals` for spot);
     integer prices always pass.
+- `CoreVenueHL` (`core_venue_hl.py`): the implementation, over the official
+  `hyperliquid-python-sdk`. Build it with `CoreVenueHL.from_account(config,
+  wallet, account_address)`.
+- Two accounts on Hyper Core:
+  - the master account holds the funds and the position; reads take its
+    address;
+  - an agent (API) wallet signs the writes for it. The master approves the
+    agent on Hyperliquid, and the approval expires.
+  - `from_account` asks the exchange whether the signer is an approved agent
+    of the master, and fails if not, listing the agents it found with their
+    expiry. A missing approval, an expired one and the wrong network all
+    otherwise look the same: "does not exist".
+  - A read against the agent's own address returns an empty state, not an
+    error. `core_venue.require_funded` turns that into a failure.
+- Errors: a venue failure raises `CoreVenueError`; a write whose outcome is
+  unknown (5xx, timeout, transport) raises its subclass
+  `CoreVenueUncertainError`. Caller bugs (non-positive size, off-grid
+  price, leverage below 1) raise `ValueError` before anything is sent.
+- Orders are immediate-or-cancel only: nothing rests on the book.
+- Every SDK call times out after `HTTP_TIMEOUT_S` (10 s).
 - Not called by the alpha bot yet.
 
 ## Working against an unreleased SDK

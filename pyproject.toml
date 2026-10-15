@@ -6,7 +6,9 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
+    "eth-account>=0.13.7",
     "eth-typing>=5.2.1",
+    "hyperliquid-python-sdk>=0.24.0",
     "ipor-fusion>=3.16.0",
     "python-dotenv>=1.1.0",
     "schedule>=1.2.2",
@@ -27,6 +29,11 @@ dev = [
 
 [tool.uv]
 package = false
+# hyperliquid-python-sdk pins eth-utils<6, ipor-fusion pins >=6, so the two are
+# nominally unsatisfiable. The conflict is nominal only: the Hyperliquid SDK
+# imports `keccak` and `to_hex` and nothing else from eth-utils, both unchanged
+# across the 5->6 boundary. Drop this once the upstream pin is relaxed.
+override-dependencies = ["eth-utils>=6.0.0,<7"]
 
 [tool.pytest.ini_options]
 markers = [

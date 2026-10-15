@@ -1,14 +1,18 @@
-"""Hyper Core venue protocol.
+"""The Hyper Core venue protocol.
 
 The perp leg talks to Hyper Core only through the `CoreVenue` protocol, never
 importing the Hyperliquid SDK directly. This is what keeps the leg testable
 (stub the protocol in a unit test) and lets mainnet/testnet be a swap-in
-(`CoreVenueHL(NetworkConfig.testnet(), key)` vs `.mainnet()`).
+(`CoreVenueHL.from_account(NetworkConfig.testnet(), wallet)` vs `.mainnet()`).
 
 Money is `Decimal` at this boundary -- Core sizes are BTC quantities on a lot
 grid and account values are dollars; never float (`Decimal("0.1") + ...` stays
-exact where a float would drift). The real implementation (`CoreVenueHL`) wraps
-the official SDK's `Exchange`/`Info`; it lands with the wrapper, not here.
+exact where a float would drift).
+
+Nothing here imports the Hyperliquid SDK's clients: the only thing taken from
+it is the endpoint URL pair, string constants with no transitive weight. The
+one implementation, `CoreVenueHL`, lives in `core_venue_hl.py` and carries
+`Exchange`, `Info`, `eth_account` and their stack with it.
 """
 
 from __future__ import annotations
@@ -17,10 +21,13 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
-# Mirrors hyperliquid.utils.constants; inlined so this module carries no SDK
-# dependency (the wrapper imports the SDK, the protocol does not).
-MAINNET_API_URL = "https://api.hyperliquid.xyz"
-TESTNET_API_URL = "https://api.hyperliquid-testnet.xyz"
+from hyperliquid.utils import constants as hl_constants
+
+# Taken from the SDK rather than retyped: the URL is half of the signing
+# identity (the SDK derives its `source` flag from `base_url == MAINNET_API_URL`),
+# so a copy that drifts by one character signs to the wrong address.
+MAINNET_API_URL = hl_constants.MAINNET_API_URL
+TESTNET_API_URL = hl_constants.TESTNET_API_URL
 
 
 @dataclass(frozen=True)
@@ -57,12 +64,12 @@ class NetworkConfig:
         return cls(api_url=TESTNET_API_URL, is_mainnet=False)
 
 
-def _require_nonneg(name: str, value: Decimal) -> None:
+def require_nonneg(name: str, value: Decimal) -> None:
     if value < 0:
         raise ValueError(f"{name} must be >= 0; got {value}")
 
 
-def _require_positive(name: str, value: Decimal) -> None:
+def require_positive(name: str, value: Decimal) -> None:
     if value <= 0:
         raise ValueError(f"{name} must be > 0; got {value}")
 
@@ -91,11 +98,11 @@ class VenuePerpPosition:
             )
         # Non-negative magnitudes, strictly-positive prices: a bad value here is
         # a wrapper parse bug, so fail loud.
-        _require_nonneg("position_value", self.position_value)
-        _require_nonneg("margin_used", self.margin_used)
-        _require_positive("entry_px", self.entry_px)
+        require_nonneg("position_value", self.position_value)
+        require_nonneg("margin_used", self.margin_used)
+        require_positive("entry_px", self.entry_px)
         if self.liquidation_px is not None:
-            _require_positive("liquidation_px", self.liquidation_px)
+            require_positive("liquidation_px", self.liquidation_px)
 
     @property
     def is_short(self) -> bool:
@@ -121,8 +128,8 @@ class Fill:
     def __post_init__(self) -> None:
         # Non-negative magnitudes; a negative is a wrapper parse bug -- fail loud,
         # consistent with VenuePerpPosition.
-        _require_nonneg("Fill.size", self.size)
-        _require_nonneg("Fill.avg_px", self.avg_px)
+        require_nonneg("Fill.size", self.size)
+        require_nonneg("Fill.avg_px", self.avg_px)
         # A real fill (size > 0) has a real price; size 0 (no cross) carries 0.
         if self.size > 0 and self.avg_px == 0:
             raise ValueError("Fill.avg_px must be > 0 when size > 0")
@@ -166,6 +173,16 @@ class CoreVenue(Protocol):
         ...
 
     # writes act on the venue's own signing account.
+    @property
+    def account_address(self) -> str:
+        """The account the writes below act on.
+
+        Exposed so a caller can check it against the address it *reads*: the
+        two being different accounts is silent -- reads come back as a flat
+        position rather than an error -- and a leg that reads one account while
+        trading another never converges, it just keeps stepping."""
+        ...
+
     def set_leverage(self, coin: str, leverage: int, is_cross: bool = True) -> None:
         """Set `coin`'s leverage and margin mode on the venue's own account.
         Defaults to cross: with a single position the whole account balance
@@ -192,3 +209,48 @@ class CoreVenue(Protocol):
     # def adjust_isolated_margin(self, coin: str, usd_delta: Decimal) -> None: ...
     # def transfer_out(self, amount: Decimal) -> TransferReceipt: ...
     # def funding_since(self, address: str, since_ms: int) -> list[FundingEntry]: ...
+
+
+class CoreVenueError(RuntimeError):
+    """A Hyper Core call the venue refused, or a response we cannot parse.
+
+    Both are bugs or outages, never routine. The one routine "nothing happened"
+    outcome -- an IOC that crossed nothing -- is a `Fill` of size 0, not this.
+
+    Raising this for a write asserts the write did **not** apply: the venue
+    answered, and its answer was no. When that cannot be asserted, the write
+    path raises `CoreVenueUncertainError` instead.
+
+    A *read* raises only this type -- it changes nothing at the venue, so there
+    is no uncertain outcome to distinguish."""
+
+
+class CoreVenueUncertainError(CoreVenueError):
+    """A write whose outcome the venue never reported: a 5xx, or a transport
+    failure after the request left.
+
+    The distinction from a plain `CoreVenueError` is the whole point: a refusal
+    is a certainty (nothing happened, step again from the same state), while
+    this may or may not have applied. Re-read the venue before sending anything
+    that assumes either."""
+
+
+def require_funded(venue: CoreVenue, address: str) -> Decimal:
+    """Assert `address` has a funded Core account, returning its value.
+
+    Call this at startup, before anything is signed. Two distinct mistakes read
+    as a zero rather than an error -- an address with no Core account (never
+    funded) and an agent address passed where the master belongs -- and both
+    then surface at the first order as "does not exist", which looks like a
+    signing bug and is debugged as one. This turns them into one clear failure
+    at the point where the address is still in view.
+
+    Takes the Protocol, not the wrapper, so a stubbed venue can exercise the
+    startup path too."""
+    value = venue.account_value(address)
+    if value <= 0:
+        raise CoreVenueError(
+            f"{address} has no funded Core account (account_value {value}); "
+            f"deposit first, and check this is the master account, not the agent"
+        )
+    return value

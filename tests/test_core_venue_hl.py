@@ -1,0 +1,540 @@
+"""`CoreVenueHL` against canned SDK clients -- response parsing and the
+raise-on-rejection contract, with no Core reachable.
+
+The fakes here answer with recorded Hyper Core payloads and nothing else: no
+book, no balances, no state that changes between calls. That is deliberate --
+a stateful Core fake would be a plausible-but-wrong venue, and the signing and
+round-trip it would pretend to cover belong to `test_core_venue_mainnet.py`,
+against the real exchange.
+"""
+
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+import requests
+from hyperliquid.utils.error import ClientError, ServerError
+
+from core_venue import (
+    CoreVenue,
+    CoreVenueError,
+    CoreVenueUncertainError,
+    Fill,
+    require_funded,
+)
+from core_venue_hl import CoreVenueHL
+
+BTC_SZ_DECIMALS = 5
+MASTER_ADDRESS = "0x" + "ab" * 20
+SIGNER_ADDRESS = "0x" + "cd" * 20
+
+
+class FakeInfo:
+    """The `Info` surface the wrapper reads, plus the metadata maps the SDK
+    builds at construction."""
+
+    def __init__(
+        self,
+        state: Any = None,
+        mids: Any = None,
+        sz_decimals: int = BTC_SZ_DECIMALS,
+        raises: Exception | None = None,
+    ) -> None:
+        self._state = (
+            {"marginSummary": {"accountValue": "1000.5"}} if state is None else state
+        )
+        self._mids = {"BTC": "97123.5"} if mids is None else mids
+        self.asset_to_sz_decimals = {0: sz_decimals}
+        self.user_state_calls: list[str] = []
+        # raised by every read, the way a blip on the info endpoint behaves
+        self._raises = raises
+
+    def user_state(self, address: str, dex: str = "") -> Any:
+        self.user_state_calls.append(address)
+        if self._raises is not None:
+            raise self._raises
+        return self._state
+
+    def all_mids(self, dex: str = "") -> Any:
+        if self._raises is not None:
+            raise self._raises
+        return self._mids
+
+    def name_to_asset(self, name: str) -> int:
+        if name != "BTC":
+            raise KeyError(name)
+        return 0
+
+
+class FakeWallet:
+    """The one attribute the wrapper reads off the SDK's signing wallet."""
+
+    def __init__(self, address: str) -> None:
+        self.address = address
+
+
+class FakeExchange:
+    """Records what was sent and replays canned responses, one per call.
+
+    A canned entry that is an exception is *raised* instead of returned, which
+    is how the SDK reports an HTTP or transport failure."""
+
+    def __init__(
+        self,
+        responses: list[Any],
+        account_address: str | None = None,
+        signer_address: str = SIGNER_ADDRESS,
+    ) -> None:
+        self._responses = list(responses)
+        self.orders: list[tuple[Any, ...]] = []
+        self.leverages: list[tuple[Any, ...]] = []
+        self.account_address = account_address
+        self.wallet = FakeWallet(signer_address)
+
+    def _next(self) -> Any:
+        if not self._responses:
+            raise AssertionError("more venue calls than canned responses")
+        response = self._responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def order(
+        self,
+        name: str,
+        is_buy: bool,
+        sz: float,
+        limit_px: float,
+        order_type: Any,
+        reduce_only: bool = False,
+        cloid: Any = None,
+        builder: Any = None,
+    ) -> Any:
+        self.orders.append((name, is_buy, sz, limit_px, order_type, reduce_only))
+        return self._next()
+
+    def update_leverage(self, leverage: int, name: str, is_cross: bool = True) -> Any:
+        self.leverages.append((leverage, name, is_cross))
+        return self._next()
+
+
+def _venue(
+    responses: list[Any] | None = None,
+    state: Any = None,
+    mids: Any = None,
+    sz_decimals: int = BTC_SZ_DECIMALS,
+    account_address: str | None = MASTER_ADDRESS,
+    read_raises: Exception | None = None,
+) -> tuple[CoreVenueHL, FakeInfo, FakeExchange]:
+    info = FakeInfo(state=state, mids=mids, sz_decimals=sz_decimals, raises=read_raises)
+    exchange = FakeExchange(responses or [], account_address=account_address)
+    # The fakes stand in for the SDK clients structurally; the wrapper only ever
+    # calls the methods above.
+    venue = CoreVenueHL(info, exchange)  # pyright: ignore[reportArgumentType]
+    return venue, info, exchange
+
+
+def _order_response(status: Any) -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "response": {"type": "order", "data": {"statuses": [status]}},
+    }
+
+
+def _filled(avg_px: str = "97120.0", total_sz: str = "0.001", oid: int = 77) -> Any:
+    return {"filled": {"avgPx": avg_px, "totalSz": total_sz, "oid": oid}}
+
+
+def test_satisfies_the_protocol() -> None:
+    # The annotation below IS the test: it asserts, to the type checker, that
+    # CoreVenueHL satisfies CoreVenue, so a signature drift fails `pyright`
+    # rather than the first live order failing with an AttributeError. The call
+    # only keeps the binding alive -- at runtime the annotation is erased and
+    # CoreVenue is not runtime_checkable, so this catches drift only when the
+    # type checker runs.
+    venue, _, _ = _venue()
+    as_core_venue: CoreVenue = venue
+    assert as_core_venue.sz_decimals("BTC") == BTC_SZ_DECIMALS
+
+
+def test_account_value_is_decimal() -> None:
+    venue, info, _ = _venue()
+    assert venue.account_value("0xmaster") == Decimal("1000.5")
+    assert info.user_state_calls == ["0xmaster"]
+
+
+def test_account_value_raises_on_missing_field() -> None:
+    # A response-shape change must surface; a 0 here would read as "funded
+    # account, no money", which is a different and much quieter kind of wrong.
+    venue, _, _ = _venue(state={"assetPositions": []})
+    with pytest.raises(CoreVenueError):
+        venue.account_value("0xmaster")
+
+
+def test_account_value_raises_on_a_non_finite_number() -> None:
+    # Decimal parses "Infinity" and "NaN" without complaint, so an infinite
+    # account value would pass a funded check and a NaN would blow up whatever
+    # compares it next, far from the response that produced it.
+    for raw in ("Infinity", "NaN"):
+        venue, _, _ = _venue(state={"marginSummary": {"accountValue": raw}})
+        with pytest.raises(CoreVenueError, match="not finite"):
+            venue.account_value("0xmaster")
+
+
+def test_require_funded_returns_the_value() -> None:
+    venue, _, _ = _venue()
+    assert require_funded(venue, "0xmaster") == Decimal("1000.5")
+
+
+def test_require_funded_raises_on_an_empty_account() -> None:
+    # What an unfunded account and a mistakenly-passed agent address both look
+    # like: a well-formed state full of zeros, no error in sight.
+    venue, _, _ = _venue(state={"marginSummary": {"accountValue": "0.0"}})
+    with pytest.raises(CoreVenueError, match="no funded Core account"):
+        require_funded(venue, "0xagent")
+
+
+def test_venue_position_parses_a_short() -> None:
+    venue, _, _ = _venue(
+        state={
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "BTC",
+                        "szi": "-0.01",
+                        "entryPx": "97000.0",
+                        "marginUsed": "97.0",
+                        "positionValue": "970.0",
+                        "liquidationPx": "120000.0",
+                    }
+                }
+            ]
+        }
+    )
+    position = venue.venue_position("0xmaster", "BTC")
+    assert position is not None
+    assert position.is_short
+    assert position.size_abs == Decimal("0.01")
+    assert position.liquidation_px == Decimal("120000.0")
+
+
+def test_venue_position_accepts_null_liquidation_px() -> None:
+    venue, _, _ = _venue(
+        state={
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "BTC",
+                        "szi": "-0.01",
+                        "entryPx": "97000.0",
+                        "marginUsed": "97.0",
+                        "positionValue": "970.0",
+                        "liquidationPx": None,
+                    }
+                }
+            ]
+        }
+    )
+    position = venue.venue_position("0xmaster", "BTC")
+    assert position is not None
+    assert position.liquidation_px is None
+
+
+def test_venue_position_flat_is_none() -> None:
+    zero_row = {
+        "position": {
+            "coin": "BTC",
+            "szi": "0.0",
+            "entryPx": "97000.0",
+            "marginUsed": "0.0",
+            "positionValue": "0.0",
+            "liquidationPx": None,
+        }
+    }
+    venue, _, _ = _venue(state={"assetPositions": [zero_row]})
+    assert venue.venue_position("0xmaster", "BTC") is None
+
+    venue, _, _ = _venue(state={"assetPositions": []})
+    assert venue.venue_position("0xmaster", "BTC") is None
+
+
+def test_venue_position_ignores_other_coins() -> None:
+    venue, _, _ = _venue(
+        state={
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "ETH",
+                        "szi": "-1.0",
+                        "entryPx": "3000.0",
+                        "marginUsed": "300.0",
+                        "positionValue": "3000.0",
+                        "liquidationPx": "4000.0",
+                    }
+                }
+            ]
+        }
+    )
+    assert venue.venue_position("0xmaster", "BTC") is None
+
+
+def test_mid_and_sz_decimals() -> None:
+    venue, _, _ = _venue()
+    assert venue.mid("BTC") == Decimal("97123.5")
+    assert venue.sz_decimals("BTC") == BTC_SZ_DECIMALS
+
+
+def test_unknown_coin_raises() -> None:
+    venue, _, _ = _venue()
+    with pytest.raises(CoreVenueError):
+        venue.mid("DOGE")
+    with pytest.raises(CoreVenueError):
+        venue.sz_decimals("DOGE")
+
+
+def test_order_sends_ioc_and_returns_the_fill() -> None:
+    venue, _, exchange = _venue([_order_response(_filled())])
+    fill = venue.order(
+        "BTC",
+        is_buy=False,
+        size=Decimal("0.001"),
+        limit_px=Decimal("97120"),
+        reduce_only=False,
+    )
+    assert fill == Fill(avg_px=Decimal("97120.0"), size=Decimal("0.001"), ref_id=77)
+    name, is_buy, sz, limit_px, order_type, reduce_only = exchange.orders[0]
+    assert (name, is_buy, reduce_only) == ("BTC", False, False)
+    # Floats only at the wire boundary, and only for already-quantized values.
+    assert (sz, limit_px) == (0.001, 97120.0)
+    assert order_type == {"limit": {"tif": "Ioc"}}
+
+
+def test_order_reduce_only_is_forwarded() -> None:
+    venue, _, exchange = _venue([_order_response(_filled())])
+    venue.order(
+        "BTC",
+        is_buy=True,
+        size=Decimal("0.001"),
+        limit_px=Decimal("97130"),
+        reduce_only=True,
+    )
+    assert exchange.orders[0][-1] is True
+
+
+def test_order_that_crosses_nothing_is_an_empty_fill() -> None:
+    # The one benign `error` status: an IOC priced away from the book. The leg
+    # re-reads and steps again next tick, so this must not raise.
+    venue, _, _ = _venue(
+        [
+            _order_response(
+                {
+                    "error": "Order could not immediately match against any "
+                    "resting orders. asset=0"
+                }
+            )
+        ]
+    )
+    fill = venue.order(
+        "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("90000")
+    )
+    assert fill == Fill(avg_px=Decimal(0), size=Decimal(0), ref_id=None)
+
+
+def test_order_rejection_raises() -> None:
+    venue, _, _ = _venue([_order_response({"error": "Order has invalid price."})])
+    with pytest.raises(CoreVenueError, match="invalid price"):
+        venue.order(
+            "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120")
+        )
+
+
+def test_order_resting_raises() -> None:
+    # Unreachable while the tif is Ioc -- but a resting order nothing tracks is
+    # worse than a loud failure.
+    venue, _, _ = _venue([_order_response({"resting": {"oid": 5}})])
+    with pytest.raises(CoreVenueError):
+        venue.order(
+            "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120")
+        )
+
+
+def test_order_action_level_error_raises() -> None:
+    venue, _, _ = _venue([{"status": "err", "response": "Insufficient margin."}])
+    with pytest.raises(CoreVenueError, match="Insufficient margin"):
+        venue.order(
+            "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120")
+        )
+
+
+def test_order_rejects_off_grid_values() -> None:
+    # Loud, not floored: a silently shrunk size leaves a residual the caller
+    # never hears about, and an adjusted price is an order it did not choose.
+    venue, _, exchange = _venue([])
+    with pytest.raises(ValueError, match="lot grid"):
+        venue.order(
+            "BTC", is_buy=False, size=Decimal("0.0000123"), limit_px=Decimal("97120")
+        )
+    with pytest.raises(ValueError, match="tick grid"):
+        venue.order(
+            "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120.55")
+        )
+    assert exchange.orders == []
+
+
+def test_order_rejects_non_positive_size() -> None:
+    venue, _, exchange = _venue([])
+    with pytest.raises(ValueError):
+        venue.order("BTC", is_buy=False, size=Decimal(0), limit_px=Decimal("97120"))
+    # Rejected before the wire, not by the venue.
+    assert exchange.orders == []
+
+
+def test_order_trailing_zeros_are_still_on_grid() -> None:
+    # Decimal("0.00100") == Decimal("0.001"): the grid check compares numbers,
+    # so a value carrying trailing zeros is not mistaken for an off-grid one.
+    venue, _, exchange = _venue([_order_response(_filled())])
+    venue.order(
+        "BTC", is_buy=False, size=Decimal("0.00100"), limit_px=Decimal("97120.0")
+    )
+    assert exchange.orders[0][2] == 0.001
+
+
+def test_nonce_collision_is_resent_once() -> None:
+    venue, _, exchange = _venue(
+        [
+            {"status": "err", "response": "Invalid nonce: nonce already used"},
+            _order_response(_filled()),
+        ]
+    )
+    fill = venue.order(
+        "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120")
+    )
+    assert fill.size == Decimal("0.001")
+    assert len(exchange.orders) == 2
+
+
+def test_second_nonce_collision_raises() -> None:
+    collision = {"status": "err", "response": "Invalid nonce: nonce already used"}
+    venue, _, exchange = _venue([collision, collision])
+    with pytest.raises(CoreVenueError, match="nonce"):
+        venue.order(
+            "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120")
+        )
+    assert len(exchange.orders) == 2
+
+
+def test_set_leverage_argument_order() -> None:
+    # The SDK takes (leverage, name); ours takes (coin, leverage). This test is
+    # the tripwire for a future transposition.
+    venue, _, exchange = _venue([{"status": "ok", "response": {"type": "default"}}])
+    venue.set_leverage("BTC", 3, is_cross=True)
+    assert exchange.leverages == [(3, "BTC", True)]
+
+
+def test_set_leverage_rejection_raises() -> None:
+    venue, _, _ = _venue([{"status": "err", "response": "Invalid leverage value"}])
+    with pytest.raises(CoreVenueError):
+        venue.set_leverage("BTC", 50)
+
+
+@pytest.mark.parametrize("leverage", [0, -1, 0.5])
+def test_set_leverage_rejects_sub_one(leverage: float) -> None:
+    # 0.5 cannot arrive from type-correct code, but it can from a config or .env
+    # parse, where no type checker is watching -- and Hyper Core takes integers,
+    # so the venue would reject it anyway. The `< 1` guard covers all three.
+    venue, _, exchange = _venue([])
+    with pytest.raises(ValueError):
+        venue.set_leverage("BTC", leverage)  # pyright: ignore[reportArgumentType]
+    assert exchange.leverages == []
+
+
+def test_set_leverage_accepts_one() -> None:
+    # The boundary on the valid side: 1x is the lowest real leverage, so the
+    # guard must be `< 1` and not `<= 1`.
+    venue, _, exchange = _venue([{"status": "ok", "response": {"type": "default"}}])
+    venue.set_leverage("BTC", 1)
+    assert exchange.leverages == [(1, "BTC", True)]
+
+
+# which account, and what the SDK's exceptions become
+
+
+def test_account_address_is_the_master_when_one_was_given() -> None:
+    # Reads take an address, writes do not: this is how a caller checks that
+    # the account it reads is the account the venue trades.
+    venue, _, _ = _venue()
+    assert venue.account_address == MASTER_ADDRESS
+    assert venue.signer_address == SIGNER_ADDRESS  # the agent, a different one
+
+
+def test_account_address_falls_back_to_the_signer() -> None:
+    # No separate master: the signing wallet is the account, so the two agree.
+    venue, _, _ = _venue(account_address=None)
+    assert venue.account_address == SIGNER_ADDRESS
+
+
+def test_a_4xx_is_a_refusal_not_an_uncertain_write() -> None:
+    # The venue answered, so the action did not apply; the caller may step
+    # again from the same state rather than re-reading first.
+    venue, _, _ = _venue([ClientError(422, 1, "bad request", None, None)])
+    with pytest.raises(CoreVenueError) as caught:
+        venue.set_leverage("BTC", 3)
+    assert not isinstance(caught.value, CoreVenueUncertainError)
+    assert "422" in str(caught.value)
+
+
+def test_a_5xx_is_an_uncertain_write() -> None:
+    # The venue never reported an outcome, so the action may have applied.
+    venue, _, _ = _venue([ServerError(503, "unavailable")])
+    with pytest.raises(CoreVenueUncertainError):
+        venue.set_leverage("BTC", 3)
+
+
+def test_a_transport_failure_is_an_uncertain_write() -> None:
+    # `requests` exceptions subclass OSError, which is how the wrapper catches
+    # them without depending on `requests` directly -- assert that, since the
+    # whole uncertain/refused split rests on it.
+    assert issubclass(requests.exceptions.RequestException, OSError)
+    venue, _, _ = _venue(
+        [requests.exceptions.ConnectionError("connection reset")],
+        sz_decimals=BTC_SZ_DECIMALS,
+    )
+    with pytest.raises(CoreVenueUncertainError):
+        venue.order("BTC", True, Decimal("0.001"), Decimal("97120"))
+
+
+def test_a_timeout_after_the_post_is_an_uncertain_write() -> None:
+    # The canonical case: the order may be resting on the venue while we see
+    # only a dead socket.
+    venue, _, _ = _venue([requests.exceptions.ReadTimeout("timed out")])
+    with pytest.raises(CoreVenueUncertainError):
+        venue.order("BTC", False, Decimal("0.001"), Decimal("97120"))
+
+
+# reads fail as plainly as writes refuse
+
+
+def test_a_read_transport_failure_is_a_plain_core_venue_error() -> None:
+    # A caller that never imports the SDK must still be able to catch this;
+    # before the reads were wrapped, a `requests` exception escaped the
+    # protocol and killed whatever tick it happened in.
+    venue, _, _ = _venue(read_raises=requests.exceptions.ConnectionError("reset"))
+    with pytest.raises(CoreVenueError) as caught:
+        venue.account_value(MASTER_ADDRESS)
+    assert not isinstance(caught.value, CoreVenueUncertainError)
+
+
+def test_a_read_5xx_is_not_uncertain() -> None:
+    # The uncertain/certain split is about writes. A read changes nothing, so
+    # a failed one is simply a read we do not have -- ask again next tick.
+    venue, _, _ = _venue(read_raises=ServerError(503, "unavailable"))
+    with pytest.raises(CoreVenueError) as caught:
+        venue.mid("BTC")
+    assert not isinstance(caught.value, CoreVenueUncertainError)
+
+
+def test_a_read_4xx_is_wrapped_too() -> None:
+    venue, _, _ = _venue(read_raises=ClientError(429, 1, "slow down", None, None))
+    with pytest.raises(CoreVenueError, match="read failed"):
+        venue.venue_position(MASTER_ADDRESS, "BTC")
