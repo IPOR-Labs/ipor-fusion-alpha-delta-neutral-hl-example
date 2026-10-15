@@ -24,6 +24,18 @@ dev = [
 [tool.uv]
 package = false
 
+[tool.ruff.lint]
+extend-select = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# Impersonation contexts and cheat RPCs only make sense against forked
+# nodes; in production code they'd be a fail-open hazard (whether a keyless
+# unsigned send moves funds would depend purely on node configuration).
+"tests".msg = "test-only code (impersonation, cheats); never import outside tests/"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["TID251"]
+
 [tool.pyright]
 include = ["."]
 exclude = [".venv"]

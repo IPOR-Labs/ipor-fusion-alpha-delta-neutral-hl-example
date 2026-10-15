@@ -1,0 +1,47 @@
+"""HyperEVM (chain 999) addresses used by the sandbox.
+
+All values verified on-chain (getter probes / bytecode fingerprints /
+Morpho API cross-checks); fuse market bindings read via ``MARKET_ID()``.
+"""
+
+from web3 import Web3
+
+# IPOR Fusion deployment (team registry, verified on-chain)
+FUSION_FACTORY = Web3.to_checksum_address("0x6bBc827F34b4e862d15215ABd4AC0E3886181665")
+SWAPPER_FUSE = Web3.to_checksum_address("0xf7B343351bDD33E9Ec09f7ad4051887281779c69")
+SWAPPER_BALANCE_FUSE = Web3.to_checksum_address(
+    "0x139dc435B3023Afb75FB1ffD1064481e68Ccba19"
+)
+ERC20_BALANCE_FUSE = Web3.to_checksum_address(
+    "0x57d317872297deC31B95d52EB1a889f0Bfe85c2F"
+)
+
+# Tokens
+USDC = Web3.to_checksum_address("0xb88339CB7199b77E23DB6E890353E22632Ba630f")
+UBTC = Web3.to_checksum_address("0x9FDBdA0A5e284c32744D2f17Ee5c74B284993463")
+WHYPE = Web3.to_checksum_address("0x5555555555555555555555555555555555555555")
+
+USDC_DECIMALS = 6
+UBTC_DECIMALS = 8
+WHYPE_DECIMALS = 18
+
+# Project X (Uniswap V3 fork) — deepest UBTC liquidity on HyperEVM;
+# route USDC -0.05%-> WHYPE -0.3%-> UBTC
+PROJECTX_ROUTER = Web3.to_checksum_address("0x1ebdfc75fFE3bA3De61e7138A3e8706aC841Af9b")
+PROJECTX_FACTORY = Web3.to_checksum_address(
+    "0xFf7B3e8c00e57ea31477c32A5B52a58Eea47b072"
+)
+
+# Which fee tier holds the liquidity is empirical, not derivable: a V3 pool is
+# one per (tokenA, tokenB, fee), and the same pair at another tier can be dust.
+# Read on-chain 2026-07-14, re-checked 2026-08-18. Re-verify before raising
+# trade size — liquidity migrates between tiers.
+FEE_USDC_WHYPE = 500  # 0.05%
+FEE_WHYPE_UBTC = 3000  # 0.30%
+
+# Morpho Blue core: holds several million USDC + dozens of UBTC across
+# its markets — the impersonation whale for funding fixtures.
+WHALE = Web3.to_checksum_address("0x68e37dE8d93d3496ae143F2E900490f6280C57cD")
+
+# Vault-side slippage cap for the swapper market (WAD, 1e16 = 1%)
+SLIPPAGE_WAD = 10**16

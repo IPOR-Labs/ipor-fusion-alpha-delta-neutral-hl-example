@@ -6,6 +6,8 @@ How to change and extend the alpha bot. To set it up and run it, read
 ## Contents
 
 - [Checks](#checks) – formatter, linter, type checker. Before every commit.
+- [Running the tests](#running-the-tests) – the HyperEVM fork, Docker,
+  `FORK_PROVIDER_URL`. Before every commit.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
   a local `ipor-fusion.py` checkout. When the bot needs SDK features not on
   PyPI yet.
@@ -16,6 +18,24 @@ Formatter, linter, type checker. Before every commit.
 
 - `uv run ruff format ./ ; uv run ruff check ./`
 - `uv run pyright`
+
+## Running the tests
+
+The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
+
+- The tests run against a fork of HyperEVM: anvil in a Docker container
+  (`ANVIL_IMAGE` in `tests/anvil.py`). Needs Docker.
+- `FORK_PROVIDER_URL`: the HyperEVM RPC endpoint to fork. Required; without
+  it the tests fail.
+
+  ```bash
+  FORK_PROVIDER_URL=https://rpc.hyperliquid.xyz/evm uv run pytest
+  ```
+
+- Each test session deploys its own sandbox vault on the fork, funded from
+  a large holder by impersonation. No mainnet funds or keys involved.
+- Test-only code (impersonation, cheat RPCs) lives in `tests/`. Ruff forbids
+  importing it from anywhere else (rule `TID251`).
 
 ## Working against an unreleased SDK
 
