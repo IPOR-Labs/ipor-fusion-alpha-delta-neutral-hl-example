@@ -10,6 +10,9 @@ How to change and extend the alpha bot. To set it up and run it, read
   `FORK_PROVIDER_URL`. Before every commit.
 - [The spot leg](#the-spot-leg) – `spot_leg.py`: how the vault's UBTC
   holding moves towards a target. When changing how the bot trades spot.
+- [The Hyper Core venue](#the-hyper-core-venue) – `core_venue.py`,
+  `hl_precision.py`: how the bot talks to the exchange the hedge lives on.
+  When changing what the perp leg asks of it.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
   a local `ipor-fusion.py` checkout. When the bot needs SDK features not on
   PyPI yet.
@@ -96,6 +99,33 @@ changing how the bot trades spot.
   your own. `OnChainCapOnlyGuard` returns 0, so the vault's on-chain
   slippage cap (a swapper-fuse substrate) is the only floor.
 - Not called by the alpha bot yet: a tick only logs.
+
+## The Hyper Core venue
+
+`core_venue.py`, `hl_precision.py`: how the bot talks to the exchange the
+hedge lives on. When changing what the perp leg asks of it.
+
+- Hyper Core is Hyperliquid's exchange layer; the BTC perp lives there, not
+  on HyperEVM. It has no contracts: every action is signed JSON posted to
+  the exchange API.
+- Callers use only the `CoreVenue` protocol: reads (`account_value`,
+  `venue_position`, `mid`, `sz_decimals`) and writes (`set_leverage`,
+  `order`). A test stub or the real exchange can stand behind it.
+- Money is `Decimal` at this boundary, never `float`.
+- One venue position per (account, coin): `venue_position` returns it as a
+  `VenuePerpPosition`, or `None` when flat. "Venue position" vs "slice":
+  see `AGENTS.md`.
+- `NetworkConfig.mainnet()` / `.testnet()`: the API URL and the signing flag
+  must match. A mismatch signs for the wrong address, and the exchange
+  reports "account does not exist", not a signing error.
+- Order grid: the exchange rejects a price or size off its grid, and the SDK
+  does not round. Round with `hl_precision.normalize_sz` / `normalize_px`
+  first:
+  - size: floored to `sz_decimals` places (per coin, from the exchange);
+  - price: at most 5 significant figures and at most
+    6 - `sz_decimals` decimals for perps (8 - `sz_decimals` for spot);
+    integer prices always pass.
+- Not called by the alpha bot yet.
 
 ## Working against an unreleased SDK
 

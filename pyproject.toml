@@ -17,6 +17,10 @@ dependencies = [
 dev = [
     "pyright>=1.1.411",
     "pytest>=8.3",
+    # Imported directly by the tests; it would otherwise resolve only as
+    # somebody else's transitive dependency, which breaks the day that
+    # dependency vendors or drops it.
+    "requests>=2.32",
     "ruff>=0.15.21",
     "testcontainers>=4.10",
 ]

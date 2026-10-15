@@ -1,0 +1,110 @@
+"""The Core venue protocol's value objects and network config -- pure, no Core."""
+
+from decimal import Decimal
+
+import pytest
+
+from core_venue import (
+    MAINNET_API_URL,
+    TESTNET_API_URL,
+    Fill,
+    NetworkConfig,
+    VenuePerpPosition,
+)
+
+
+def test_network_config_constructors() -> None:
+    main = NetworkConfig.mainnet()
+    test = NetworkConfig.testnet()
+    assert main.is_mainnet is True
+    assert main.api_url == MAINNET_API_URL
+    assert test.is_mainnet is False
+    assert test.api_url == TESTNET_API_URL
+
+
+def test_network_config_rejects_mismatch() -> None:
+    # is_mainnet out of step with api_url is the documented footgun (signs to
+    # the wrong address); a raw pair must match a known endpoint.
+    with pytest.raises(ValueError):
+        NetworkConfig(api_url=MAINNET_API_URL, is_mainnet=False)
+    with pytest.raises(ValueError):
+        NetworkConfig(api_url=TESTNET_API_URL, is_mainnet=True)
+    with pytest.raises(ValueError):
+        NetworkConfig(api_url="http://api.hyperliquid.xyz", is_mainnet=True)
+
+
+def _position(
+    szi: str,
+    liquidation_px: Decimal | None = Decimal("120000"),
+    entry_px: Decimal = Decimal("97000"),
+    margin_used: Decimal = Decimal("100"),
+    position_value: Decimal = Decimal("970"),
+) -> VenuePerpPosition:
+    return VenuePerpPosition(
+        coin="BTC",
+        szi=Decimal(szi),
+        entry_px=entry_px,
+        margin_used=margin_used,
+        position_value=position_value,
+        liquidation_px=liquidation_px,
+    )
+
+
+def test_venue_perp_position_short_and_long() -> None:
+    short = _position("-0.01")
+    assert short.is_short
+    assert short.size_abs == Decimal("0.01")
+    long = _position("0.01")
+    assert not long.is_short
+    assert long.size_abs == Decimal("0.01")
+
+
+def test_venue_perp_position_allows_none_liquidation_px() -> None:
+    assert _position("-0.01", liquidation_px=None).liquidation_px is None
+
+
+def test_venue_perp_position_rejects_flat() -> None:
+    # A flat position is represented as None, never a zero-size VenuePerpPosition.
+    with pytest.raises(ValueError):
+        _position("0")
+
+
+def test_venue_perp_position_rejects_negative_value_or_margin() -> None:
+    # position_value / margin_used are non-negative magnitudes; a negative is a
+    # wrapper parse bug and must fail loud.
+    with pytest.raises(ValueError):
+        _position("-0.01", position_value=Decimal("-1"))
+    with pytest.raises(ValueError):
+        _position("-0.01", margin_used=Decimal("-1"))
+
+
+def test_venue_perp_position_rejects_bad_prices() -> None:
+    # entry_px and liquidation_px are strictly positive on the venue; reject
+    # both bounds (zero and negative) of each -- a non-positive is a parse bug.
+    with pytest.raises(ValueError):
+        _position("-0.01", entry_px=Decimal("0"))
+    with pytest.raises(ValueError):
+        _position("-0.01", entry_px=Decimal("-1"))
+    with pytest.raises(ValueError):
+        _position("-0.01", liquidation_px=Decimal("0"))
+    with pytest.raises(ValueError):
+        _position("-0.01", liquidation_px=Decimal("-1"))
+
+
+def test_fill_no_fill_is_size_zero() -> None:
+    fill = Fill(avg_px=Decimal("0"), size=Decimal("0"), ref_id=None)
+    assert fill.size == 0
+
+
+def test_fill_rejects_negative() -> None:
+    # A negative size or avg_px is a wrapper parse bug -- fail loud.
+    with pytest.raises(ValueError):
+        Fill(avg_px=Decimal("100"), size=Decimal("-0.01"), ref_id=None)
+    with pytest.raises(ValueError):
+        Fill(avg_px=Decimal("-100"), size=Decimal("0.01"), ref_id=1)
+
+
+def test_fill_rejects_priced_zero_with_size() -> None:
+    # A real fill (size > 0) must have a price; only a no-cross (size 0) is 0/0.
+    with pytest.raises(ValueError):
+        Fill(avg_px=Decimal("0"), size=Decimal("0.01"), ref_id=1)
