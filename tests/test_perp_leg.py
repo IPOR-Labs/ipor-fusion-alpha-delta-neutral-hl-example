@@ -17,6 +17,7 @@ from tests.core_stubs import (
     BTC_SZ_DECIMALS,
     MASTER_ADDRESS,
     StubVenue,
+    funding_entry,
     short_position,
 )
 
@@ -424,3 +425,24 @@ def test_config_rejects_a_bad_dust_floor(floor: Decimal) -> None:
 def test_config_rejects_a_malformed_address() -> None:
     with pytest.raises(ValueError, match="address"):
         _config(address="not-an-address")
+
+
+# funding
+
+
+def test_funding_received_is_this_leg_s_coin_on_this_leg_s_account() -> None:
+    venue = StubVenue(
+        funding=[
+            funding_entry(1_000, "0.000091"),
+            funding_entry(1_000, "0.5", coin="ETH"),
+            funding_entry(2_000, "-0.000445"),
+        ]
+    )
+    received = _leg(venue).funding_received(500)
+    assert [(e.time_ms, e.usdc) for e in received] == [
+        (1_000, Decimal("0.000091")),
+        (2_000, Decimal("-0.000445")),
+    ]
+    assert [(r.method, r.address) for r in venue.reads] == [
+        ("funding_since", MASTER_ADDRESS)
+    ]

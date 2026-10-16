@@ -34,6 +34,7 @@ from core_venue import (
     CoreVenueError,
     CoreVenueUncertainError,
     Fill,
+    FundingEntry,
     NetworkConfig,
     VenuePerpPosition,
     require_plain_int,
@@ -52,6 +53,11 @@ _NO_CROSS_MESSAGE = "could not immediately match against any resting orders"
 # Order type for every write here: immediate-or-cancel. Hyper Core has no
 # fill-or-kill, and nothing rests, so there is no open-order state to track.
 _IOC: OrderType = {"limit": {"tif": "Ioc"}}
+
+# The most entries one `userFunding` response carries, measured on mainnet.
+# Only the stuck-page guard relies on it: paging ends on a page with nothing
+# new, never on a short one.
+FUNDING_PAGE_SIZE = 500
 
 # Long enough to cross a millisecond boundary, so a re-stamped nonce differs.
 _NONCE_RETRY_PAUSE_S = 0.002
@@ -120,6 +126,24 @@ def _fill_from_response(result: Any) -> Fill:
         # sitting on the book that nothing in this service tracks or cancels.
         raise CoreVenueError(f"IOC order rested instead of crossing: {status!r}")
     raise CoreVenueError(f"unrecognized order status: {status!r}")
+
+
+def _funding_entry(raw: Any) -> FundingEntry:
+    """Parse one `userFunding` record, raising on anything but a funding delta."""
+    try:
+        delta = raw["delta"]
+        if delta["type"] != "funding":
+            raise CoreVenueError(f"not a funding record: {raw!r}")
+        require_plain_int("time", raw["time"])
+        return FundingEntry(
+            time_ms=raw["time"],
+            coin=str(delta["coin"]),
+            usdc=_to_decimal(delta["usdc"], "usdc"),
+            szi=_to_decimal(delta["szi"], "szi"),
+            funding_rate=_to_decimal(delta["fundingRate"], "fundingRate"),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CoreVenueError(f"unparseable funding record: {raw!r}") from exc
 
 
 def _require_agent_of(info: Info, signer: str, master: str) -> None:
@@ -310,6 +334,55 @@ class CoreVenueHL:
             return self._info.asset_to_sz_decimals[self._info.name_to_asset(coin)]
         except KeyError as exc:
             raise CoreVenueError(f"unknown coin {coin!r}") from exc
+
+    def funding_since(self, address: str, since_ms: int) -> list[FundingEntry]:
+        """Every funding payment to `address` from `since_ms` on, in time order.
+
+        Paged, since the venue caps a response. Each page after the first
+        starts *at* the previous page's latest timestamp, not after it:
+        payments on several coins share one timestamp, and a page can end
+        inside such a group. The overlap is dropped by `(time, coin)`, which is
+        unique -- one payment per coin per funding event.
+
+        The ledger ends at the first page with nothing new, not at a page
+        shorter than the cap: a cap that shrinks, or a response trimmed under
+        load, would otherwise end it early and return a total that is short
+        without any error. The price is one extra request per call."""
+        entries: list[FundingEntry] = []
+        seen: set[tuple[int, str]] = set()
+        start = since_ms
+        while True:
+            page = self._read_wrapped(
+                lambda: self._info.user_funding_history(address, start),
+                f"user_funding_history({address}, {start})",
+            )
+            if not isinstance(page, list):
+                raise CoreVenueError(
+                    f"user_funding_history({address}, {start}) returned {page!r}"
+                )
+            parsed = [_funding_entry(raw) for raw in page]
+            early = [e for e in parsed if e.time_ms < start]
+            if early:
+                raise CoreVenueError(
+                    f"user_funding_history({address}, {start}) returned a "
+                    f"payment from before its start: {early[0]!r}"
+                )
+            fresh: list[FundingEntry] = []
+            for entry in parsed:
+                if (entry.time_ms, entry.coin) not in seen:
+                    seen.add((entry.time_ms, entry.coin))
+                    fresh.append(entry)
+            if not fresh:
+                if len(page) >= FUNDING_PAGE_SIZE:
+                    # A full page of one timestamp already seen: starting at
+                    # it again would return the same page forever.
+                    raise CoreVenueError(
+                        f"user_funding_history({address}) returned a full page "
+                        f"at {start} with nothing new; cannot page past it"
+                    )
+                return sorted(entries, key=lambda e: e.time_ms)
+            entries.extend(fresh)
+            start = max(e.time_ms for e in parsed)
 
     # writes
 

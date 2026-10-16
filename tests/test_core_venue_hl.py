@@ -23,7 +23,8 @@ from core_venue import (
     Fill,
     require_funded,
 )
-from core_venue_hl import CoreVenueHL
+from core_venue_hl import FUNDING_PAGE_SIZE, CoreVenueHL
+from tests.core_stubs import funding_entry
 
 BTC_SZ_DECIMALS = 5
 MASTER_ADDRESS = "0x" + "ab" * 20
@@ -40,6 +41,7 @@ class FakeInfo:
         mids: Any = None,
         sz_decimals: int = BTC_SZ_DECIMALS,
         raises: Exception | None = None,
+        funding_pages: list[Any] | None = None,
     ) -> None:
         self._state = (
             {"marginSummary": {"accountValue": "1000.5"}} if state is None else state
@@ -49,12 +51,29 @@ class FakeInfo:
         self.user_state_calls: list[str] = []
         # raised by every read, the way a blip on the info endpoint behaves
         self._raises = raises
+        # one canned `userFunding` response per call, in order; an exception
+        # is raised instead of returned
+        self._funding_pages = list(funding_pages or [])
+        self.funding_calls: list[tuple[str, int]] = []
 
     def user_state(self, address: str, dex: str = "") -> Any:
         self.user_state_calls.append(address)
         if self._raises is not None:
             raise self._raises
         return self._state
+
+    def user_funding_history(
+        self, user: str, startTime: int, endTime: int | None = None
+    ) -> Any:
+        self.funding_calls.append((user, startTime))
+        if self._raises is not None:
+            raise self._raises
+        if not self._funding_pages:
+            raise AssertionError("more funding reads than canned pages")
+        page = self._funding_pages.pop(0)
+        if isinstance(page, Exception):
+            raise page
+        return page
 
     def all_mids(self, dex: str = "") -> Any:
         if self._raises is not None:
@@ -126,8 +145,15 @@ def _venue(
     sz_decimals: int = BTC_SZ_DECIMALS,
     account_address: str | None = MASTER_ADDRESS,
     read_raises: Exception | None = None,
+    funding_pages: list[Any] | None = None,
 ) -> tuple[CoreVenueHL, FakeInfo, FakeExchange]:
-    info = FakeInfo(state=state, mids=mids, sz_decimals=sz_decimals, raises=read_raises)
+    info = FakeInfo(
+        state=state,
+        mids=mids,
+        sz_decimals=sz_decimals,
+        raises=read_raises,
+        funding_pages=funding_pages,
+    )
     exchange = FakeExchange(responses or [], account_address=account_address)
     # The fakes stand in for the SDK clients structurally; the wrapper only ever
     # calls the methods above.
@@ -552,3 +578,144 @@ def test_a_read_4xx_is_wrapped_too() -> None:
     venue, _, _ = _venue(read_raises=ClientError(429, 1, "slow down", None, None))
     with pytest.raises(CoreVenueError, match="read failed"):
         venue.venue_position(MASTER_ADDRESS, "BTC")
+
+
+# funding
+
+
+def _funding(time_ms: int, usdc: str = "0.000445", coin: str = "BTC") -> Any:
+    """One `userFunding` record, shaped as mainnet returns it."""
+    return {
+        "time": time_ms,
+        "hash": "0x" + "00" * 32,
+        "delta": {
+            "type": "funding",
+            "coin": coin,
+            "usdc": usdc,
+            "szi": "-0.00051",
+            "fundingRate": "0.0000103496",
+            "nSamples": None,
+        },
+    }
+
+
+def test_funding_since_parses_a_page() -> None:
+    # The second page is the re-read from the latest timestamp that ends it.
+    first = [_funding(1_000, "0.000091"), _funding(2_000, "-0.000445")]
+    venue, info, _ = _venue(funding_pages=[first, first[1:]])
+    assert venue.funding_since(MASTER_ADDRESS, 500) == [
+        funding_entry(1_000, "0.000091", funding_rate="0.0000103496"),
+        funding_entry(2_000, "-0.000445", funding_rate="0.0000103496"),
+    ]
+    assert info.funding_calls == [(MASTER_ADDRESS, 500), (MASTER_ADDRESS, 2_000)]
+
+
+def test_funding_since_an_empty_ledger_is_empty() -> None:
+    venue, info, _ = _venue(funding_pages=[[]])
+    assert venue.funding_since(MASTER_ADDRESS, 0) == []
+    assert len(info.funding_calls) == 1
+
+
+def test_funding_since_pages_from_the_latest_timestamp_inclusive() -> None:
+    """A full page ends inside a group of payments sharing one timestamp, as
+    mainnet pages do. Starting the next page after that timestamp would drop
+    the rest of the group; starting at it re-reads the part already seen."""
+    last = FUNDING_PAGE_SIZE - 2
+    first_page = [_funding(t) for t in range(last)] + [
+        _funding(last, coin="BTC"),
+        _funding(last, coin="ETH"),
+    ]
+    second_page = [
+        _funding(last, coin="BTC"),
+        _funding(last, coin="ETH"),
+        _funding(last, coin="SOL"),
+        _funding(last + 1),
+    ]
+    venue, info, _ = _venue(
+        funding_pages=[first_page, second_page, [_funding(last + 1)]]
+    )
+    entries = venue.funding_since(MASTER_ADDRESS, 0)
+    assert [call[1] for call in info.funding_calls] == [0, last, last + 1]
+    assert len(entries) == FUNDING_PAGE_SIZE + 2
+    assert [(e.time_ms, e.coin) for e in entries[-4:]] == [
+        (last, "BTC"),
+        (last, "ETH"),
+        (last, "SOL"),
+        (last + 1, "BTC"),
+    ]
+
+
+def test_funding_since_reads_on_past_a_short_page() -> None:
+    # A page under the cap is not taken as the end: a trimmed response would
+    # otherwise return a total that is short with no error.
+    venue, info, _ = _venue(
+        funding_pages=[[_funding(1)], [_funding(1), _funding(2)], [_funding(2)]]
+    )
+    assert [e.time_ms for e in venue.funding_since(MASTER_ADDRESS, 0)] == [1, 2]
+    assert [call[1] for call in info.funding_calls] == [0, 1, 2]
+
+
+def test_funding_since_pages_from_the_latest_time_on_an_unordered_page() -> None:
+    venue, info, _ = _venue(
+        funding_pages=[[_funding(5), _funding(9), _funding(7)], [_funding(9)]]
+    )
+    assert [e.time_ms for e in venue.funding_since(MASTER_ADDRESS, 0)] == [5, 7, 9]
+    assert [call[1] for call in info.funding_calls] == [0, 9]
+
+
+def test_funding_since_drops_a_repeat_within_one_page() -> None:
+    venue, _, _ = _venue(funding_pages=[[_funding(3), _funding(3)], [_funding(3)]])
+    assert [e.time_ms for e in venue.funding_since(MASTER_ADDRESS, 0)] == [3]
+
+
+def test_funding_since_refuses_a_full_page_it_cannot_page_past() -> None:
+    # More payments at one timestamp than a page holds: re-asking from that
+    # timestamp returns the same page, so looping would never end.
+    stuck = [_funding(7, coin=f"C{i}") for i in range(FUNDING_PAGE_SIZE)]
+    venue, _, _ = _venue(funding_pages=[stuck, stuck])
+    with pytest.raises(CoreVenueError, match="cannot page past"):
+        venue.funding_since(MASTER_ADDRESS, 0)
+
+
+def test_funding_since_refuses_a_payment_from_before_its_start() -> None:
+    # Out-of-window payments would be summed as if they belonged to it.
+    venue, _, _ = _venue(funding_pages=[[_funding(499)]])
+    with pytest.raises(CoreVenueError, match="before its start"):
+        venue.funding_since(MASTER_ADDRESS, 500)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"time": 1, "delta": {"type": "funding", "coin": "BTC"}},
+        {"time": "later", "delta": _funding(1)["delta"]},
+        {"time": 1.5, "delta": _funding(1)["delta"]},
+        {"time": True, "delta": _funding(1)["delta"]},
+        {"time": 1, "delta": {**_funding(1)["delta"], "usdc": "NaN"}},
+        {"time": 1, "delta": {**_funding(1)["delta"], "type": "deposit"}},
+        "not a record",
+    ],
+)
+def test_funding_since_raises_on_a_malformed_record(record: Any) -> None:
+    venue, _, _ = _venue(funding_pages=[[record]])
+    with pytest.raises(CoreVenueError):
+        venue.funding_since(MASTER_ADDRESS, 0)
+
+
+def test_funding_since_raises_on_a_response_that_is_not_a_list() -> None:
+    venue, _, _ = _venue(funding_pages=[{"error": "nope"}])
+    with pytest.raises(CoreVenueError, match="returned"):
+        venue.funding_since(MASTER_ADDRESS, 0)
+
+
+def test_funding_since_wraps_an_sdk_failure() -> None:
+    venue, _, _ = _venue(read_raises=ServerError(503, "unavailable"))
+    with pytest.raises(CoreVenueError, match="read failed"):
+        venue.funding_since(MASTER_ADDRESS, 0)
+
+
+def test_funding_since_returns_nothing_when_a_later_page_fails() -> None:
+    # The first page alone would read as a complete, smaller total.
+    venue, _, _ = _venue(funding_pages=[[_funding(1)], ServerError(503, "unavailable")])
+    with pytest.raises(CoreVenueError, match="read failed"):
+        venue.funding_since(MASTER_ADDRESS, 0)

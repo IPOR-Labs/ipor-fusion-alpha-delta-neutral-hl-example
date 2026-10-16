@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
-from core_venue import Fill, VenuePerpPosition, require_positive
+from core_venue import Fill, FundingEntry, VenuePerpPosition, require_positive
 from hl_precision import normalize_px, normalize_sz
 
 BTC_SZ_DECIMALS = 5
@@ -86,6 +86,7 @@ class StubVenue:
         fill: Fill | None = None,
         order_raises: Exception | None = None,
         account_address: str = MASTER_ADDRESS,
+        funding: list[FundingEntry] | None = None,
     ) -> None:
         self._mid = mid
         self._position = position
@@ -94,6 +95,7 @@ class StubVenue:
         self._fill = fill
         self._order_raises = order_raises
         self._account_address = account_address
+        self._funding = funding or []
         self.orders: list[SentOrder] = []
         self.leverages: list[tuple[str, int, bool]] = []
         self.reads: list[ReadCall] = []
@@ -123,6 +125,10 @@ class StubVenue:
     def sz_decimals(self, coin: str) -> int:
         self.reads.append(ReadCall("sz_decimals", None, coin))
         return self._sz_decimals
+
+    def funding_since(self, address: str, since_ms: int) -> list[FundingEntry]:
+        self.reads.append(ReadCall("funding_since", address, None))
+        return [entry for entry in self._funding if entry.time_ms >= since_ms]
 
     def set_leverage(self, coin: str, leverage: int, is_cross: bool = True) -> None:
         self.leverages.append((coin, leverage, is_cross))
@@ -160,3 +166,20 @@ class StubVenue:
         if self._fill is not None:
             return self._fill
         return Fill(avg_px=limit_px, size=size, ref_id=1)
+
+
+def funding_entry(
+    time_ms: int,
+    usdc: str,
+    coin: str = "BTC",
+    szi: str = "-0.00051",
+    funding_rate: str = "0.00001",
+) -> FundingEntry:
+    """A payment of `usdc` (signed, + received) at `time_ms`."""
+    return FundingEntry(
+        time_ms=time_ms,
+        coin=coin,
+        usdc=Decimal(usdc),
+        szi=Decimal(szi),
+        funding_rate=Decimal(funding_rate),
+    )

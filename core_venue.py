@@ -147,11 +147,24 @@ class Fill:
             raise ValueError("Fill.avg_px must be > 0 when size > 0")
 
 
+@dataclass(frozen=True)
+class FundingEntry:
+    """One hourly funding payment on one coin, from the account's point of
+    view: `usdc` is signed, positive when received. A short receives funding
+    while the rate is positive, and the hedge is a short."""
+
+    time_ms: int
+    coin: str
+    usdc: Decimal  # signed; > 0 received, < 0 paid
+    szi: Decimal  # the signed venue position the payment was computed on
+    funding_rate: Decimal  # the hourly rate applied
+
+
 @runtime_checkable
 class CoreVenue(Protocol):
     """What the perp leg needs from Hyper Core. Reads return typed value objects;
     writes are IOC and may partial-fill. Deferred methods (transfers, isolated
-    margin, funding) are declared as comments so the protocol's eventual shape
+    margin) are declared as comments so the protocol's eventual shape
     is known without building them now.
 
     `runtime_checkable` so a test stub can be checked with `isinstance` in the
@@ -182,6 +195,12 @@ class CoreVenue(Protocol):
     def sz_decimals(self, coin: str) -> int:
         """The asset's size-decimals from venue metadata -- feeds
         `hl_precision.normalize_sz` / `normalize_px` (never hardcode)."""
+        ...
+
+    def funding_since(self, address: str, since_ms: int) -> list[FundingEntry]:
+        """Every funding payment to `address` from `since_ms` (inclusive, epoch
+        milliseconds) on, all coins, in time order. The venue's ledger is the
+        record: nothing here is cached, so a repeated call re-reads it whole."""
         ...
 
     # writes act on the venue's own signing account.
@@ -220,7 +239,6 @@ class CoreVenue(Protocol):
     # deferred -- declared, not implemented yet:
     # def adjust_isolated_margin(self, coin: str, usd_delta: Decimal) -> None: ...
     # def transfer_out(self, amount: Decimal) -> TransferReceipt: ...
-    # def funding_since(self, address: str, since_ms: int) -> list[FundingEntry]: ...
 
 
 class CoreVenueError(RuntimeError):

@@ -219,6 +219,9 @@ When changing how the bot hedges.
   master, not the agent wallet); the constructor checks it.
 - Integer settings must be `int`: a float leverage signs for the wrong
   address.
+- `PerpLeg.funding_received(since_ms)`: the funding payments on the leg's
+  coin and account since `since_ms` (epoch milliseconds, inclusive), as
+  `FundingEntry` values. The tick does not read it.
 - `AlphaBot.tick` calls it every tick; `AlphaBot.start` calls
   `apply_leverage`.
 
@@ -232,8 +235,8 @@ perp leg asks of it.
   on HyperEVM. It has no contracts: every action is signed JSON posted to
   the exchange API.
 - Callers use only the `CoreVenue` protocol: reads (`account_value`,
-  `venue_position`, `mid`, `sz_decimals`) and writes (`set_leverage`,
-  `order`). A test stub (`tests/core_stubs.py`) or the real exchange can
+  `venue_position`, `mid`, `sz_decimals`, `funding_since`) and writes
+  (`set_leverage`, `order`). A test stub (`tests/core_stubs.py`) or the real exchange can
   stand behind it.
 - Money is `Decimal` at this boundary, never `float`.
 - One venue position per (account, coin): `venue_position` returns it as a
@@ -269,6 +272,23 @@ perp leg asks of it.
   price, leverage below 1 or not a plain `int`) raise `ValueError` before
   anything is sent. A float leverage would sign for the wrong address
   (`core_venue.require_plain_int`; `PerpLegConfig` checks it too).
+- Funding: Hyper Core pays or charges funding on a perp position every
+  hour. `funding_since(address, since_ms)` reads the account's payments,
+  all coins, from the `userFunding` ledger, as `FundingEntry` values
+  (`usdc` signed, positive when received; a short receives funding while
+  the rate is positive). Nothing is cached: each call re-reads the ledger.
+  - One response carries at most `FUNDING_PAGE_SIZE` (500) entries, so
+    `CoreVenueHL.funding_since` pages. Each page starts *at* the previous
+    page's latest timestamp, not after it: payments on several coins share
+    a timestamp, and a page can end inside such a group. The overlap is
+    dropped by `(time, coin)`, one payment per coin per funding event.
+  - Paging ends at the first page with nothing new, not at a short page: a
+    trimmed response would otherwise end it early with a short total and no
+    error. That costs one extra request per call.
+  - Raised as `CoreVenueError`: a payment from before the requested start,
+    a record that is not a funding payment or does not parse (a timestamp
+    that is not a plain `int` included), and a full page with nothing new
+    (paging could not move past it).
 - Orders are immediate-or-cancel only: nothing rests on the book.
 - Every SDK call times out after `HTTP_TIMEOUT_S` (10 s).
 - `main.py` builds it; the perp leg uses it.

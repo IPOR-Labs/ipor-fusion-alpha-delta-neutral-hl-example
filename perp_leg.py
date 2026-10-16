@@ -24,6 +24,7 @@ from core_venue import (
     CoreVenueError,
     CoreVenueUncertainError,
     Fill,
+    FundingEntry,
     require_funded,
     require_plain_int,
 )
@@ -190,6 +191,15 @@ class PerpLeg:
         exist", which reads as a signing bug and is debugged as one."""
         self.require_funded()
         self._venue.set_leverage(self._config.coin, self._config.leverage)
+
+    def funding_received(self, since_ms: int) -> list[FundingEntry]:
+        """The funding payments on this leg's coin and account since `since_ms`
+        (epoch ms, inclusive), in time order; each `usdc` is + when received."""
+        return [
+            entry
+            for entry in self._venue.funding_since(self._config.address, since_ms)
+            if entry.coin == self._config.coin
+        ]
 
     def read_short_btc(self) -> Decimal:
         """The short currently held, as a positive magnitude (0 when flat).
