@@ -47,10 +47,8 @@ def units_to_str(raw: int, decimals: int) -> str:
 
 def usd_to_str(value: Fraction | Decimal) -> str:
     """A USD figure as the logs carry it: a decimal string to the cent."""
-    # Exact, unlike `float`; `Fraction` takes a format spec only from 3.12.
-    if isinstance(value, Fraction):
-        value = Decimal(value.numerator) / Decimal(value.denominator)
-    return f"{value:.2f}"
+    # Exact, unlike `float`: half to even on the true value.
+    return f"{Fraction(value):.2f}"
 
 
 def configure(

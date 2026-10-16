@@ -541,8 +541,17 @@ def read_totals(totals: TotalsReads) -> VaultTotals:
     )
 
 
-def format_usd(value: Fraction | Decimal | float) -> str:
-    return f"${float(value):,.2f}"
+def format_usd(value: Fraction | Decimal, places: int = 2) -> str:
+    """Rounded as `usd_to_str` rounds the JSON, so the two never differ by a
+    cent."""
+    return f"${Fraction(value):,.{places}f}"
+
+
+def format_signed_usd(value: Fraction | Decimal, places: int = 2) -> str:
+    """`+$0.53`, `-$0.53`; signed by the exact value, so a drift below a cent
+    still shows its direction (`-$0.00`), and only 0 is unsigned."""
+    sign = "+" if value > 0 else "-" if value < 0 else ""
+    return f"{sign}{format_usd(abs(value), places)}"
 
 
 # The column `format_status`'s values start at.
@@ -582,22 +591,12 @@ def format_vault(status: Status) -> str:
             ),
             format_field("cache drift", format_signed_usd(status.cache_drift_usd)),
             format_field("supply", f"{supply:,.4f} shares"),
-            format_field("share price", format_usdc(totals.share_price)),
+            format_field(
+                "share price",
+                format_usd(status.usdc_to_usd(totals.share_price), places=4),
+            ),
         ],
     )
-
-
-def format_signed_usd(value: Fraction) -> str:
-    """`+$0.53`, `-$0.53`; signed by the exact value, so a drift below a cent
-    still shows its direction (`-$0.00`), and only 0 is unsigned."""
-    sign = "+" if value > 0 else "-" if value < 0 else ""
-    return f"{sign}{format_usd(abs(value))}"
-
-
-def format_usdc(units: int) -> str:
-    """USDC units for a person, to four places; `-$1.8462` when negative."""
-    sign = "-" if units < 0 else ""
-    return f"{sign}${Decimal(abs(units)).scaleb(-hyperevm.USDC_DECIMALS):,.4f}"
 
 
 def format_spot(status: Status) -> str:
@@ -645,10 +644,9 @@ def format_funding(funding: Sequence[FundingEntry]) -> str | None:
     if not funding:
         return None
     total = sum((entry.usdc for entry in funding), Decimal(0))
-    sign = "+" if total > 0 else "-" if total < 0 else ""
     count = f"{len(funding)} payment{'' if len(funding) == 1 else 's'}"
     first = datetime.fromtimestamp(min(e.time_ms for e in funding) / 1000)
-    return f"{sign}${abs(total):,.4f}, {count} since {first:%Y-%m-%d %H:%M}"
+    return f"{format_signed_usd(total, places=4)}, {count} since {first:%Y-%m-%d %H:%M}"
 
 
 def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):

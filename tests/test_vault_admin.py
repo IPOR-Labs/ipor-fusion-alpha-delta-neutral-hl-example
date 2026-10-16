@@ -28,6 +28,7 @@ from tests.core_stubs import StubVenue, funding_entry, short_position
 from tests.test_config import env
 from tests.test_tick import _UBTC, _USDC, MID, StubSpotLeg, bot
 from tests.test_tick import config as tick_config
+from logging_config import usd_to_str
 from provisioning import scrub_urls
 from spot_leg import SpotLeg
 from vault_admin import (
@@ -42,6 +43,7 @@ from vault_admin import (
     format_funding,
     format_signed_usd,
     format_status,
+    format_usd,
     json_output,
     _parser,
     parse_since,
@@ -576,6 +578,22 @@ def test_funding_that_nets_to_zero_has_no_sign(warsaw: None):
         funding_entry(1_790_683_200_051, "-0.0001"),
     )
     assert format_funding(netted) == "$0.0000, 2 payments since 2026-09-29 13:00"
+
+
+@pytest.mark.parametrize(
+    ("usd", "text", "json"),
+    [
+        (Fraction(5, 1_000), "$0.00", "0.00"),
+        (Fraction(15, 1_000), "$0.02", "0.02"),
+        (Fraction(123_456_789, 100), "$1,234,567.89", "1234567.89"),
+    ],
+)
+def test_format_usd_rounds_half_cents_as_the_json_does(
+    usd: Fraction, text: str, json: str
+):
+    """Half to even, exactly: a `float` would make $0.005 a cent."""
+    assert format_usd(usd) == text
+    assert usd_to_str(usd) == json
 
 
 def test_a_flat_vault_has_no_delta_direction():
