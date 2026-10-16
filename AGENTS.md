@@ -14,8 +14,10 @@ uv run pytest
 uv run ruff format ./ ; uv run ruff check ./
 ```
 
-- The fork suite (`-m fork`) takes over a minute; run it in the background
-  if your tooling allows. The offline tests (`-m 'not fork'`) take seconds.
+- The fork suite (`-m fork`) takes about half a minute, less with
+  `FORK_CACHE_DIR` set (`docs/DEVELOPMENT.md`, "Running the tests"); run
+  it in the background if your tooling allows. The offline tests
+  (`-m 'not fork'`) take seconds.
 - Give pytest `< /dev/null`, and give `rg` an explicit path: a command that
   reads stdin with none attached waits forever.
 
