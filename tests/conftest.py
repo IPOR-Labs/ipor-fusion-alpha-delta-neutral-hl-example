@@ -1,6 +1,7 @@
 import os
 from dataclasses import dataclass
 from fractions import Fraction
+from pathlib import Path
 
 import pytest
 from ipor_fusion import (
@@ -17,11 +18,12 @@ from ipor_fusion.core.fusion_factory import FusionFactory, FusionInstance
 from ipor_fusion.types import Amount, MarketId, Period
 
 from tests import hyperevm, price_feed, univ3
-from tests.anvil import AnvilForkContainer
+from tests.anvil import AnvilForkContainer, pinned_fork_block
 from tests.constants import TEST_PRIVATE_KEY, TEST_WALLET
 from tests.forked_context import ForkedWeb3Context
 
 FORK_URL_ENV = "FORK_PROVIDER_URL"
+FORK_CACHE_DIR_ENV = "FORK_CACHE_DIR"
 
 SWAPPER_MARKET = MarketId(IporFusionMarkets.UNIVERSAL_TOKEN_SWAPPER_V2)
 ERC20_MARKET = MarketId(IporFusionMarkets.ERC20_VAULT_BALANCE)
@@ -72,8 +74,8 @@ def usdc_per_ubtc(ctx: Web3Context) -> Fraction:
 
 @pytest.fixture(scope="session")
 def fork_url() -> str:
-    # Deliberately os.environ only, no .env: the fork source is the single
-    # environment-supplied test input, and it must fail loudly.
+    # Deliberately os.environ only, no .env: the fork source is the one
+    # required environment-supplied test input, and it must fail loudly.
     url = os.environ.get(FORK_URL_ENV)
     if not url:
         pytest.fail(
@@ -85,7 +87,21 @@ def fork_url() -> str:
 
 @pytest.fixture(scope="session")
 def anvil(fork_url: str):
-    with AnvilForkContainer(fork_url) as container:
+    """The fork: the latest block, or with FORK_CACHE_DIR set, a pinned block
+    whose fetched state anvil keeps in that directory across runs."""
+    cache_env = os.environ.get(FORK_CACHE_DIR_ENV)
+    if not cache_env:
+        with AnvilForkContainer(fork_url) as container:
+            yield container
+        return
+    # Absolute: Docker reads a relative bind source as a volume name.
+    cache_dir = Path(cache_env).expanduser().resolve()
+    block = pinned_fork_block(
+        cache_dir, lambda: Web3Context.from_url(fork_url).web3.eth.block_number
+    )
+    with AnvilForkContainer(
+        fork_url, fork_block_number=block, cache_dir=cache_dir / "anvil"
+    ) as container:
         yield container
 
 
