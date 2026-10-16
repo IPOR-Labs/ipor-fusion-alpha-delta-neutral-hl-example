@@ -1,0 +1,469 @@
+"""Operator commands for the mainnet vault: provision it, verify it, deposit.
+
+    uv run python3 vault_admin.py provision [--name ...] [--symbol ...]
+    uv run python3 vault_admin.py verify --vault 0x... --price-manager 0x...
+    uv run python3 vault_admin.py deposit --vault 0x... --price-manager 0x... --usdc 87
+    uv run python3 vault_admin.py big-blocks-off
+
+Mainnet only: every command refuses to run unless `PROVIDER_URL` is HyperEVM
+mainnet (see `refuse_unless_mainnet`). The fork is provisioned by the test
+fixture instead; pointed at a fork, this tool would still toggle the real key's
+big-block flag on Hyper Core, which has no fork.
+
+The key comes from `PRIVATE_KEY` only, never from argv, where it would land in
+shell history. It signs both the EVM transactions and the big-block toggle,
+which Core accepts only from the EVM address itself, not from an agent.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+import traceback
+from collections.abc import Callable, Mapping
+from dataclasses import fields
+from decimal import Decimal, InvalidOperation
+from typing import TypeVar
+
+from dotenv import load_dotenv
+from eth_account import Account
+from eth_typing import ChecksumAddress
+from hyperliquid.exchange import Exchange
+from hyperliquid.utils.constants import MAINNET_API_URL
+from ipor_fusion import ERC20, PlasmaVault, Web3Context
+from ipor_fusion.core.fusion_factory import FusionInstance
+from ipor_fusion.types import Amount
+from web3 import Web3
+from web3.exceptions import TimeExhausted
+from web3.types import RPCEndpoint
+
+import hyperevm
+from config import ConfigError, is_local_rpc, read_secret
+from provisioning import (
+    PriceSources,
+    VaultStack,
+    clone_vault,
+    configure_vault,
+    scrub_urls,
+    verify,
+)
+
+T = TypeVar("T")
+
+MAINNET_PRICE_SOURCES = PriceSources(
+    usdc=hyperevm.USDC_PRICE_FEED, ubtc=hyperevm.UBTC_PRICE_FEED
+)
+DEFAULT_NAME = "Delta-Neutral BTC Demo"
+DEFAULT_SYMBOL = "dnBTCd"
+
+# Big blocks come about once a minute; the flag is expected well within two.
+BIG_BLOCK_TIMEOUT_S = 120.0
+# web3 stops waiting for a receipt after 120s, which a big-block transaction can
+# outlast while still in flight; this allows ~10 more big blocks for it to land.
+LANDING_TIMEOUT_S = 600.0
+POLL_S = 2.0
+CORE_TIMEOUT_S = 10.0
+# What HyperEVM's own node answers to web3_clientVersion ("hyperliquid evm
+# Mainnet"); anvil answers "anvil/v...".
+HYPEREVM_CLIENT_PREFIX = "hyperliquid evm"
+
+
+def refuse_unless_mainnet(
+    provider_url: str, node_identity: Callable[[], tuple[int, str]]
+) -> None:
+    """Raise `ConfigError` unless `provider_url` is a HyperEVM mainnet node.
+
+    Three tells, cheapest first. The URL, before connecting, so a fork that is
+    not running is refused as a fork rather than failing to connect (see
+    `config.is_local_rpc` for its limits). Then the chain id and the client
+    version, from `node_identity`: our anvil fork keeps chain id 999, but
+    reports itself as anvil however it is reached, a Docker service name
+    included, which the URL cannot show."""
+    if is_local_rpc(provider_url):
+        raise ConfigError(
+            f"PROVIDER_URL is a local node ({provider_url}), presumably a fork: "
+            f"this tool acts on mainnet and toggles the key's flag on real Core"
+        )
+    chain_id, client = node_identity()
+    if chain_id != hyperevm.CHAIN_ID:
+        raise ConfigError(
+            f"PROVIDER_URL serves chain {chain_id}, not HyperEVM ({hyperevm.CHAIN_ID})"
+        )
+    if not client.startswith(HYPEREVM_CLIENT_PREFIX):
+        raise ConfigError(
+            f"PROVIDER_URL runs {client!r}, not HyperEVM's node "
+            f"({HYPEREVM_CLIENT_PREFIX!r}...): a fork served at chain id 999?"
+        )
+
+
+def big_blocks_flag(ctx: Web3Context, address: ChecksumAddress) -> bool:
+    """The address's big-block flag, from HyperEVM's own RPC method."""
+    response = ctx.web3.provider.make_request(
+        RPCEndpoint("eth_usingBigBlocks"), [address]
+    )
+    if "result" not in response:
+        raise RuntimeError(f"eth_usingBigBlocks failed: {response.get('error')}")
+    return bool(response["result"])
+
+
+def mined_nonce(ctx: Web3Context, address: ChecksumAddress) -> int:
+    """How many transactions from `address` have been mined.
+
+    Only the "latest" count: HyperEVM's RPC does not support the "pending"
+    tag, so whether a transaction is still in flight has to be inferred from
+    this number not moving."""
+    return ctx.web3.eth.get_transaction_count(address, "latest")
+
+
+def wait_until(
+    condition: Callable[[], bool], timeout_s: float, what: str, poll_s: float = POLL_S
+) -> None:
+    """Poll `condition` until it holds; `TimeoutError` naming `what` if it
+    does not within `timeout_s`."""
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{what}: not after {timeout_s:.0f}s")
+        time.sleep(poll_s)
+
+
+def request_big_blocks(exchange: Exchange, enable: bool) -> None:
+    """Sign the flag change on Core; `RuntimeError` if Core rejects it."""
+    response = exchange.use_big_blocks(enable)
+    if response.get("status") != "ok":
+        raise RuntimeError(f"use_big_blocks({enable}) rejected: {response}")
+
+
+def set_big_blocks(
+    exchange: Exchange,
+    enable: bool,
+    flag: Callable[[], bool],
+    *,
+    force: bool = False,
+    timeout_s: float = BIG_BLOCK_TIMEOUT_S,
+    poll_s: float = POLL_S,
+) -> None:
+    """Set the signer's big-block flag and wait until the EVM side reports it.
+
+    Reads the flag before signing anything on Core, so an RPC that cannot
+    report it (a fork has no `eth_usingBigBlocks`) fails before the real flag
+    changes rather than after, and a flag already set sends nothing -- unless
+    `force`, for a change Core may have accepted that the EVM does not show
+    yet. Waits rather than trusting the exchange's "ok": the next transaction
+    is routed by the flag the EVM sees, not by the one Core has accepted."""
+    if not force and flag() == enable:
+        return
+    request_big_blocks(exchange, enable)
+    wait_until(
+        lambda: flag() == enable, timeout_s, f"big-block flag set to {enable}", poll_s
+    )
+
+
+def with_big_blocks(
+    action: Callable[[], T],
+    exchange: Exchange,
+    flag: Callable[[], bool],
+    nonce: Callable[[], int],
+    *,
+    flag_timeout_s: float = BIG_BLOCK_TIMEOUT_S,
+    landing_timeout_s: float = LANDING_TIMEOUT_S,
+    poll_s: float = POLL_S,
+) -> T:
+    """`action`'s result, with the big-block flag on for it alone.
+
+    From the moment the switch-on is sent, the flag is switched off again
+    whatever happens, and without trusting the EVM's reading of it: a
+    switch-on that timed out, or whose answer was lost, can still land, and a
+    cleanup that believed "already off" would leave it on. A redundant
+    switch-off costs nothing. Left on, every transaction from the key, the
+    bot's included, waits for a big block.
+
+    Two exceptions, both warnings rather than errors, since `action` has
+    already happened (a clone that cannot be undone):
+
+    - `action` gave up waiting for a receipt (`TimeExhausted`) and `nonce`
+      does not move within `landing_timeout_s`, or cannot be read: the flag
+      stays on. The transaction is still in flight, it fits only a big block,
+      and clearing the flag under it would strand it and every later nonce;
+    - clearing the flag fails. What follows works in big blocks too, only
+      slower."""
+    is_switch_off_needed = False
+    in_flight_from: int | None = None
+    try:
+        # Read before signing: an RPC without the flag fails here, unchanged.
+        already_on = flag()
+        # Before the request, not after: a request that raises may still have
+        # reached Core (a lost answer), and then only a switch-off undoes it.
+        is_switch_off_needed = True
+        if not already_on:
+            request_big_blocks(exchange, True)
+        wait_until(flag, flag_timeout_s, "big-block flag set to True", poll_s)
+        sent_from = nonce()
+        try:
+            return action()
+        except TimeExhausted:
+            in_flight_from = sent_from
+            raise
+    finally:
+        if is_switch_off_needed:
+            _clear_big_blocks(
+                exchange,
+                flag,
+                nonce,
+                in_flight_from,
+                flag_timeout_s=flag_timeout_s,
+                landing_timeout_s=landing_timeout_s,
+                poll_s=poll_s,
+            )
+
+
+def _clear_big_blocks(
+    exchange: Exchange,
+    flag: Callable[[], bool],
+    nonce: Callable[[], int],
+    in_flight_from: int | None,
+    *,
+    flag_timeout_s: float,
+    landing_timeout_s: float,
+    poll_s: float,
+) -> None:
+    """`with_big_blocks`'s cleanup: warns, never raises, so the action's own
+    outcome is what reaches the caller."""
+    if in_flight_from is not None:
+        try:
+            wait_until(
+                lambda: nonce() > in_flight_from,
+                landing_timeout_s,
+                "the in-flight transaction mined",
+                poll_s,
+            )
+        except Exception as exc:
+            _warn(
+                f"big-block flag left ON: a transaction from the key may still "
+                f"be in flight ({type(exc).__name__}: {scrub_urls(str(exc))}), "
+                f"and it fits only a big block. Run `vault_admin.py "
+                f"big-blocks-off` once it has landed, before starting the bot"
+            )
+            return
+    try:
+        set_big_blocks(
+            exchange, False, flag, force=True, timeout_s=flag_timeout_s, poll_s=poll_s
+        )
+    except Exception as exc:
+        _warn(
+            f"big-block flag not cleared ({type(exc).__name__}: "
+            f"{scrub_urls(str(exc))}); run `vault_admin.py big-blocks-off` "
+            f"before starting the bot"
+        )
+
+
+def parse_usdc(raw: str) -> Amount:
+    """A positive USDC amount, e.g. "87.5", in token units."""
+    try:
+        value = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ConfigError(f"--usdc must be a number; got {raw!r}") from exc
+    units = value.scaleb(hyperevm.USDC_DECIMALS)
+    if not value.is_finite() or value <= 0 or units != units.to_integral_value():
+        raise ConfigError(
+            f"--usdc must be positive with at most {hyperevm.USDC_DECIMALS}"
+            f" decimals; got {raw!r}"
+        )
+    return Amount(int(units))
+
+
+def confirm(prompt: str) -> bool:
+    return input(f"{prompt} Type 'yes' to proceed: ").strip() == "yes"
+
+
+def report(problems: list[str]) -> int:
+    """Print `verify`'s findings and PASS or FAIL; the process exit code."""
+    for problem in problems:
+        print(problem)
+    if problems:
+        print(f"FAIL: {len(problems)} problem(s)")
+        return 1
+    print("PASS")
+    return 0
+
+
+def cmd_provision(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    """Clone in a big block, configure, then verify; the exit code."""
+    signer = _signer(ctx)
+    if not confirm(
+        f"Clone '{args.name}' ({args.symbol}) on HyperEVM mainnet, owned by"
+        f" {signer}. Not resumable: a failed run leaves a vault behind."
+    ):
+        return 1
+    gas_used: dict[str, int] = {}
+
+    def clone() -> FusionInstance:
+        """Clone and print the new stack's addresses."""
+        instance = clone_vault(
+            ctx, name=args.name, symbol=args.symbol, gas_used=gas_used
+        )
+        # At once, before anything else can fail: the run is not resumable, so
+        # this is the only record of where the vault stack is.
+        print("cloned:")
+        for field in fields(instance):
+            print(f"  {field.name}: {getattr(instance, field.name)}")
+        return instance
+
+    instance = with_big_blocks(
+        clone,
+        _exchange(env),
+        lambda: big_blocks_flag(ctx, signer),
+        lambda: mined_nonce(ctx, signer),
+    )
+    configure_vault(ctx, instance, MAINNET_PRICE_SOURCES, gas_used=gas_used)
+    for label, gas in gas_used.items():
+        print(f"gas {label}: {gas}")
+    return report(
+        verify(ctx, VaultStack.from_instance(instance), MAINNET_PRICE_SOURCES)
+    )
+
+
+def cmd_verify(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    return report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES))
+
+
+def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    """Verify the vault first: the approval goes to whatever `--vault` says,
+    and a mistyped address would get the allowance."""
+    signer = _signer(ctx)
+    amount = parse_usdc(args.usdc)
+    if report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES)):
+        print(f"refusing to deposit into {args.vault}", file=sys.stderr)
+        return 1
+    usdc = ERC20(ctx, hyperevm.USDC)
+    held = usdc.balance_of(signer).call()
+    if held < amount:
+        raise ConfigError(f"{signer} holds {held} USDC units, less than {amount}")
+    usdc_amount = Decimal(int(amount)).scaleb(-hyperevm.USDC_DECIMALS)
+    if not confirm(
+        f"Deposit {usdc_amount} USDC ({amount} units) from {signer} into {args.vault}."
+    ):
+        return 1
+    vault = PlasmaVault(ctx, args.vault)
+    usdc.approve(args.vault, amount).send()
+    vault.deposit(amount, signer).send()
+    print(f"shares held by {signer}: {vault.balance_of(signer).call()}")
+    print(f"vault total assets: {vault.total_assets().call()} USDC units")
+    return 0
+
+
+def cmd_big_blocks_off(
+    args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]
+):
+    """Clear the signer's big-block flag. Only once any big-block transaction
+    from the key has landed: cleared under one in flight, it is stranded."""
+    signer = _signer(ctx)
+    set_big_blocks(_exchange(env), False, lambda: big_blocks_flag(ctx, signer))
+    print(f"big blocks off for {signer}")
+    return 0
+
+
+def _read_stack(ctx: Web3Context, args: argparse.Namespace) -> VaultStack:
+    """The stack named by `--vault` and `--price-manager`; `ConfigError` if
+    the vault address does not answer as a PlasmaVault."""
+    try:
+        return VaultStack.read(ctx, args.vault, args.price_manager)
+    except Exception as exc:
+        raise ConfigError(
+            f"{args.vault} does not read as a PlasmaVault: "
+            f"{type(exc).__name__}: {scrub_urls(str(exc))}"
+        ) from exc
+
+
+def _warn(message: str) -> None:
+    print(f"WARNING: {message}", file=sys.stderr)
+
+
+def _signer(ctx: Web3Context) -> ChecksumAddress:
+    """The signer's address; `ConfigError` if there is no key."""
+    if ctx.signer is None:
+        raise ConfigError("PRIVATE_KEY is not set")
+    return ctx.signer
+
+
+def _exchange(env: Mapping[str, str]) -> Exchange:
+    """A mainnet Core client signing with the EVM key itself, not an agent."""
+    return Exchange(
+        Account.from_key(read_secret("PRIVATE_KEY", env)),
+        MAINNET_API_URL,
+        timeout=CORE_TIMEOUT_S,
+    )
+
+
+def _address(raw: str) -> ChecksumAddress:
+    """argparse type for an EVM address, checksummed."""
+    try:
+        return Web3.to_checksum_address(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not an EVM address: {raw!r}") from exc
+
+
+def _parser() -> argparse.ArgumentParser:
+    """One subcommand per `cmd_*`, each dispatched through `run`."""
+    parser = argparse.ArgumentParser(
+        description="Operator commands for the mainnet vault."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    provision = commands.add_parser("provision", help="clone and set up a vault")
+    provision.add_argument("--name", default=DEFAULT_NAME)
+    provision.add_argument("--symbol", default=DEFAULT_SYMBOL)
+    provision.set_defaults(run=cmd_provision)
+
+    check = commands.add_parser("verify", help="read a vault back and check it")
+    check.add_argument("--vault", type=_address, required=True)
+    check.add_argument("--price-manager", type=_address, required=True)
+    check.set_defaults(run=cmd_verify)
+
+    deposit = commands.add_parser("deposit", help="deposit the signer's USDC")
+    deposit.add_argument("--vault", type=_address, required=True)
+    deposit.add_argument("--price-manager", type=_address, required=True)
+    deposit.add_argument("--usdc", required=True, help="amount, e.g. 87.5")
+    deposit.set_defaults(run=cmd_deposit)
+
+    off = commands.add_parser(
+        "big-blocks-off",
+        help="clear the signer's big-block flag, once the clone has landed",
+    )
+    off.set_defaults(run=cmd_big_blocks_off)
+    return parser
+
+
+def main(argv: list[str], env: Mapping[str, str]) -> int:
+    """Parse, refuse anything but mainnet, run one command; the exit code:
+    0 done, 1 failed or declined, 2 refused."""
+    args = _parser().parse_args(argv)
+    try:
+        provider_url = env.get("PROVIDER_URL")
+        if not provider_url:
+            raise ConfigError("PROVIDER_URL is not set")
+        refuse_unless_mainnet(provider_url, lambda: _node_identity(provider_url))
+        ctx = Web3Context.from_url(
+            url=provider_url, private_key=read_secret("PRIVATE_KEY", env)
+        )
+        return args.run(args, ctx, env)
+    except ConfigError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    except Exception:
+        # Scrubbed: an RPC URL in a traceback may carry an API key.
+        print(scrub_urls(traceback.format_exc()), file=sys.stderr)
+        return 1
+
+
+def _node_identity(provider_url: str) -> tuple[int, str]:
+    """Chain id and `web3_clientVersion` of the node at `provider_url`."""
+    web3 = Web3(Web3.HTTPProvider(provider_url))
+    return web3.eth.chain_id, web3.client_version
+
+
+if __name__ == "__main__":
+    load_dotenv()
+    sys.exit(main(sys.argv[1:], os.environ))

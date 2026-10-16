@@ -50,10 +50,13 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
 
 - Each test session deploys its own sandbox vault on the fork, funded from
   a large holder by impersonation. No mainnet funds or keys involved.
-- The sandbox vault is set up by `provisioning.provision`: clone, roles,
-  fuses, substrates, dependency graph, price sources. The tests check the
-  gas of each of its transactions against mainnet's block limits: only the
-  clone may need a big block.
+- The sandbox vault is set up by `provisioning.provision` (`clone_vault`,
+  then `configure_vault`: roles, fuses, substrates, dependency graph, price
+  sources), the same code `vault_admin.py provision` runs on mainnet. The
+  tests check the gas of each of its transactions against mainnet's block
+  limits: only the clone may need a big block.
+- `tests/test_vault_admin.py`: the mainnet refusals (one of them against
+  the fork) and the big-block flag handling, over stubs.
 - `provisioning.verify` reads a vault back and lists every difference from
   what `provision` sets up (a failed read included); the sandbox tests
   assert it finds none. Not checked: balance fuses (their only SDK read

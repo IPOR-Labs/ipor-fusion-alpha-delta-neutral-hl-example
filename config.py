@@ -117,7 +117,7 @@ class AppConfig:
         # way we actually run a fork (anvil in a container on localhost). It
         # proves nothing about a fork served from a public address; it is a
         # guardrail on the likely mistake, not a chain-identity check.
-        if self.core_network.is_mainnet and _is_local_rpc(self.provider_url):
+        if self.core_network.is_mainnet and is_local_rpc(self.provider_url):
             raise ConfigError(
                 f"HL_NETWORK=mainnet with a local PROVIDER_URL "
                 f"({self.provider_url}): orders would be signed against real "
@@ -190,12 +190,13 @@ def _missing(env: Mapping[str, str], names: tuple[str, ...]) -> list[str]:
     return [name for name in names if not env.get(name)]
 
 
-def _is_local_rpc(url: str) -> bool:
+def is_local_rpc(url: str) -> bool:
     """Whether `url` points at this machine or a private network.
 
-    Used only to refuse the mainnet-Core-plus-forked-EVM pairing; a hostname
-    that does not resolve to a literal address is treated as remote, since
-    guessing is worse than the check it feeds admitting its own limits."""
+    A heuristic for refusing to act on mainnet Core while the EVM side is
+    probably a fork: in `AppConfig` and in `vault_admin`. A hostname that does
+    not resolve to a literal address is treated as remote, since guessing is
+    worse than the check it feeds admitting its own limits."""
     host = urlparse(url).hostname
     if host is None:
         return False

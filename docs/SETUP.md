@@ -8,6 +8,9 @@ How to set up and run the alpha bot. To change or extend it, read
 - [Install](#install) – software and dependencies. For a new checkout.
 - [Configuration](#configuration) – the `.env` file, every variable, the
   Hyper Core accounts, where the keys belong. Before the first run.
+- [Creating and funding the vault](#creating-and-funding-the-vault) –
+  `vault_admin.py`: create the Plasma Vault on HyperEVM mainnet, check it,
+  deposit; small vs big blocks. Once per vault, before the first run.
 - [Running](#running) – start the alpha bot; what startup checks; what a
   tick does and logs.
 
@@ -99,6 +102,58 @@ Refused at startup:
   only. Never fund it. Its `PROVIDER_URL` is empty on purpose: a mainnet
   endpoint next to this key would sign mainnet transactions with a key
   everybody has.
+
+## Creating and funding the vault
+
+`vault_admin.py`: create the Plasma Vault on HyperEVM mainnet, check it,
+deposit into it. Once per vault, before the first run; `verify` at any time.
+
+- `uv run python vault_admin.py <command>`:
+  - `provision [--name NAME] [--symbol SYMBOL]`: clone a vault from the
+    Fusion factory and set it up for the alpha bot (roles, swapper fuse,
+    balance fuses, market substrates, dependency graph, price sources),
+    then `verify` it. Prints the new addresses first: keep them
+    (`plasma_vault` goes into `PLASMA_VAULT_ADDRESS`). Defaults:
+    `DEFAULT_NAME` ("Delta-Neutral BTC Demo"), `DEFAULT_SYMBOL` ("dnBTCd").
+  - `verify --vault ADDRESS --price-manager ADDRESS`: read the vault back;
+    prints each difference from what `provision` sets up, then `FAIL`, or
+    `PASS`.
+  - `deposit --vault ADDRESS --price-manager ADDRESS --usdc AMOUNT`:
+    `verify`, then deposit the alpha bot signer's USDC. Refuses a vault that
+    fails `verify`.
+  - `big-blocks-off`: clear the alpha bot signer's big-block flag (below).
+- Reads `PROVIDER_URL` and `PRIVATE_KEY` only (environment or `.env`). The
+  alpha bot signer becomes the vault's owner and holds every role
+  `provision` grants: one key creates the vault and runs the alpha bot.
+- The signer needs HYPE for gas (the clone alone uses about 9M gas) and,
+  for `deposit`, the USDC.
+- `provision` and `deposit` ask you to type `yes` before sending.
+- `provision` cannot resume: a run that fails part-way leaves a partly set
+  up vault, and running it again clones a new one. Price sources are set
+  last, so a vault that `verify` passes is complete.
+- Mainnet only. Refused, before anything is sent: a local `PROVIDER_URL`, a
+  chain other than HyperEVM (`hyperevm.CHAIN_ID`, 999), and a node that does
+  not identify itself as HyperEVM's own (`web3_clientVersion` starting with
+  "hyperliquid evm"). Third-party RPC providers identify differently, so use
+  `https://rpc.hyperliquid.xyz/evm` for this tool.
+- Exit status: 0 done, 1 failed or declined, 2 refused.
+
+### Small and big blocks
+
+- HyperEVM makes two kinds of blocks: small ones (3M gas, about one per
+  second) and big ones (30M gas, about one per minute). An address's
+  transactions all go into one kind, set by a per-address flag on Hyper
+  Core. The key itself signs the change (not an agent wallet).
+- The clone (about 9M gas) fits only a big block. `provision` turns the
+  signer's flag on, clones, and turns it off again, whatever happens.
+  Everything else fits small blocks.
+- Left on, the flag makes every transaction from the key, the alpha bot's
+  included, wait for a big block.
+- One exception: when waiting for the clone's receipt times out, the clone
+  is still in flight and fits only a big block. `provision` then waits up
+  to `LANDING_TIMEOUT_S` (10 minutes) for it to land; if it does not, it
+  leaves the flag on and prints a warning. Run `big-blocks-off` once the
+  clone has landed, before starting the alpha bot.
 
 ## Running
 

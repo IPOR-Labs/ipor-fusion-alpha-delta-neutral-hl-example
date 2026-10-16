@@ -45,3 +45,13 @@ FEE_WHYPE_UBTC = 3000  # 0.30%
 
 # Vault-side slippage cap for the swapper market (WAD, 1e16 = 1%)
 SLIPPAGE_WAD = 10**16
+
+# Chain id of HyperEVM mainnet; our anvil fork keeps it too.
+CHAIN_ID = 999
+
+# Mainnet price feeds, AggregatorV3-shaped, read by a vault's own price
+# manager. USDC: a fixed $1, the source two production Fusion vaults use.
+# UBTC: RedStone's push feed, the base feed of Morpho's UBTC/USDT0 market
+# (8 decimals). Read on-chain 2026-09-28. The fork tests stub their own.
+USDC_PRICE_FEED = Web3.to_checksum_address("0x2bB010b50dC49173a55EB75DC0B1de21e668C1f9")
+UBTC_PRICE_FEED = Web3.to_checksum_address("0x7d05cd5159f38694a7d4dbf58957146a63c8ad5a")

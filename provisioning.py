@@ -19,6 +19,11 @@ Not resumable. A vault can be neither deleted nor renamed, so a run that fails
 part-way leaves a half-provisioned one behind, and rerunning clones a fresh
 vault. Price sources are registered last: a vault that prices UBTC was
 provisioned completely. `verify` reads a vault back and reports what differs.
+
+`provision` runs `clone_vault` and then `configure_vault`. They are separate
+functions so that a caller can act between the two: on mainnet only the clone
+needs a big block, so the signer's big-block flag goes off after it and before
+the rest.
 """
 
 from __future__ import annotations
@@ -93,6 +98,45 @@ class PriceSources:
 
 
 @dataclass(frozen=True, slots=True)
+class VaultStack:
+    """The contracts of a vault stack that `verify` reads.
+
+    A `FusionInstance` names all of them but can only be decoded from the clone
+    receipt; this can also be rebuilt later from two addresses. The price
+    manager is not read back from the vault, since the vault's middleware
+    address is what `verify` checks it against."""
+
+    plasma_vault: ChecksumAddress
+    access_manager: ChecksumAddress
+    price_manager: ChecksumAddress
+
+    @classmethod
+    def from_instance(cls, instance: FusionInstance) -> VaultStack:
+        """The three addresses `verify` needs, from a decoded clone receipt."""
+        return cls(
+            plasma_vault=instance.plasma_vault,
+            access_manager=instance.access_manager,
+            price_manager=instance.price_manager,
+        )
+
+    @classmethod
+    def read(
+        cls,
+        ctx: Web3Context,
+        plasma_vault: ChecksumAddress,
+        price_manager: ChecksumAddress,
+    ) -> VaultStack:
+        """The stack of an existing vault, reading its access manager from the
+        vault; the price manager is taken as given, see the class docstring."""
+        access_manager = PlasmaVault(ctx, plasma_vault).get_access_manager_address()
+        return cls(
+            plasma_vault=plasma_vault,
+            access_manager=access_manager.call(),
+            price_manager=price_manager,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class Provisioned:
     """The vault stack created, and the gas of every transaction sent, by
     label, in sending order."""
@@ -104,21 +148,25 @@ class Provisioned:
 def provision(
     ctx: Web3Context, *, name: str, symbol: str, price_sources: PriceSources
 ) -> Provisioned:
-    owner = ctx.signer
-    if owner is None:
-        raise ValueError("provisioning sends transactions; ctx needs a signer")
+    """Clone and configure a vault in one go, owned by and granted to the
+    signer."""
     gas_used: dict[str, int] = {}
+    instance = clone_vault(ctx, name=name, symbol=symbol, gas_used=gas_used)
+    configure_vault(ctx, instance, price_sources, gas_used=gas_used)
+    return Provisioned(instance=instance, gas_used=gas_used)
 
-    def send(label: str, call: Call) -> TxReceipt:
-        receipt = call.send()
-        gas_used[label] = receipt["gasUsed"]
-        return receipt
 
+def clone_vault(
+    ctx: Web3Context, *, name: str, symbol: str, gas_used: dict[str, int]
+) -> FusionInstance:
+    """Deploy the vault stack, owned by the signer; the one transaction that
+    needs a big block on mainnet. Records its gas in `gas_used`."""
+    owner = _require_signer(ctx)
     factory = FusionFactory(ctx, hyperevm.FUSION_FACTORY)
     # From the receipt rather than a `.call()` preview: a clone by anyone else
     # landing in between would shift the previewed CREATE addresses.
-    instance = factory.decode_clone_receipt(
-        send(
+    return factory.decode_clone_receipt(
+        _send(
             "clone",
             factory.clone(
                 asset_name=name,
@@ -127,61 +175,100 @@ def provision(
                 redemption_delay_seconds=NO_DELAY,
                 owner=owner,
             ),
+            gas_used,
         )
     )
 
+
+def configure_vault(
+    ctx: Web3Context,
+    instance: FusionInstance,
+    price_sources: PriceSources,
+    *,
+    gas_used: dict[str, int],
+) -> None:
+    """Everything after the clone, each transaction small-block sized.
+    Records the gas of each in `gas_used`, by label, in sending order."""
+    owner = _require_signer(ctx)
+
     access_manager = AccessManager(ctx, instance.access_manager)
     for role in GRANTED_ROLES:
-        send(f"grant {role.name}", access_manager.grant_role(role, owner, NO_DELAY))
+        _send(
+            f"grant {role.name}",
+            access_manager.grant_role(role, owner, NO_DELAY),
+            gas_used,
+        )
 
     vault = PlasmaVault(ctx, instance.plasma_vault)
-    send("add swapper fuse", vault.add_fuses([hyperevm.SWAPPER_FUSE]))
-    send(
+    _send("add swapper fuse", vault.add_fuses([hyperevm.SWAPPER_FUSE]), gas_used)
+    _send(
         "add swapper balance fuse",
         vault.add_balance_fuse(SWAPPER_MARKET, hyperevm.SWAPPER_BALANCE_FUSE),
+        gas_used,
     )
-    send(
+    _send(
         "add ERC20 balance fuse",
         vault.add_balance_fuse(ERC20_MARKET, hyperevm.ERC20_BALANCE_FUSE),
+        gas_used,
     )
-    send(
+    _send(
         "grant swapper substrates",
         vault.grant_market_substrates(SWAPPER_MARKET, list(SWAPPER_SUBSTRATES)),
+        gas_used,
     )
-    send(
+    _send(
         "grant ERC20 substrates",
         vault.grant_market_substrates(ERC20_MARKET, list(ERC20_SUBSTRATES)),
+        gas_used,
     )
-    send(
+    _send(
         "wire dependency graph",
         vault.update_dependency_balance_graphs(
             [SWAPPER_MARKET], [list(SWAPPER_DEPENDENCIES)]
         ),
+        gas_used,
     )
 
     # Last, so that a priced UBTC means every step above landed.
     price_manager = PriceOracleMiddlewareManager(ctx, instance.price_manager)
     pairs = price_sources.by_symbol().values()
-    send(
+    _send(
         "register price sources",
         price_manager.set_assets_price_sources(
             [asset for asset, _ in pairs], [source for _, source in pairs]
         ),
+        gas_used,
     )
 
-    return Provisioned(instance=instance, gas_used=gas_used)
+
+def _require_signer(ctx: Web3Context) -> ChecksumAddress:
+    """The signer's address; `ValueError` if `ctx` cannot sign."""
+    if ctx.signer is None:
+        raise ValueError("provisioning sends transactions; ctx needs a signer")
+    return ctx.signer
+
+
+def _send(label: str, call: Call, gas_used: dict[str, int]) -> TxReceipt:
+    """Send `call`, recording its gas in `gas_used` under `label`."""
+    receipt = call.send()
+    gas_used[label] = receipt["gasUsed"]
+    return receipt
 
 
 def scrub_urls(text: str) -> str:
-    """`text` with every http(s) URL masked: an RPC URL may carry an API key."""
-    return re.sub(r"https?://\S+", "<url>", text)
+    """`text` with every http(s) URL masked: an RPC URL may carry an API key.
+
+    urllib3 connection errors quote the path alone, as `url: /v2/<key>`, so
+    that form is masked too."""
+    text = re.sub(r"https?://\S+", "<url>", text)
+    return re.sub(r"\burl: \S+", "url: <path>", text)
 
 
 T = TypeVar("T")
 
 
 def verify(
-    ctx: Web3Context, instance: FusionInstance, price_sources: PriceSources
+    ctx: Web3Context, stack: VaultStack, price_sources: PriceSources
 ) -> list[str]:
     """Read a vault back and list how it differs from what `provision` sets up,
     one problem per entry; empty means it checks out.
@@ -207,13 +294,13 @@ def verify(
             problems.append(f"{label}: read failed: {type(exc).__name__}: {message}")
             return None
 
-    access_manager = AccessManager(ctx, instance.access_manager)
+    access_manager = AccessManager(ctx, stack.access_manager)
     for role in GRANTED_ROLES:
         status = read_or_report(role.name, access_manager.has_role(role, owner))
         if status is not None and not status.is_member:
             problems.append(f"{owner} lacks {role.name}")
 
-    vault = PlasmaVault(ctx, instance.plasma_vault)
+    vault = PlasmaVault(ctx, stack.plasma_vault)
     fuses = read_or_report("fuses", vault.get_fuses())
     if fuses is not None and hyperevm.SWAPPER_FUSE not in fuses:
         problems.append(f"swapper fuse {hyperevm.SWAPPER_FUSE} not added")
@@ -247,16 +334,16 @@ def verify(
     middleware = read_or_report(
         "price oracle middleware", vault.get_price_oracle_middleware_address()
     )
-    if middleware is not None and middleware != instance.price_manager:
+    if middleware is not None and middleware != stack.price_manager:
         problems.append(
             f"vault prices through {middleware},"
-            f" not its own price manager {instance.price_manager}"
+            f" not its own price manager {stack.price_manager}"
         )
 
-    price_manager = PriceOracleMiddlewareManager(ctx, instance.price_manager)
+    price_manager = PriceOracleMiddlewareManager(ctx, stack.price_manager)
     # Revert-safe feed probes that return None and drop the cause: the SDK
     # exposes no public AggregatorV3 wrapper to put through `read`.
-    feeds = OracleMappingReader(ctx, instance.price_manager)
+    feeds = OracleMappingReader(ctx, stack.price_manager)
     expected_sources = price_sources.by_symbol()
     configured = read_or_report(
         "configured assets", price_manager.get_configured_assets()

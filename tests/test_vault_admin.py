@@ -1,0 +1,401 @@
+"""The mainnet operator CLI's guards. Offline, except the tests that need a
+node: what the fork calls itself, and `deposit` refusing an unverified vault.
+Provisioning and `verify` themselves run against the fork in test_sandbox.py."""
+
+from argparse import Namespace
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+from eth_typing import ChecksumAddress
+from ipor_fusion import ERC20, Web3Context
+from web3 import Web3
+from web3.exceptions import TimeExhausted
+
+import hyperevm
+from config import ConfigError
+from tests.anvil import AnvilForkContainer
+from tests.conftest import SANDBOX_PRICE_SOURCES, Sandbox
+from tests.constants import TEST_WALLET
+from provisioning import scrub_urls
+from vault_admin import (
+    _node_identity,
+    big_blocks_flag,
+    cmd_deposit,
+    parse_usdc,
+    refuse_unless_mainnet,
+    set_big_blocks,
+    with_big_blocks,
+)
+
+MAINNET_RPC = "https://rpc.hyperliquid.xyz/evm"
+MAINNET_NODE = (hyperevm.CHAIN_ID, "hyperliquid evm Mainnet")
+SIGNER = Web3.to_checksum_address("0x" + "ab" * 20)
+
+
+class FakeCore:
+    """Core's big-block flag as the EVM RPC reports it, `lag` reads after
+    `use_big_blocks` accepts a change, plus the key's mined nonce."""
+
+    def __init__(self, reject: bool = False, lag: int = 0):
+        self.flag = False
+        self.calls: list[bool] = []
+        self.reject = reject
+        self.lag = lag
+        self.nonce = 0
+        self._reads_until_applied = 0
+        self._requested = False
+
+    def use_big_blocks(self, enable: bool) -> Any:
+        """Record the request; accept it unless `reject`, applying it at once
+        or `lag` flag reads later."""
+        self.calls.append(enable)
+        if self.reject:
+            return {"status": "err", "response": "rejected"}
+        self._requested = enable
+        self._reads_until_applied = self.lag
+        if self.lag == 0:
+            self.flag = enable
+        return {"status": "ok", "response": {"type": "default"}}
+
+    def read_flag(self) -> bool:
+        """The flag as the EVM reports it; each read counts down the lag."""
+        if self._reads_until_applied > 0:
+            self._reads_until_applied -= 1
+            if self._reads_until_applied == 0:
+                self.flag = self._requested
+        return self.flag
+
+    def read_nonce(self) -> int:
+        return self.nonce
+
+
+def run(core: FakeCore, action, **kwargs):
+    """`with_big_blocks` around `action`, wired to `core`."""
+    return with_big_blocks(
+        action,
+        cast(Any, core),
+        core.read_flag,
+        core.read_nonce,
+        poll_s=0,
+        **kwargs,
+    )
+
+
+def ctx_answering(response: dict) -> Web3Context:
+    """A ctx whose RPC answers every raw request with `response`."""
+    provider = SimpleNamespace(make_request=lambda method, params: response)
+    return cast(Web3Context, SimpleNamespace(web3=SimpleNamespace(provider=provider)))
+
+
+# --- refusing anything but mainnet -----------------------------------------
+
+
+def test_refuses_another_chain():
+    with pytest.raises(ConfigError, match="not HyperEVM"):
+        refuse_unless_mainnet(MAINNET_RPC, lambda: (1, "hyperliquid evm Mainnet"))
+
+
+@pytest.mark.parametrize(
+    "url", ["http://localhost:8545", "http://127.0.0.1:8545", "http://10.0.0.2:8545"]
+)
+def test_refuses_a_local_node_before_connecting(url: str):
+    def node_identity() -> tuple[int, str]:
+        raise AssertionError("refused before connecting")
+
+    # Our anvil fork keeps chain id 999: the URL is the only tell here.
+    with pytest.raises(ConfigError, match="local node"):
+        refuse_unless_mainnet(url, node_identity)
+
+
+def test_accepts_mainnet():
+    refuse_unless_mainnet(MAINNET_RPC, lambda: MAINNET_NODE)
+
+
+def test_refuses_a_fork_behind_a_hostname(anvil: AnvilForkContainer):
+    # A Docker service name looks remote and the fork answers chain id 999;
+    # only the client version gives it away. Asked of the real anvil node, so
+    # a change in what anvil calls itself fails here, not on mainnet.
+    with pytest.raises(ConfigError, match="not HyperEVM's node"):
+        refuse_unless_mainnet(
+            "http://anvil:8545", lambda: _node_identity(anvil.http_url)
+        )
+
+
+# --- reading the flag -------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_the_flag_is_read_from_the_rpc(value: bool):
+    assert big_blocks_flag(ctx_answering({"result": value}), SIGNER) is value
+
+
+def test_an_rpc_without_the_flag_raises():
+    # What a fork answers: it has no eth_usingBigBlocks.
+    ctx = ctx_answering({"error": {"code": -32601, "message": "method not found"}})
+    with pytest.raises(RuntimeError, match="method not found"):
+        big_blocks_flag(ctx, SIGNER)
+
+
+# --- setting the flag -------------------------------------------------------
+
+
+def test_waits_for_the_evm_to_report_the_flag():
+    core = FakeCore(lag=3)
+    set_big_blocks(cast(Any, core), True, core.read_flag, poll_s=0)
+    assert core.flag is True
+    assert core.calls == [True]
+
+
+def test_times_out_if_the_evm_never_reports_the_flag():
+    core = FakeCore(lag=10**9)
+    with pytest.raises(TimeoutError, match="big-block flag set to True"):
+        set_big_blocks(cast(Any, core), True, core.read_flag, timeout_s=0, poll_s=0)
+
+
+def test_a_flag_already_set_signs_nothing():
+    core = FakeCore()
+    core.flag = True
+    set_big_blocks(cast(Any, core), True, core.read_flag)
+    assert core.calls == []
+
+
+def test_an_unreadable_flag_signs_nothing():
+    # A fork has no eth_usingBigBlocks: the read must fail before Core changes.
+    core = FakeCore()
+
+    def unreadable() -> bool:
+        raise RuntimeError("eth_usingBigBlocks failed")
+
+    with pytest.raises(RuntimeError):
+        set_big_blocks(cast(Any, core), True, unreadable)
+    assert core.calls == []
+
+
+# --- the flag around one action ---------------------------------------------
+
+
+def test_big_blocks_on_for_the_action_only():
+    core = FakeCore()
+    seen: list[bool] = []
+
+    def action() -> str:
+        seen.append(core.flag)
+        return "cloned"
+
+    assert run(core, action) == "cloned"
+    assert seen == [True]
+    assert core.calls == [True, False]
+    assert core.flag is False
+
+
+def test_big_blocks_off_after_a_failed_action():
+    core = FakeCore()
+
+    def action() -> None:
+        raise RuntimeError("clone reverted")
+
+    with pytest.raises(RuntimeError, match="clone reverted"):
+        run(core, action)
+    assert core.calls == [True, False]
+    assert core.flag is False
+
+
+def test_rejected_toggle_skips_the_action(capsys: pytest.CaptureFixture[str]):
+    core = FakeCore(reject=True)
+    ran: list[bool] = []
+
+    with pytest.raises(RuntimeError, match="rejected"):
+        run(core, lambda: ran.append(True))
+    assert ran == []
+    # Once a switch-on was sent, the switch-off is sent too, whatever Core said.
+    assert core.calls == [True, False]
+    assert "not cleared" in capsys.readouterr().err
+
+
+def test_a_slow_switch_on_is_still_switched_off(capsys: pytest.CaptureFixture[str]):
+    """Core accepts, the EVM does not show it in time: the switch-on raises,
+    and the flag can still turn on a moment later. The cleanup must sign the
+    switch-off anyway, not skip it because the EVM still reads "off"."""
+    core = FakeCore(lag=10**9)
+    ran: list[bool] = []
+
+    with pytest.raises(TimeoutError, match="set to True"):
+        run(core, lambda: ran.append(True), flag_timeout_s=0)
+    assert ran == []
+    assert core.calls == [True, False]
+
+
+def test_a_flag_already_on_is_switched_off_after():
+    core = FakeCore()
+    core.flag = True
+    assert run(core, lambda: "cloned") == "cloned"
+    assert core.calls == [False]
+    assert core.flag is False
+
+
+def test_an_unreadable_flag_signs_nothing_around_the_action():
+    core = FakeCore()
+
+    def unreadable() -> bool:
+        raise RuntimeError("eth_usingBigBlocks failed")
+
+    with pytest.raises(RuntimeError, match="eth_usingBigBlocks"):
+        with_big_blocks(lambda: "cloned", cast(Any, core), unreadable, core.read_nonce)
+    assert core.calls == []
+
+
+def test_failed_switch_off_keeps_the_clone(capsys: pytest.CaptureFixture[str]):
+    core = FakeCore()
+
+    def switch_off_rejected() -> str:
+        core.reject = True
+        return "cloned"
+
+    assert run(core, switch_off_rejected) == "cloned"
+    assert "big-blocks-off" in capsys.readouterr().err
+
+
+def test_a_transaction_in_flight_keeps_the_flag_on(
+    capsys: pytest.CaptureFixture[str],
+):
+    """A clone whose receipt wait timed out is still in flight, and fits only
+    a big block: clearing the flag under it would strand it and every later
+    nonce of the key."""
+    core = FakeCore()
+
+    def receipt_timed_out() -> None:
+        raise TimeExhausted("not in the chain after 120 seconds")
+
+    with pytest.raises(TimeExhausted):
+        run(core, receipt_timed_out, landing_timeout_s=0)
+    assert core.calls == [True]
+    assert core.flag is True
+    assert "left ON" in capsys.readouterr().err
+
+
+def test_a_transaction_that_lands_late_lets_the_flag_off():
+    core = FakeCore()
+
+    def receipt_timed_out() -> None:
+        core.nonce += 1  # mined just after web3 stopped waiting
+        raise TimeExhausted("not in the chain after 120 seconds")
+
+    with pytest.raises(TimeExhausted):
+        run(core, receipt_timed_out)
+    assert core.calls == [True, False]
+    assert core.flag is False
+
+
+def test_an_unreadable_nonce_keeps_the_flag_on(capsys: pytest.CaptureFixture[str]):
+    core = FakeCore()
+    reads = iter([0])
+
+    def nonce_then_rpc_down() -> int:
+        try:
+            return next(reads)
+        except StopIteration:
+            raise ConnectionError("RPC down") from None
+
+    def receipt_timed_out() -> None:
+        raise TimeExhausted("not in the chain after 120 seconds")
+
+    # The action's own exception is what reaches the caller, not the RPC's.
+    with pytest.raises(TimeExhausted):
+        with_big_blocks(
+            receipt_timed_out, cast(Any, core), core.read_flag, nonce_then_rpc_down
+        )
+    assert core.calls == [True]
+    assert "left ON" in capsys.readouterr().err
+
+
+def test_a_failure_before_sending_does_not_wait_for_a_landing():
+    core = FakeCore()
+
+    def reverted_in_estimate() -> None:
+        raise RuntimeError("execution reverted")
+
+    # The default landing timeout is 10 min: waiting at all would hang here.
+    with pytest.raises(RuntimeError, match="reverted"):
+        run(core, reverted_in_estimate)
+    assert core.calls == [True, False]
+
+
+# --- scrubbing --------------------------------------------------------------
+
+
+URLLIB3_ERROR = (
+    "HTTPSConnectionPool(host='rpc.example', port=443): Max retries exceeded "
+    "with url: /v2/SECRETKEY (Caused by ...)"
+)
+FULL_URL = "Could not reach https://rpc.example/v2/SECRETKEY"
+
+
+@pytest.mark.parametrize(
+    "text", [URLLIB3_ERROR, FULL_URL], ids=["bare path", "full URL"]
+)
+def test_scrub_urls_masks_a_key_in_either_form(text: str):
+    assert "SECRETKEY" not in scrub_urls(text)
+
+
+# --- deposit ---------------------------------------------------------------
+
+
+def deposit_args(
+    vault: ChecksumAddress, price_manager: ChecksumAddress, usdc: str = "1"
+) -> Namespace:
+    return Namespace(vault=vault, price_manager=price_manager, usdc=usdc)
+
+
+def allowance_to(alpha_ctx: Web3Context, spender: ChecksumAddress) -> int:
+    return ERC20(alpha_ctx, hyperevm.USDC).allowance(TEST_WALLET, spender).call()
+
+
+def test_deposit_refuses_an_address_that_is_not_a_vault(
+    alpha_ctx: Web3Context, sandbox: Sandbox
+):
+    not_a_vault = hyperevm.USDC
+    args = deposit_args(not_a_vault, sandbox.instance.price_manager)
+    with pytest.raises(ConfigError, match="does not read as a PlasmaVault"):
+        cmd_deposit(args, alpha_ctx, {})
+    assert allowance_to(alpha_ctx, not_a_vault) == 0
+
+
+def test_deposit_refuses_a_vault_that_fails_verify(
+    alpha_ctx: Web3Context, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+):
+    # The sandbox registers stub feeds, not the mainnet ones `deposit` expects.
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    vault = sandbox.instance.plasma_vault
+    allowed = allowance_to(alpha_ctx, vault)
+    args = deposit_args(vault, sandbox.instance.price_manager)
+    assert cmd_deposit(args, alpha_ctx, {}) == 1
+    assert allowance_to(alpha_ctx, vault) == allowed
+
+
+def test_deposit_refuses_more_than_the_signer_holds(
+    alpha_ctx: Web3Context, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES)
+    vault = sandbox.instance.plasma_vault
+    allowed = allowance_to(alpha_ctx, vault)
+    args = deposit_args(vault, sandbox.instance.price_manager, usdc="1000000000")
+    with pytest.raises(ConfigError, match="less than"):
+        cmd_deposit(args, alpha_ctx, {})
+    assert allowance_to(alpha_ctx, vault) == allowed
+
+
+# --- amounts ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "units"), [("87", 87_000_000), ("0.5", 500_000), ("1.000001", 1_000_001)]
+)
+def test_parse_usdc(raw: str, units: int):
+    assert parse_usdc(raw) == units
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "1.0000001", "NaN", "Infinity", "ten"])
+def test_parse_usdc_rejects(raw: str):
+    with pytest.raises(ConfigError, match="--usdc"):
+        parse_usdc(raw)

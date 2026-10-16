@@ -2,8 +2,8 @@
 
 from web3 import Web3
 
+import hyperevm
 from tests.anvil import AnvilForkContainer
-from tests.constants import HYPEREVM_CHAIN_ID
 from tests.forked_context import ForkedWeb3Context
 
 WHALE = Web3.to_checksum_address("0x2222222222222222222222222222222222222222")
@@ -11,7 +11,7 @@ SINK = Web3.to_checksum_address("0x1111111111111111111111111111111111111111")
 
 
 def test_fork_is_hyperevm(anvil: AnvilForkContainer):
-    assert anvil.get_web3().eth.chain_id == HYPEREVM_CHAIN_ID
+    assert anvil.get_web3().eth.chain_id == hyperevm.CHAIN_ID
 
 
 def test_impersonated_send(anvil: AnvilForkContainer):
