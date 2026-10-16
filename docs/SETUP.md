@@ -131,24 +131,26 @@ deposit into it, show both legs. Once per vault, before the first run;
     `verify`, then deposit the alpha bot signer's USDC. Refuses a vault that
     fails `verify`.
   - `big-blocks-off`: clear the alpha bot signer's big-block flag (below).
-  - `status [--since DATE] [--json | --no-json]`: print one line with both
-    legs of the vault the alpha bot trades, read as a tick reads them: idle
-    USDC, spot UBTC (and its USD value), the short (BTC and USD), the delta
-    ("spot ahead" = net long, "hedge ahead" = net short), the spot target,
-    the Core margin, the BTC feed price. Every USD value is at the vault's
-    feed price, the price the tick measures the delta at. Sends nothing:
-    safe beside a running alpha bot.
-    - The line ends with the funding the hedge has received on its coin
-      (Hyper Core pays or charges it every hour): the signed total to four
-      decimals (an hourly payment on a small hedge is a fraction of a
-      cent), the number of payments and the local time of the first one,
-      or "no funding payments".
+  - `status [--since DATE] [--json | --no-json]`: print both legs of the
+    vault the alpha bot trades, read as a tick reads them, one `name: value`
+    line per field in three sections: `vault` (idle USDC), `spot` (UBTC
+    held and its USD value, the spot target, the BTC feed price), `hedge`
+    (the short in BTC and USD, the delta: "spot ahead" = net long, "hedge
+    ahead" = net short; the Core margin; the funding). Every USD value is at
+    the vault's feed price, the price the tick measures the delta at. A
+    field with nothing to show reads `none`, so the layout stays the same.
+    Sends nothing: safe beside a running alpha bot.
+    - `funding`: what the hedge has received on its coin (Hyper Core pays
+      or charges it every hour): the signed total to four decimals (an
+      hourly payment on a small hedge is a fraction of a cent), the number
+      of payments and the local time of the first one; `none` without
+      payments.
     - `--since`: count funding from this date or date-time (ISO format,
       e.g. `2026-09-29` or `2026-09-29T13:00`; local time unless it carries
       an offset). Default: the account's whole ledger.
-    - `--json`: one flat JSON object instead of the line, for scripts
+    - `--json`: one flat JSON object instead of the text, for scripts
       (`status | jq`). Default: JSON when stdout is not a terminal;
-      `--no-json` forces the line. Same field names as the `tick` log event
+      `--no-json` forces the text. Same field names as the `tick` log event
       where the tick has the value ([Logs](#logs)): `idle_usdc`,
       `spot_ubtc`, `spot_usd`, `perp_short_btc`, `perp_short_usd`,
       `spot_ahead_usd`, `spot_target_ubtc`, `margin_usd`, `btc_usd`, then

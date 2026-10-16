@@ -58,7 +58,7 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   tests check the gas of each of its transactions against mainnet's block
   limits: only the clone may need a big block.
 - `tests/test_vault_admin.py`: the mainnet refusals (one of them against
-  the fork), the big-block flag handling and the `status` line, over stubs.
+  the fork), the big-block flag handling and the `status` output, over stubs.
 - `provisioning.verify` reads a vault back and lists every difference from
   what `provision` sets up (a failed read included); the sandbox tests
   assert it finds none. Not checked: balance fuses (their only SDK read

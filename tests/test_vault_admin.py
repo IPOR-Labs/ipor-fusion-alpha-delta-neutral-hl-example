@@ -1,4 +1,4 @@
-"""The mainnet operator CLI's guards and its status line. Offline, except the
+"""The mainnet operator CLI's guards and its status output. Offline, except the
 tests that need a node: what the fork calls itself, and `deposit` refusing an
 unverified vault.
 Provisioning and `verify` themselves run against the fork in test_sandbox.py."""
@@ -460,7 +460,7 @@ DEMO_FUNDING = (
 
 @pytest.fixture
 def warsaw():
-    """Local time pinned, since the status line and `--since` both use it."""
+    """Local time pinned, since the status text and `--since` both use it."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("TZ", "Europe/Warsaw")
         time.tzset()
@@ -483,23 +483,42 @@ def status(
     )
 
 
-def test_the_status_line_of_a_converged_vault(warsaw: None):
-    line = format_status(status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING))
-    assert line == (
-        "idle $43.50 | spot 0.00051664 UBTC ($43.51) | "
-        "short 0.00051000 BTC ($42.95) | delta $0.56 spot ahead | "
-        "target 0.00051657 UBTC | margin $42.96 | BTC $84,221.87 | "
-        "funding +$0.0010 (3 payments since 2026-09-29 13:00)"
+def field(text: str, label: str) -> str:
+    """The value on `text`'s one `label:` line."""
+    [value] = [
+        line.split(":", 1)[1].strip()
+        for line in text.splitlines()
+        if line.lstrip().startswith(f"{label}:")
+    ]
+    return value
+
+
+def test_the_status_of_a_converged_vault(warsaw: None):
+    text = format_status(status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING))
+    assert text == (
+        "vault\n"
+        "  idle:            $43.50\n"
+        "\n"
+        "spot\n"
+        "  held:            0.00051664 UBTC ($43.51)\n"
+        "  target:          0.00051657 UBTC\n"
+        "  BTC:             $84,221.87\n"
+        "\n"
+        "hedge\n"
+        "  short:           0.00051000 BTC ($42.95)\n"
+        "  delta:           $0.56 spot ahead\n"
+        "  margin:          $42.96\n"
+        "  funding:         +$0.0010, 3 payments since 2026-09-29 13:00"
     )
 
 
-def test_no_funding_is_said_so():
-    assert format_status(status(0, "0")).endswith("| no funding payments")
+def test_no_funding_reads_none():
+    assert field(format_status(status(0, "0")), "funding") == "none"
 
 
 def test_funding_paid_is_negative(warsaw: None):
     paid = (funding_entry(1_790_679_600_030, "-0.0123"),)
-    assert format_funding(paid) == "funding -$0.0123 (1 payment since 2026-09-29 13:00)"
+    assert format_funding(paid) == "-$0.0123, 1 payment since 2026-09-29 13:00"
 
 
 def test_funding_that_nets_to_zero_has_no_sign(warsaw: None):
@@ -507,19 +526,22 @@ def test_funding_that_nets_to_zero_has_no_sign(warsaw: None):
         funding_entry(1_790_679_600_030, "0.0001"),
         funding_entry(1_790_683_200_051, "-0.0001"),
     )
-    assert format_funding(netted).startswith("funding $0.0000 (2 payments")
+    assert format_funding(netted) == "$0.0000, 2 payments since 2026-09-29 13:00"
 
 
 def test_a_flat_vault_has_no_delta_direction():
-    assert "| delta $0.00 | target 0.00000000 UBTC |" in format_status(status(0, "0"))
+    text = format_status(status(0, "0"))
+    assert field(text, "delta") == "$0.00"
+    assert field(text, "target") == "0.00000000 UBTC"
 
 
 def test_a_short_bigger_than_the_spot_is_hedge_ahead():
-    assert "| delta $0.56 hedge ahead |" in format_status(status(51000, "0.00051664"))
+    text = format_status(status(51000, "0.00051664"))
+    assert field(text, "delta") == "$0.56 hedge ahead"
 
 
 def test_the_status_fields_of_a_converged_vault(warsaw: None):
-    """The numbers of `test_the_status_line_of_a_converged_vault`, as JSON
+    """The numbers of `test_the_status_of_a_converged_vault`, as JSON
     carries them; times in UTC whatever the local zone."""
     fields = status_fields(
         status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING)

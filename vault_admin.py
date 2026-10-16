@@ -459,40 +459,85 @@ def format_usd(value: Fraction | Decimal | float) -> str:
     return f"${float(value):,.2f}"
 
 
+# The column `format_status`'s values start at.
+LABEL_WIDTH = 17
+
+
 def format_status(status: Status) -> str:
-    """One line for a person: the vault, the hedge and its funding."""
-    idle = Fraction(int(status.idle_usdc), 10**status.usdc_decimals)
-    delta = f"delta {format_usd(abs(status.spot_ahead_usd))}"
-    if status.spot_ahead_usd > 0:
-        delta += " spot ahead"
-    elif status.spot_ahead_usd < 0:
-        delta += " hedge ahead"
-    held = units_to_str(int(status.held_ubtc), status.ubtc_decimals)
-    target = units_to_str(int(status.target_ubtc), status.ubtc_decimals)
-    return (
-        f"idle {format_usd(idle)} | "
-        f"spot {held} UBTC ({format_usd(status.spot_usd)}) | "
-        f"short {format_btc(status.short_btc)} BTC ({format_usd(status.short_usd)}) | "
-        f"{delta} | target {target} UBTC | margin {format_usd(status.margin_usd)} | "
-        f"BTC {format_usd(status.usdc_per_ubtc)} | {format_funding(status.funding)}"
+    """For a person: one `name: value` line per field, in sections. A field
+    with nothing to show reads `none`, so the layout stays the same."""
+    return "\n\n".join(
+        [
+            format_vault(status),
+            format_spot(status),
+            format_hedge(status),
+        ]
     )
 
 
-def format_funding(funding: Sequence[FundingEntry]) -> str:
-    """The signed total, and since when, in local time.
+def format_section(title: str, lines: Sequence[str]) -> str:
+    return "\n".join([title, *(f"  {line}" for line in lines)])
+
+
+def format_field(label: str, value: str | None) -> str:
+    """`None` reads `none`; a label too long for the column still gets a space."""
+    return f"{label + ':':<{LABEL_WIDTH - 1}} {'none' if value is None else value}"
+
+
+def format_vault(status: Status) -> str:
+    idle = Fraction(int(status.idle_usdc), 10**status.usdc_decimals)
+    return format_section("vault", [format_field("idle", format_usd(idle))])
+
+
+def format_spot(status: Status) -> str:
+    held = units_to_str(int(status.held_ubtc), status.ubtc_decimals)
+    target = units_to_str(int(status.target_ubtc), status.ubtc_decimals)
+    return format_section(
+        "spot",
+        [
+            format_field("held", f"{held} UBTC ({format_usd(status.spot_usd)})"),
+            format_field("target", f"{target} UBTC"),
+            format_field("BTC", format_usd(status.usdc_per_ubtc)),
+        ],
+    )
+
+
+def format_hedge(status: Status) -> str:
+    short = f"{format_btc(status.short_btc)} BTC ({format_usd(status.short_usd)})"
+    return format_section(
+        "hedge",
+        [
+            format_field("short", short),
+            format_field("delta", format_delta(status.spot_ahead_usd)),
+            format_field("margin", format_usd(status.margin_usd)),
+            format_field("funding", format_funding(status.funding)),
+        ],
+    )
+
+
+def format_delta(spot_ahead_usd: Fraction) -> str:
+    """The size, and which leg is ahead; no direction when flat."""
+    text = format_usd(abs(spot_ahead_usd))
+    if spot_ahead_usd > 0:
+        return f"{text} spot ahead"
+    if spot_ahead_usd < 0:
+        return f"{text} hedge ahead"
+    return text
+
+
+def format_funding(funding: Sequence[FundingEntry]) -> str | None:
+    """The signed total, and since when, in local time; `None` if nothing was
+    paid.
 
     Four decimals rather than `format_usd`'s two: an hourly payment on a small
     hedge is a fraction of a cent, and `$0.00` would hide that it arrives."""
     if not funding:
-        return "no funding payments"
+        return None
     total = sum((entry.usdc for entry in funding), Decimal(0))
     sign = "+" if total > 0 else "-" if total < 0 else ""
     count = f"{len(funding)} payment{'' if len(funding) == 1 else 's'}"
     first = datetime.fromtimestamp(min(e.time_ms for e in funding) / 1000)
-    return (
-        f"funding {sign}${abs(total):,.4f} "
-        f"({count} since {first.strftime('%Y-%m-%d %H:%M')})"
-    )
+    return f"{sign}${abs(total):,.4f}, {count} since {first:%Y-%m-%d %H:%M}"
 
 
 def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
@@ -505,7 +550,8 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
     Refuses a non-mainnet `HL_NETWORK`: `main` checks only the EVM side, and a
     mainnet vault beside a testnet short prints a delta that looks right.
 
-    One text line, or one JSON object (`status_fields`) by `json_output`."""
+    Text with one field per line, or one JSON object (`status_fields`), by
+    `json_output`."""
     config = load_config(env)
     if not config.core_network.is_mainnet:
         raise ConfigError("HL_NETWORK is not mainnet: the vault is on mainnet")
@@ -664,7 +710,7 @@ def _parser() -> argparse.ArgumentParser:
     status.add_argument(
         "--json",
         action=argparse.BooleanOptionalAction,
-        help="one JSON object rather than a text line "
+        help="one JSON object rather than text "
         "(default: JSON unless stdout is a terminal)",
     )
     status.set_defaults(run=cmd_status)
