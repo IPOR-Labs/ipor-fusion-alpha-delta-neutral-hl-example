@@ -1,28 +1,40 @@
-"""The mainnet operator CLI's guards. Offline, except the tests that need a
-node: what the fork calls itself, and `deposit` refusing an unverified vault.
+"""The mainnet operator CLI's guards and its status line. Offline, except the
+tests that need a node: what the fork calls itself, and `deposit` refusing an
+unverified vault.
 Provisioning and `verify` themselves run against the fork in test_sandbox.py."""
 
 from argparse import Namespace
+from decimal import Decimal
+from fractions import Fraction
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from eth_typing import ChecksumAddress
-from ipor_fusion import ERC20, Web3Context
+from ipor_fusion import ERC20, Amount, Web3Context
 from web3 import Web3
 from web3.exceptions import TimeExhausted
 
 import hyperevm
 from config import ConfigError
+from perp_leg import PerpLeg
 from tests.anvil import AnvilForkContainer
 from tests.conftest import SANDBOX_PRICE_SOURCES, Sandbox
 from tests.constants import TEST_WALLET
+from tests.core_stubs import StubVenue, short_position
+from tests.test_config import env
+from tests.test_tick import _UBTC, _USDC, MID, StubSpotLeg, bot
+from tests.test_tick import config as tick_config
 from provisioning import scrub_urls
 from vault_admin import (
+    Status,
     _node_identity,
     big_blocks_flag,
     cmd_deposit,
+    cmd_status,
+    format_status,
     parse_usdc,
+    read_status,
     refuse_unless_mainnet,
     set_big_blocks,
     with_big_blocks,
@@ -399,3 +411,66 @@ def test_parse_usdc(raw: str, units: int):
 def test_parse_usdc_rejects(raw: str):
     with pytest.raises(ConfigError, match="--usdc"):
         parse_usdc(raw)
+
+
+# --- status -----------------------------------------------------------------
+
+
+def status(held: int, short: str, idle: int = 0) -> Status:
+    return Status(
+        idle_usdc=Amount(idle),
+        held_ubtc=Amount(held),
+        usdc_per_ubtc=Fraction("84221.87"),
+        short_btc=Decimal(short),
+        margin_usd=Decimal("42.96"),
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+    )
+
+
+def test_the_status_line_of_a_converged_vault():
+    assert format_status(status(51664, "0.00051", idle=43501931)) == (
+        "idle $43.50 | spot 0.00051664 UBTC ($43.51) | "
+        "short 0.00051000 BTC ($42.95) | delta $0.56 spot ahead | "
+        "target 0.00051657 UBTC | margin $42.96 | BTC $84,221.87"
+    )
+
+
+def test_a_flat_vault_has_no_delta_direction():
+    assert "| delta $0.00 | target 0.00000000 UBTC |" in format_status(status(0, "0"))
+
+
+def test_a_short_bigger_than_the_spot_is_hedge_ahead():
+    assert "| delta $0.56 hedge ahead |" in format_status(status(51000, "0.00051664"))
+
+
+def test_status_reads_what_the_tick_reads():
+    """Same stubs through `read_status` and `AlphaBot.tick`: the numbers the
+    command prints are the ones the bot acts on."""
+    held = int(Fraction(50, 100_000) * _UBTC)
+
+    def legs() -> tuple[StubSpotLeg, StubVenue]:
+        venue = StubVenue(mid=MID, position=short_position("0.0002"))
+        return StubSpotLeg(idle_usdc=100 * _USDC, position=held), venue
+
+    spot, venue = legs()
+    report = bot(spot, venue).tick()
+    spot, venue = legs()
+    read = read_status(
+        spot,
+        PerpLeg(venue, tick_config().perp),
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+    )
+    assert read.spot_ahead_usd == report.spot_ahead_usd == Fraction(30)
+    assert read.target_ubtc == report.target_ubtc
+    assert read.margin_usd == report.margin_usd
+    assert read.short_btc == Decimal("0.0002")
+    assert "step_towards" not in spot.calls
+    assert venue.orders == []
+
+
+def test_status_refuses_a_testnet_core():
+    """Before any venue is built: the refusal must not depend on reaching Core."""
+    with pytest.raises(ConfigError, match="HL_NETWORK"):
+        cmd_status(Namespace(), cast(Web3Context, None), env(HL_NETWORK="testnet"))

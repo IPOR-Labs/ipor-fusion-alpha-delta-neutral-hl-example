@@ -123,16 +123,16 @@ def target_ubtc(
     return Amount(int(wanted_usd / usdc_per_ubtc * 10**ubtc_decimals))
 
 
-def _usd(value: Fraction | Decimal | float) -> str:
+def format_usd(value: Fraction | Decimal | float) -> str:
     return f"${float(value):,.2f}"
 
 
-def _btc_raw(raw: int, decimals: int) -> str:
+def format_btc_raw(raw: int, decimals: int) -> str:
     # 8 dp throughout, so a dust residual is visible rather than rounded away.
     return f"{Decimal(raw).scaleb(-decimals):.8f}"
 
 
-def _btc(value: Decimal) -> str:
+def format_btc(value: Decimal) -> str:
     return f"{value:.8f}"
 
 
@@ -148,8 +148,8 @@ def _short_hash(tx_hash: str) -> str:
 
 
 def _format_spot(report: StepReport, usdc_per_ubtc: Fraction, decimals: int) -> str:
-    held = _btc_raw(int(report.position_ubtc_before), decimals)
-    target = _btc_raw(int(report.target_ubtc), decimals)
+    held = format_btc_raw(int(report.position_ubtc_before), decimals)
+    target = format_btc_raw(int(report.target_ubtc), decimals)
     head = f"SPOT {held} -> {target}"
     if report.direction == "none":
         reason = report.clamped_by or "at target"
@@ -159,12 +159,14 @@ def _format_spot(report: StepReport, usdc_per_ubtc: Fraction, decimals: int) -> 
     tx = _short_hash(report.tx_hash) if report.tx_hash else "no tx"
     return (
         f"{head}: {report.direction}{capped} "
-        f"{_btc_raw(int(report.step_ubtc), decimals)} ({_usd(step_usd)}) tx {tx}"
+        f"{format_btc_raw(int(report.step_ubtc), decimals)} ({format_usd(step_usd)}) tx {tx}"
     )
 
 
 def _format_perp(report: PerpStepReport) -> str:
-    head = f"PERP {_btc(report.short_btc_before)} -> {_btc(report.target_btc)}"
+    head = (
+        f"PERP {format_btc(report.short_btc_before)} -> {format_btc(report.target_btc)}"
+    )
     if report.error is not None:
         # Never silently dropped. The leg reports a rejected order rather than
         # raising, so a failed send costs one tick instead of the whole run;
@@ -173,14 +175,12 @@ def _format_perp(report: PerpStepReport) -> str:
         # Printing the error is what separates them, and a repeated one is a
         # real failure rather than a quiet market.
         kind = "FAILED (UNCERTAIN, may have applied)" if report.uncertain else "FAILED"
-        return (
-            f"{head}: {report.direction} {_btc(report.step_btc)} {kind}: {report.error}"
-        )
+        return f"{head}: {report.direction} {format_btc(report.step_btc)} {kind}: {report.error}"
     if report.direction == "none":
         reason = report.clamped_by or "at target"
         return f"{head}: no trade ({reason})"
     capped = " capped" if report.clamped_by else ""
-    body = f"{head}: {report.direction}{capped} {_btc(report.step_btc)}"
+    body = f"{head}: {report.direction}{capped} {format_btc(report.step_btc)}"
     if report.fill is None:
         return f"{body}, no fill reported"
     if report.fill.size == 0:
@@ -189,7 +189,7 @@ def _format_perp(report: PerpStepReport) -> str:
         # Repeated, that is a silent livelock, and the fill size is the only
         # tell -- hence printing it even though the step already appears above.
         return f"{body}, filled 0 (no cross)"
-    return f"{body}, filled {_btc(report.fill.size)} @ {_usd(report.fill.avg_px)}"
+    return f"{body}, filled {format_btc(report.fill.size)} @ {format_usd(report.fill.avg_px)}"
 
 
 def format_tick(report: TickReport, spot_decimals: int, usdc_decimals: int) -> str:
@@ -200,7 +200,7 @@ def format_tick(report: TickReport, spot_decimals: int, usdc_decimals: int) -> s
     # "hedge ahead" are the two risks, and a reader should not have to remember
     # which way the subtraction ran. A repeated SPOT HELD is a hedge venue that
     # needs looking at.
-    delta = f"delta {_usd(abs(report.spot_ahead_usd))}"
+    delta = f"delta {format_usd(abs(report.spot_ahead_usd))}"
     if report.spot_ahead_usd > 0:
         delta += " spot ahead"
     elif report.spot_ahead_usd < 0:
@@ -208,8 +208,8 @@ def format_tick(report: TickReport, spot_decimals: int, usdc_decimals: int) -> s
     if report.is_spot_held_back:
         delta += " -- SPOT HELD"
     return (
-        f"idle {_usd(idle)} | margin {_usd(report.margin_usd)} | "
-        f"BTC {_usd(report.usdc_per_ubtc)} | {delta} | "
+        f"idle {format_usd(idle)} | margin {format_usd(report.margin_usd)} | "
+        f"BTC {format_usd(report.usdc_per_ubtc)} | {delta} | "
         f"{_format_spot(report.spot, report.usdc_per_ubtc, spot_decimals)} | "
         f"{_format_perp(report.perp)}"
     )
@@ -243,6 +243,25 @@ def check_signer_gas(ctx: Web3Context, logger: logging.Logger) -> None:
         logger.info(message)
 
 
+def spot_leg_from_config(ctx: Web3Context, config: AppConfig) -> SpotLeg:
+    """The spot leg on the configured vault, wired as the vault itself is.
+
+    The price oracle is read off the vault rather than configured: pointing
+    the strategy at a different oracle than the one the vault prices its
+    NAV with is a mistake no validation would catch."""
+    vault = PlasmaVault(ctx, config.plasma_vault)
+    price_manager = PriceOracleMiddlewareManager(
+        ctx, vault.get_price_oracle_middleware_address().call()
+    )
+    return SpotLeg(
+        vault=vault,
+        ctx=ctx,
+        price_manager=price_manager,
+        guard=OnChainCapOnlyGuard(),
+        config=config.spot,
+    )
+
+
 class AlphaBot:
     """The strategy tick, wired over both legs.
 
@@ -259,23 +278,10 @@ class AlphaBot:
     def from_config(
         cls, ctx: Web3Context, venue_perp: PerpLeg, config: AppConfig
     ) -> AlphaBot:
-        """Build the spot leg from the vault's own wiring and assemble the bot.
-
-        The price oracle is read off the vault rather than configured: pointing
-        the strategy at a different oracle than the one the vault prices its
-        NAV with is a mistake no validation would catch."""
-        vault = PlasmaVault(ctx, config.plasma_vault)
-        price_manager = PriceOracleMiddlewareManager(
-            ctx, vault.get_price_oracle_middleware_address().call()
+        """Build the spot leg from the vault's own wiring and assemble the bot."""
+        return cls(
+            spot=spot_leg_from_config(ctx, config), perp=venue_perp, config=config
         )
-        spot = SpotLeg(
-            vault=vault,
-            ctx=ctx,
-            price_manager=price_manager,
-            guard=OnChainCapOnlyGuard(),
-            config=config.spot,
-        )
-        return cls(spot=spot, perp=venue_perp, config=config)
 
     def start(self) -> None:
         """The once-only startup work, before the scheduler takes over."""
@@ -283,7 +289,7 @@ class AlphaBot:
         self.logger.info(
             f"hedging {self._config.perp.coin} at {self._config.perp.leverage}x for "
             f"{self._config.perp.address}, steps capped at "
-            f"{_usd(self._config.max_step_usd)}, tick {self._config.tick_seconds}s"
+            f"{format_usd(self._config.max_step_usd)}, tick {self._config.tick_seconds}s"
         )
 
     def _ubtc_to_btc(self, ubtc: Amount) -> Decimal:

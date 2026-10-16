@@ -1,9 +1,11 @@
-"""Operator commands for the mainnet vault: provision it, verify it, deposit.
+"""Operator commands for the mainnet vault: provision it, verify it, deposit,
+and show where the strategy stands.
 
     uv run python3 vault_admin.py provision [--name ...] [--symbol ...]
     uv run python3 vault_admin.py verify --vault 0x... --price-manager 0x...
     uv run python3 vault_admin.py deposit --vault 0x... --price-manager 0x... --usdc 87
     uv run python3 vault_admin.py big-blocks-off
+    uv run python3 vault_admin.py status
 
 Mainnet only: every command refuses to run unless `PROVIDER_URL` is HyperEVM
 mainnet (see `refuse_unless_mainnet`). The fork is provisioned by the test
@@ -23,8 +25,9 @@ import sys
 import time
 import traceback
 from collections.abc import Callable, Mapping
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import TypeVar
 
 from dotenv import load_dotenv
@@ -40,7 +43,18 @@ from web3.exceptions import TimeExhausted
 from web3.types import RPCEndpoint
 
 import hyperevm
-from config import ConfigError, is_local_rpc, read_secret
+from alpha_bot import (
+    SPOT_SHARE,
+    SpotLegProtocol,
+    format_btc,
+    format_btc_raw,
+    format_usd,
+    spot_leg_from_config,
+    target_ubtc,
+)
+from config import ConfigError, is_local_rpc, load_config, read_secret
+from core_venue_hl import CoreVenueHL
+from perp_leg import PerpLeg
 from provisioning import (
     PriceSources,
     VaultStack,
@@ -365,6 +379,117 @@ def cmd_big_blocks_off(
     return 0
 
 
+@dataclass(frozen=True)
+class Status:
+    """Both legs as the tick reads them, plus what the tick derives from that.
+
+    Every value, the short's included, is taken at the vault's feed price
+    `usdc_per_ubtc`: that is the price the tick measures the delta at, and the
+    point is to show the numbers the bot sees."""
+
+    idle_usdc: Amount
+    held_ubtc: Amount
+    usdc_per_ubtc: Fraction
+    short_btc: Decimal
+    margin_usd: Decimal
+    usdc_decimals: int
+    ubtc_decimals: int
+
+    @property
+    def held_btc(self) -> Fraction:
+        return Fraction(int(self.held_ubtc), 10**self.ubtc_decimals)
+
+    @property
+    def spot_usd(self) -> Fraction:
+        return self.held_btc * self.usdc_per_ubtc
+
+    @property
+    def short_usd(self) -> Fraction:
+        return Fraction(self.short_btc) * self.usdc_per_ubtc
+
+    @property
+    def spot_ahead_usd(self) -> Fraction:
+        """Signed as in `AlphaBot.tick`: positive is net long."""
+        return (self.held_btc - Fraction(self.short_btc)) * self.usdc_per_ubtc
+
+    @property
+    def target_ubtc(self) -> Amount:
+        return target_ubtc(
+            self.idle_usdc,
+            self.held_ubtc,
+            self.usdc_per_ubtc,
+            SPOT_SHARE,
+            usdc_decimals=self.usdc_decimals,
+            ubtc_decimals=self.ubtc_decimals,
+        )
+
+
+def read_status(
+    spot: SpotLegProtocol, perp: PerpLeg, usdc_decimals: int, ubtc_decimals: int
+) -> Status:
+    """The reads of `AlphaBot.tick`'s steps 1-3, in its order; nothing is sent."""
+    margin_usd = perp.require_funded()
+    short_btc = perp.read_short_btc()
+    idle_usdc = spot.read_idle_usdc()
+    held_ubtc = spot.read_position_ubtc()
+    usdc_per_ubtc = spot.usdc_per_ubtc()
+    return Status(
+        idle_usdc=idle_usdc,
+        held_ubtc=held_ubtc,
+        usdc_per_ubtc=usdc_per_ubtc,
+        short_btc=short_btc,
+        margin_usd=margin_usd,
+        usdc_decimals=usdc_decimals,
+        ubtc_decimals=ubtc_decimals,
+    )
+
+
+def format_status(status: Status) -> str:
+    """One line in the vocabulary of `format_tick`, so the two read alike."""
+    idle = Fraction(int(status.idle_usdc), 10**status.usdc_decimals)
+    delta = f"delta {format_usd(abs(status.spot_ahead_usd))}"
+    if status.spot_ahead_usd > 0:
+        delta += " spot ahead"
+    elif status.spot_ahead_usd < 0:
+        delta += " hedge ahead"
+    held = format_btc_raw(int(status.held_ubtc), status.ubtc_decimals)
+    target = format_btc_raw(int(status.target_ubtc), status.ubtc_decimals)
+    return (
+        f"idle {format_usd(idle)} | "
+        f"spot {held} UBTC ({format_usd(status.spot_usd)}) | "
+        f"short {format_btc(status.short_btc)} BTC ({format_usd(status.short_usd)}) | "
+        f"{delta} | target {target} UBTC | margin {format_usd(status.margin_usd)} | "
+        f"BTC {format_usd(status.usdc_per_ubtc)}"
+    )
+
+
+def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    """Print both legs of the vault the bot trades, from the bot's own config.
+
+    Read-only, so it is safe to run beside a live bot. Requires `HL_AGENT_KEY`
+    because `CoreVenueHL` is only built from an agent account; neither key
+    signs anything here.
+
+    Refuses a non-mainnet `HL_NETWORK`: `main` checks only the EVM side, and a
+    mainnet vault beside a testnet short prints a delta that looks right."""
+    config = load_config(env)
+    if not config.core_network.is_mainnet:
+        raise ConfigError("HL_NETWORK is not mainnet: the vault is on mainnet")
+    venue = CoreVenueHL.from_account(
+        config.core_network,
+        Account.from_key(read_secret("HL_AGENT_KEY", env)),
+        account_address=config.perp.address,
+    )
+    status = read_status(
+        spot_leg_from_config(ctx, config),
+        PerpLeg(venue, config.perp),
+        usdc_decimals=config.spot.usdc_decimals,
+        ubtc_decimals=config.spot.ubtc_decimals,
+    )
+    print(format_status(status))
+    return 0
+
+
 def _read_stack(ctx: Web3Context, args: argparse.Namespace) -> VaultStack:
     """The stack named by `--vault` and `--price-manager`; `ConfigError` if
     the vault address does not answer as a PlasmaVault."""
@@ -433,6 +558,11 @@ def _parser() -> argparse.ArgumentParser:
         help="clear the signer's big-block flag, once the clone has landed",
     )
     off.set_defaults(run=cmd_big_blocks_off)
+
+    status = commands.add_parser(
+        "status", help="show both legs of the vault the bot trades; sends nothing"
+    )
+    status.set_defaults(run=cmd_status)
     return parser
 
 

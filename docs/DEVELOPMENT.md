@@ -56,7 +56,7 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   tests check the gas of each of its transactions against mainnet's block
   limits: only the clone may need a big block.
 - `tests/test_vault_admin.py`: the mainnet refusals (one of them against
-  the fork) and the big-block flag handling, over stubs.
+  the fork), the big-block flag handling and the `status` line, over stubs.
 - `provisioning.verify` reads a vault back and lists every difference from
   what `provision` sets up (a failed read included); the sandbox tests
   assert it finds none. Not checked: balance fuses (their only SDK read
@@ -137,6 +137,11 @@ changing the strategy. What a tick does, step by step, is in
   scheduler, which calls `AlphaBot.do_fusion` every tick.
 - `AlphaBot.tick` returns a `TickReport`; `do_fusion` logs it as one line
   (`format_tick`, a pure function: tests render it without a chain).
+- `vault_admin.py status` shares the tick's wiring and vocabulary:
+  `spot_leg_from_config` builds the spot leg for both, and its line uses
+  the tick line's formatters (`format_usd`, `format_btc`, `format_btc_raw`).
+  `read_status` makes the tick's reads in the tick's order; a change to
+  what the tick reads belongs in both.
 - Spot target: `target_ubtc`, `SPOT_SHARE` of idle USDC plus the spot's
   value. A fixed point, not a ratchet: a swap moves value between the two
   terms and leaves the sum alone. The share is a parameter; change it at

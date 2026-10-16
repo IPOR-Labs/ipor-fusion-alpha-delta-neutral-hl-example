@@ -10,7 +10,8 @@ How to set up and run the alpha bot. To change or extend it, read
   Hyper Core accounts, where the keys belong. Before the first run.
 - [Creating and funding the vault](#creating-and-funding-the-vault) –
   `vault_admin.py`: create the Plasma Vault on HyperEVM mainnet, check it,
-  deposit; small vs big blocks. Once per vault, before the first run.
+  deposit, show both legs; small vs big blocks. Once per vault, before the
+  first run; `verify` and `status` at any time.
 - [Running](#running) – start the alpha bot; what startup checks; what a
   tick does and logs.
 
@@ -106,7 +107,8 @@ Refused at startup:
 ## Creating and funding the vault
 
 `vault_admin.py`: create the Plasma Vault on HyperEVM mainnet, check it,
-deposit into it. Once per vault, before the first run; `verify` at any time.
+deposit into it, show both legs. Once per vault, before the first run;
+`verify` and `status` at any time.
 
 - `uv run python vault_admin.py <command>`:
   - `provision [--name NAME] [--symbol SYMBOL]`: clone a vault from the
@@ -122,8 +124,20 @@ deposit into it. Once per vault, before the first run; `verify` at any time.
     `verify`, then deposit the alpha bot signer's USDC. Refuses a vault that
     fails `verify`.
   - `big-blocks-off`: clear the alpha bot signer's big-block flag (below).
-- Reads `PROVIDER_URL` and `PRIVATE_KEY` only (environment or `.env`). The
-  alpha bot signer becomes the vault's owner and holds every role
+  - `status`: print one line with both legs of the vault the alpha bot
+    trades, read as a tick reads them: idle USDC, spot UBTC (and its USD
+    value), the short (BTC and USD), the delta ("spot ahead" = net long,
+    "hedge ahead" = net short), the spot target, the Core margin, the BTC
+    feed price. Every USD value is at the vault's feed price, the price the
+    tick measures the delta at. Sends nothing: safe beside a running alpha
+    bot.
+- `provision`, `verify`, `deposit` and `big-blocks-off` read `PROVIDER_URL`
+  and `PRIVATE_KEY` only (environment or `.env`). `status` reads the alpha
+  bot's whole configuration ([Configuration](#configuration)), `HL_AGENT_KEY`
+  included: the Hyper Core client is built from the agent wallet, though
+  nothing is signed. It refuses an `HL_NETWORK` other than mainnet: a
+  mainnet vault beside a testnet short would print a plausible delta.
+- The alpha bot signer becomes the vault's owner and holds every role
   `provision` grants: one key creates the vault and runs the alpha bot.
 - The signer needs HYPE for gas (the clone alone uses about 9M gas) and,
   for `deposit`, the USDC.
