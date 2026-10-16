@@ -5,7 +5,7 @@ and show where the strategy stands.
     uv run python3 vault_admin.py verify --vault 0x... --price-manager 0x...
     uv run python3 vault_admin.py deposit --vault 0x... --price-manager 0x... --usdc 87
     uv run python3 vault_admin.py big-blocks-off
-    uv run python3 vault_admin.py status
+    uv run python3 vault_admin.py status [--since 2026-09-29T13:00]
 
 Mainnet only: every command refuses to run unless `PROVIDER_URL` is HyperEVM
 mainnet (see `refuse_unless_mainnet`). The fork is provisioned by the test
@@ -24,8 +24,9 @@ import os
 import sys
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import TypeVar
@@ -53,6 +54,7 @@ from alpha_bot import (
     target_ubtc,
 )
 from config import ConfigError, is_local_rpc, load_config, read_secret
+from core_venue import FundingEntry
 from core_venue_hl import CoreVenueHL
 from perp_leg import PerpLeg
 from provisioning import (
@@ -392,6 +394,8 @@ class Status:
     usdc_per_ubtc: Fraction
     short_btc: Decimal
     margin_usd: Decimal
+    # the hedge's funding payments on its coin, in time order
+    funding: tuple[FundingEntry, ...]
     usdc_decimals: int
     ubtc_decimals: int
 
@@ -425,20 +429,27 @@ class Status:
 
 
 def read_status(
-    spot: SpotLegProtocol, perp: PerpLeg, usdc_decimals: int, ubtc_decimals: int
+    spot: SpotLegProtocol,
+    perp: PerpLeg,
+    usdc_decimals: int,
+    ubtc_decimals: int,
+    since_ms: int,
 ) -> Status:
-    """The reads of `AlphaBot.tick`'s steps 1-3, in its order; nothing is sent."""
+    """The reads of `AlphaBot.tick`'s steps 1-3, in its order, then the
+    funding paid to the hedge from `since_ms` on; nothing is sent."""
     margin_usd = perp.require_funded()
     short_btc = perp.read_short_btc()
     idle_usdc = spot.read_idle_usdc()
     held_ubtc = spot.read_position_ubtc()
     usdc_per_ubtc = spot.usdc_per_ubtc()
+    funding = tuple(perp.funding_received(since_ms))
     return Status(
         idle_usdc=idle_usdc,
         held_ubtc=held_ubtc,
         usdc_per_ubtc=usdc_per_ubtc,
         short_btc=short_btc,
         margin_usd=margin_usd,
+        funding=funding,
         usdc_decimals=usdc_decimals,
         ubtc_decimals=ubtc_decimals,
     )
@@ -459,7 +470,24 @@ def format_status(status: Status) -> str:
         f"spot {held} UBTC ({format_usd(status.spot_usd)}) | "
         f"short {format_btc(status.short_btc)} BTC ({format_usd(status.short_usd)}) | "
         f"{delta} | target {target} UBTC | margin {format_usd(status.margin_usd)} | "
-        f"BTC {format_usd(status.usdc_per_ubtc)}"
+        f"BTC {format_usd(status.usdc_per_ubtc)} | {format_funding(status.funding)}"
+    )
+
+
+def format_funding(funding: Sequence[FundingEntry]) -> str:
+    """The signed total, and since when, in local time.
+
+    Four decimals rather than `format_usd`'s two: an hourly payment on a small
+    hedge is a fraction of a cent, and `$0.00` would hide that it arrives."""
+    if not funding:
+        return "no funding payments"
+    total = sum((entry.usdc for entry in funding), Decimal(0))
+    sign = "+" if total > 0 else "-" if total < 0 else ""
+    count = f"{len(funding)} payment{'' if len(funding) == 1 else 's'}"
+    first = datetime.fromtimestamp(min(e.time_ms for e in funding) / 1000)
+    return (
+        f"funding {sign}${abs(total):,.4f} "
+        f"({count} since {first.strftime('%Y-%m-%d %H:%M')})"
     )
 
 
@@ -485,6 +513,7 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
         PerpLeg(venue, config.perp),
         usdc_decimals=config.spot.usdc_decimals,
         ubtc_decimals=config.spot.ubtc_decimals,
+        since_ms=args.since,
     )
     print(format_status(status))
     return 0
@@ -520,6 +549,17 @@ def _exchange(env: Mapping[str, str]) -> Exchange:
         MAINNET_API_URL,
         timeout=CORE_TIMEOUT_S,
     )
+
+
+def parse_since(raw: str) -> int:
+    """argparse type for `--since`: an ISO date or date-time, local time
+    unless it carries an offset, as epoch milliseconds."""
+    try:
+        return round(datetime.fromisoformat(raw).timestamp() * 1000)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise argparse.ArgumentTypeError(
+            f"not a date or date-time (e.g. 2026-09-29T13:00): {raw!r}"
+        ) from exc
 
 
 def _address(raw: str) -> ChecksumAddress:
@@ -561,6 +601,13 @@ def _parser() -> argparse.ArgumentParser:
 
     status = commands.add_parser(
         "status", help="show both legs of the vault the bot trades; sends nothing"
+    )
+    status.add_argument(
+        "--since",
+        type=parse_since,
+        default=0,
+        help="count funding from this local time, e.g. 2026-09-29T13:00 "
+        "(default: the whole ledger)",
     )
     status.set_defaults(run=cmd_status)
     return parser

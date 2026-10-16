@@ -124,13 +124,21 @@ deposit into it, show both legs. Once per vault, before the first run;
     `verify`, then deposit the alpha bot signer's USDC. Refuses a vault that
     fails `verify`.
   - `big-blocks-off`: clear the alpha bot signer's big-block flag (below).
-  - `status`: print one line with both legs of the vault the alpha bot
-    trades, read as a tick reads them: idle USDC, spot UBTC (and its USD
-    value), the short (BTC and USD), the delta ("spot ahead" = net long,
-    "hedge ahead" = net short), the spot target, the Core margin, the BTC
-    feed price. Every USD value is at the vault's feed price, the price the
-    tick measures the delta at. Sends nothing: safe beside a running alpha
-    bot.
+  - `status [--since DATE]`: print one line with both legs of the vault
+    the alpha bot trades, read as a tick reads them: idle USDC, spot UBTC
+    (and its USD value), the short (BTC and USD), the delta ("spot ahead" =
+    net long, "hedge ahead" = net short), the spot target, the Core margin,
+    the BTC feed price. Every USD value is at the vault's feed price, the
+    price the tick measures the delta at. Sends nothing: safe beside a
+    running alpha bot.
+    - The line ends with the funding the hedge has received on its coin
+      (Hyper Core pays or charges it every hour): the signed total to four
+      decimals (an hourly payment on a small hedge is a fraction of a
+      cent), the number of payments and the local time of the first one,
+      or "no funding payments".
+    - `--since`: count funding from this date or date-time (ISO format,
+      e.g. `2026-09-29` or `2026-09-29T13:00`; local time unless it carries
+      an offset). Default: the account's whole ledger.
 - `provision`, `verify`, `deposit` and `big-blocks-off` read `PROVIDER_URL`
   and `PRIVATE_KEY` only (environment or `.env`). `status` reads the alpha
   bot's whole configuration ([Configuration](#configuration)), `HL_AGENT_KEY`

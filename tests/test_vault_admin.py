@@ -3,7 +3,8 @@ tests that need a node: what the fork calls itself, and `deposit` refusing an
 unverified vault.
 Provisioning and `verify` themselves run against the fork in test_sandbox.py."""
 
-from argparse import Namespace
+import time
+from argparse import ArgumentTypeError, Namespace
 from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
@@ -17,11 +18,12 @@ from web3.exceptions import TimeExhausted
 
 import hyperevm
 from config import ConfigError
+from core_venue import FundingEntry
 from perp_leg import PerpLeg
 from tests.anvil import AnvilForkContainer
 from tests.conftest import SANDBOX_PRICE_SOURCES, Sandbox
 from tests.constants import TEST_WALLET
-from tests.core_stubs import StubVenue, short_position
+from tests.core_stubs import StubVenue, funding_entry, short_position
 from tests.test_config import env
 from tests.test_tick import _UBTC, _USDC, MID, StubSpotLeg, bot
 from tests.test_tick import config as tick_config
@@ -32,7 +34,10 @@ from vault_admin import (
     big_blocks_flag,
     cmd_deposit,
     cmd_status,
+    format_funding,
     format_status,
+    _parser,
+    parse_since,
     parse_usdc,
     read_status,
     refuse_unless_mainnet,
@@ -416,24 +421,65 @@ def test_parse_usdc_rejects(raw: str):
 # --- status -----------------------------------------------------------------
 
 
-def status(held: int, short: str, idle: int = 0) -> Status:
+# The first three hourly payments to the demo hedge, 2026-09-29 13:00-15:00
+# in Warsaw (CEST), as the venue reported them.
+DEMO_FUNDING = (
+    funding_entry(1_790_679_600_030, "0.000091"),
+    funding_entry(1_790_683_200_051, "0.000445"),
+    funding_entry(1_790_686_800_058, "0.000493"),
+)
+
+
+@pytest.fixture
+def warsaw():
+    """Local time pinned, since the status line and `--since` both use it."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TZ", "Europe/Warsaw")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def status(
+    held: int, short: str, idle: int = 0, funding: tuple[FundingEntry, ...] = ()
+) -> Status:
     return Status(
         idle_usdc=Amount(idle),
         held_ubtc=Amount(held),
         usdc_per_ubtc=Fraction("84221.87"),
         short_btc=Decimal(short),
         margin_usd=Decimal("42.96"),
+        funding=funding,
         usdc_decimals=hyperevm.USDC_DECIMALS,
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
     )
 
 
-def test_the_status_line_of_a_converged_vault():
-    assert format_status(status(51664, "0.00051", idle=43501931)) == (
+def test_the_status_line_of_a_converged_vault(warsaw: None):
+    line = format_status(status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING))
+    assert line == (
         "idle $43.50 | spot 0.00051664 UBTC ($43.51) | "
         "short 0.00051000 BTC ($42.95) | delta $0.56 spot ahead | "
-        "target 0.00051657 UBTC | margin $42.96 | BTC $84,221.87"
+        "target 0.00051657 UBTC | margin $42.96 | BTC $84,221.87 | "
+        "funding +$0.0010 (3 payments since 2026-09-29 13:00)"
     )
+
+
+def test_no_funding_is_said_so():
+    assert format_status(status(0, "0")).endswith("| no funding payments")
+
+
+def test_funding_paid_is_negative(warsaw: None):
+    paid = (funding_entry(1_790_679_600_030, "-0.0123"),)
+    assert format_funding(paid) == "funding -$0.0123 (1 payment since 2026-09-29 13:00)"
+
+
+def test_funding_that_nets_to_zero_has_no_sign(warsaw: None):
+    netted = (
+        funding_entry(1_790_679_600_030, "0.0001"),
+        funding_entry(1_790_683_200_051, "-0.0001"),
+    )
+    assert format_funding(netted).startswith("funding $0.0000 (2 payments")
 
 
 def test_a_flat_vault_has_no_delta_direction():
@@ -461,6 +507,7 @@ def test_status_reads_what_the_tick_reads():
         PerpLeg(venue, tick_config().perp),
         usdc_decimals=hyperevm.USDC_DECIMALS,
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
+        since_ms=0,
     )
     assert read.spot_ahead_usd == report.spot_ahead_usd == Fraction(30)
     assert read.target_ubtc == report.target_ubtc
@@ -470,7 +517,55 @@ def test_status_reads_what_the_tick_reads():
     assert venue.orders == []
 
 
+def test_status_reads_the_hedge_s_coin_from_since_on():
+    venue = StubVenue(
+        mid=MID,
+        funding=[
+            funding_entry(1_000, "0.5"),
+            funding_entry(2_000, "0.000091"),
+            funding_entry(2_000, "0.7", coin="ETH"),
+            funding_entry(3_000, "0.000445"),
+        ],
+    )
+    read = read_status(
+        StubSpotLeg(),
+        PerpLeg(venue, tick_config().perp),
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+        since_ms=2_000,
+    )
+    assert [(e.time_ms, e.usdc) for e in read.funding] == [
+        (2_000, Decimal("0.000091")),
+        (3_000, Decimal("0.000445")),
+    ]
+
+
 def test_status_refuses_a_testnet_core():
     """Before any venue is built: the refusal must not depend on reaching Core."""
     with pytest.raises(ConfigError, match="HL_NETWORK"):
-        cmd_status(Namespace(), cast(Web3Context, None), env(HL_NETWORK="testnet"))
+        cmd_status(
+            Namespace(since=0), cast(Web3Context, None), env(HL_NETWORK="testnet")
+        )
+
+
+@pytest.mark.parametrize(
+    ("raw", "ms"),
+    [
+        ("2026-09-29", 1_790_632_800_000),
+        ("2026-09-29T13:00", 1_790_679_600_000),
+        ("2026-09-29 13:00", 1_790_679_600_000),
+        ("2026-09-29T11:00+00:00", 1_790_679_600_000),
+    ],
+)
+def test_since_is_local_time_unless_it_says_otherwise(warsaw: None, raw: str, ms: int):
+    assert parse_since(raw) == ms
+
+
+@pytest.mark.parametrize("raw", ["yesterday", "0001-01-01", "2026-13-01"])
+def test_since_rejects_what_is_not_a_date(warsaw: None, raw: str):
+    with pytest.raises(ArgumentTypeError, match="not a date"):
+        parse_since(raw)
+
+
+def test_since_defaults_to_the_whole_ledger():
+    assert _parser().parse_args(["status"]).since == 0
