@@ -142,8 +142,7 @@ changing the strategy. What a tick does, step by step, is in
   without a chain).
 - `vault_admin.py status` shares the tick's wiring: `spot_leg_from_config`
   builds the spot leg for both. `read_status` makes the tick's reads in the
-  tick's order; a change to what the tick reads belongs in both. Its line
-  uses `alpha_bot.py`'s `format_usd`, `format_btc` and `format_btc_raw`.
+  tick's order; a change to what the tick reads belongs in both.
 - Spot target: `target_ubtc`, `SPOT_SHARE` of idle USDC plus the spot's
   value. A fixed point, not a ratchet: a swap moves value between the two
   terms and leaves the sum alone. The share is a parameter; change it at

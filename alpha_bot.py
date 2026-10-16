@@ -123,15 +123,6 @@ def target_ubtc(
     return Amount(int(wanted_usd / usdc_per_ubtc * 10**ubtc_decimals))
 
 
-def format_usd(value: Fraction | Decimal | float) -> str:
-    return f"${float(value):,.2f}"
-
-
-def format_btc_raw(raw: int, decimals: int) -> str:
-    # 8 dp throughout, so a dust residual is visible rather than rounded away.
-    return f"{Decimal(raw).scaleb(-decimals):.8f}"
-
-
 def format_btc(value: Decimal) -> str:
     return f"{value:.8f}"
 

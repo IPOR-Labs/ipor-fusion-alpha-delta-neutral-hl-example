@@ -48,14 +48,13 @@ from alpha_bot import (
     SPOT_SHARE,
     SpotLegProtocol,
     format_btc,
-    format_btc_raw,
-    format_usd,
     spot_leg_from_config,
     target_ubtc,
 )
 from config import ConfigError, is_local_rpc, load_config, read_secret
 from core_venue import FundingEntry
 from core_venue_hl import CoreVenueHL
+from logging_config import units_to_str
 from perp_leg import PerpLeg
 from provisioning import (
     PriceSources,
@@ -455,6 +454,10 @@ def read_status(
     )
 
 
+def format_usd(value: Fraction | Decimal | float) -> str:
+    return f"${float(value):,.2f}"
+
+
 def format_status(status: Status) -> str:
     """One line for a person: the vault, the hedge and its funding."""
     idle = Fraction(int(status.idle_usdc), 10**status.usdc_decimals)
@@ -463,8 +466,8 @@ def format_status(status: Status) -> str:
         delta += " spot ahead"
     elif status.spot_ahead_usd < 0:
         delta += " hedge ahead"
-    held = format_btc_raw(int(status.held_ubtc), status.ubtc_decimals)
-    target = format_btc_raw(int(status.target_ubtc), status.ubtc_decimals)
+    held = units_to_str(int(status.held_ubtc), status.ubtc_decimals)
+    target = units_to_str(int(status.target_ubtc), status.ubtc_decimals)
     return (
         f"idle {format_usd(idle)} | "
         f"spot {held} UBTC ({format_usd(status.spot_usd)}) | "
