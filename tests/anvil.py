@@ -40,8 +40,10 @@ class AnvilForkContainer:
         # Generous block gas limit: HyperEVM small blocks allow ~2M gas,
         # too little for e.g. FusionFactory.clone (deploys a vault stack).
         # The foundry image's entrypoint is `sh -c`, hence one quoted string.
+        # `exec`: the image's dash would keep anvil a child that never sees
+        # `docker stop`'s SIGTERM.
         command = (
-            f'"anvil --auto-impersonate --host 0.0.0.0'
+            f'"exec anvil --auto-impersonate --host 0.0.0.0'
             f" --gas-limit {gas_limit}"
             f' --fork-url {fork_url}{block_flag}"'
         )
@@ -98,4 +100,11 @@ class AnvilForkContainer:
         return self
 
     def __exit__(self, *_) -> None:  # (exc_type, exc_val, exc_tb) unused
-        self._container.stop()
+        # testcontainers' stop() is remove(force=True), a SIGKILL; stop
+        # gracefully first, so that anvil runs its shutdown (it writes its
+        # fork cache only then; 30 s rather than docker's 10, so that a large
+        # cache is not cut off mid-write).
+        try:
+            self._container.get_wrapped_container().stop(timeout=30)
+        finally:
+            self._container.stop()
