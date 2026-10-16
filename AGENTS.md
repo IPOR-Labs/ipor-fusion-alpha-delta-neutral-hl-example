@@ -79,7 +79,7 @@ you debugging in the wrong direction, or goes unnoticed entirely.
 
 | Fork is lenient about            | Mainnet reality        | Compensating assertion                                                                                                 |
 |----------------------------------|------------------------|------------------------------------------------------------------------------------------------------------------------|
-| gas limit (30M)                  | 3M small blocks        | `assert_fits_small_block(gas_used)` on every batch (< 1.6M, a margin below the cap)                                    |
+| gas limit (30M)                  | 3M small blocks        | `assert_fits_small_block(gas_used)` on every batch (< 1.875M: 3M / 1.6, for gas padding and refunds)                   |
 | Core precompiles (empty ≠ error) | real data              | `anvil_setCode` stub; assert the decoded value equals what the stub returned – never accept 0                          |
 | price feeds frozen at fork block | feeds update           | assert against *our* controlled feed, not a fork-frozen real one                                                       |
 | no big-blocks concept            | per-sender flag exists | deployment-time check, not a unit test                                                                                 |

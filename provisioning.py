@@ -11,7 +11,7 @@ key both provisions the vault and runs the bot. Custody separation is out of
 scope.
 
 On mainnet the clone needs the signer's big-block flag: it deploys the whole
-vault stack (~9M gas) and HyperEVM's small blocks cap near 2M. Everything after
+vault stack (~9M gas) and HyperEVM's small blocks cap at 3M. Everything after
 it fits a small block, and the flag should be off again before the bot runs,
 since it routes every transaction from that key into the ~1/min big blocks.
 

@@ -57,17 +57,26 @@ SANDBOX_PRICE_SOURCES = PriceSources(
     usdc=price_feed.USDC_FEED, ubtc=price_feed.UBTC_FEED
 )
 
-# HyperEVM small blocks cap near 2M; margin to react.
-SMALL_BLOCK_GAS_CEILING = 1_600_000
-# Big blocks cap at 30M; only a sender with the big-block flag set gets one.
-BIG_BLOCK_GAS_CEILING = 24_000_000
+# HyperEVM block gas limits; a big block goes only to a sender with the
+# big-block flag set.
+SMALL_BLOCK_GAS_LIMIT = 3_000_000
+BIG_BLOCK_GAS_LIMIT = 30_000_000
+# A block admits a transaction by its gas limit, but the tests see gasUsed. 1.6
+# is an estimate of limit / gasUsed, not a bound: refunds (up to 1/5 of
+# execution gas) and the SDK's 1.25x padding give 1.5625, and the estimate's
+# overshoot on nested calls (63/64 rule) adds a few percent per call level.
+# Only the transaction's own limit is exact.
+_LIMIT_PER_GAS_USED = 1.6
+SMALL_BLOCK_GAS_CEILING = int(SMALL_BLOCK_GAS_LIMIT / _LIMIT_PER_GAS_USED)
+BIG_BLOCK_GAS_CEILING = int(BIG_BLOCK_GAS_LIMIT / _LIMIT_PER_GAS_USED)
 
 
 def assert_fits_small_block(gas_used: int | None) -> None:
     """A sent batch (gas_used not None) must stay under the small-block ceiling."""
     if gas_used is not None:
         assert gas_used < SMALL_BLOCK_GAS_CEILING, (
-            f"batch used {gas_used} gas, near the ~2M small-block cap"
+            f"batch used {gas_used} gas, too much to be sure its padded limit fits"
+            " a 3M small block"
         )
 
 

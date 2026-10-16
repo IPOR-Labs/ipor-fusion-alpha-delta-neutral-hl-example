@@ -10,7 +10,7 @@ from tests.conftest import (
     BIG_BLOCK_GAS_CEILING,
     DEPOSIT_USDC,
     SANDBOX_PRICE_SOURCES,
-    SMALL_BLOCK_GAS_CEILING,
+    SMALL_BLOCK_GAS_LIMIT,
     Sandbox,
     assert_fits_small_block,
 )
@@ -28,7 +28,8 @@ def test_only_the_clone_needs_a_big_block(sandbox: Sandbox):
     # a step sent without its gas recorded would escape the checks below.
     assert len(gas_used) == 13
     clone_gas = gas_used.pop("clone")
-    assert SMALL_BLOCK_GAS_CEILING <= clone_gas < BIG_BLOCK_GAS_CEILING
+    # gasUsed never exceeds the limit, so this proves the clone misses a small block.
+    assert SMALL_BLOCK_GAS_LIMIT < clone_gas < BIG_BLOCK_GAS_CEILING
     for gas in gas_used.values():
         assert_fits_small_block(gas)
 

@@ -59,7 +59,7 @@ class AnvilForkContainer:
         block_flag = (
             f" --fork-block-number {fork_block_number}" if fork_block_number else ""
         )
-        # Generous block gas limit: HyperEVM small blocks allow ~2M gas,
+        # Generous block gas limit: HyperEVM small blocks allow 3M gas,
         # too little for e.g. FusionFactory.clone (deploys a vault stack).
         # The foundry image's entrypoint is `sh -c`, hence one quoted string.
         # `exec`: the image's dash would keep anvil a child that never sees
