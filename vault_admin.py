@@ -456,7 +456,7 @@ def read_status(
 
 
 def format_status(status: Status) -> str:
-    """One line in the vocabulary of `format_tick`, so the two read alike."""
+    """One line for a person: the vault, the hedge and its funding."""
     idle = Fraction(int(status.idle_usdc), 10**status.usdc_decimals)
     delta = f"delta {format_usd(abs(status.spot_ahead_usd))}"
     if status.spot_ahead_usd > 0:

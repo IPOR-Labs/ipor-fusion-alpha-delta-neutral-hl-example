@@ -32,6 +32,7 @@ from web3 import Web3
 
 import dex
 import hyperevm
+import logging_config
 from core_venue import NetworkConfig
 from perp_leg import PerpLegConfig
 from spot_leg import SpotLegConfig
@@ -323,4 +324,61 @@ def load_config(env: Mapping[str, str]) -> AppConfig:
         max_step_usd=_parse_decimal(env, "MAX_STEP_USD", DEFAULT_MAX_STEP_USD),
         spot=_spot_config(),
         perp=_perp_config(env),
+    )
+
+
+LOG_SERVICE_NAME = "ipor-fusion-alpha-delta-neutral"
+# At DEBUG, web3 logs every request's keyed URL and full response, and urllib3
+# a line per connection; urllib3's retries come at WARNING.
+LOG_QUIET_LOGGERS = ("web3", "urllib3", "schedule")
+
+
+@dataclass(frozen=True)
+class LogSettings:
+    json_logs: bool | None  # None: JSON unless stderr is a terminal
+    level: str  # one of `logging_config.LEVELS`
+    # Tags on every line.
+    service: str = LOG_SERVICE_NAME
+    env: str = "dev"
+    git_sha: str | None = None
+
+
+def load_log_settings(env: Mapping[str, str]) -> LogSettings:
+    """`LOG_FORMAT`, `LOG_LEVEL`, `SERVICE_NAME`, `ENV` and `GIT_SHA`, or raise
+    `ConfigError`. Each is optional, and set empty means unset.
+
+    The first two are validated rather than falling back to a default: a typo
+    in either would otherwise change what gets logged without a word."""
+    log_format = env.get("LOG_FORMAT", "").lower()
+    if log_format not in ("", "json", "console"):
+        raise ConfigError(
+            f"LOG_FORMAT must be json or console (or unset); got {env['LOG_FORMAT']!r}"
+        )
+    level = (env.get("LOG_LEVEL") or "info").lower()
+    if level not in logging_config.LEVELS:
+        raise ConfigError(
+            f"LOG_LEVEL must be one of {', '.join(logging_config.LEVELS)}; "
+            f"got {env['LOG_LEVEL']!r}"
+        )
+    return LogSettings(
+        json_logs=None if log_format == "" else log_format == "json",
+        level=level,
+        service=env.get("SERVICE_NAME") or LOG_SERVICE_NAME,
+        env=env.get("ENV") or "dev",
+        git_sha=env.get("GIT_SHA") or None,
+    )
+
+
+def apply_log_settings(settings: LogSettings) -> None:
+    """Configure logging for this service: `settings` plus what this repo
+    passes to `logging_config.configure` -- its secrets, the loggers to
+    quiet."""
+    logging_config.configure(
+        service=settings.service,
+        env=settings.env,
+        git_sha=settings.git_sha,
+        json_logs=settings.json_logs,
+        level=settings.level,
+        secret_names=SECRET_VARS,
+        quiet_loggers=LOG_QUIET_LOGGERS,
     )

@@ -141,7 +141,7 @@ class StepReport:
     # "dust" = within min_trade_usd of it; "max_step"/"usdc_available" = a clamp
     # starved the step below the dust floor.
     clamped_by: Literal["max_step", "usdc_available", "dust"] | None
-    tx_hash: str | None  # the sent tx's hash; None when no batch was sent
+    tx_hash: str | None  # the sent tx's hash, 0x-prefixed; None when no batch was sent
     gas_used: int | None  # None when no batch was sent
 
 
@@ -433,6 +433,6 @@ class SpotLeg:
             amount_in=amount_in,
             min_amount_out=min_amount_out,
             clamped_by=clamped_by,
-            tx_hash=receipt["transactionHash"].hex(),
+            tx_hash=receipt["transactionHash"].to_0x_hex(),
             gas_used=receipt["gasUsed"],
         )

@@ -13,7 +13,7 @@ How to set up and run the alpha bot. To change or extend it, read
   deposit, show both legs; small vs big blocks. Once per vault, before the
   first run; `verify` and `status` at any time.
 - [Running](#running) – start the alpha bot; what startup checks; what a
-  tick does and logs.
+  tick does and logs; the log format and what is masked in it.
 
 ## Install
 
@@ -37,8 +37,10 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 - A variable already set in the environment wins over `.env`.
 - An empty variable counts as unset.
 - Every variable is checked at startup, before anything is signed. A
-  missing or malformed one: the alpha bot logs `configuration error:` with
-  its name and exits with status 1.
+  missing or malformed one: the alpha bot logs a `configuration error`
+  event naming it (field `error`) and exits with status 1. A bad
+  `LOG_FORMAT` or `LOG_LEVEL` is found before logging is set up, so it is
+  printed to stderr as plain text instead.
 
 | Variable | Meaning | Required |
 |---|---|---|
@@ -52,6 +54,11 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 | `MAX_STEP_USD` | largest USD notional either leg moves in one tick | no (default 25) |
 | `PERP_LEVERAGE` | cross-margin leverage of the short; a whole number | no (default 3) |
 | `PERP_SLIPPAGE_BPS` | limit price distance from mid of the perp's orders, 1-9999 bps | no (default 50) |
+| `LOG_FORMAT` | `json` (one object per line) or `console` (for a person) | no (default: `console` when stderr is a terminal, else `json`) |
+| `LOG_LEVEL` | `debug`, `info`, `warning`, `error` or `critical` | no (default `info`) |
+| `SERVICE_NAME` | tag on every log line | no (default `ipor-fusion-alpha-delta-neutral`) |
+| `ENV` | tag on every log line, e.g. the environment the bot runs in | no (default `dev`) |
+| `GIT_SHA` | tag on every log line, e.g. the commit being run | no (left out when unset) |
 
 Refused at startup:
 
@@ -188,8 +195,10 @@ Start the alpha bot; what startup checks; what a tick does and logs.
   3. check the alpha bot signer's HYPE: a warning below
      `MIN_BATCHES_OF_GAS` (20) batches, where batches = balance /
      (`GAS_PER_BATCH` (1.6M) x gas price, at least `MIN_GAS_PRICE_WEI`,
-     0.1 gwei). The log line shows the balance and the batch count;
-  4. check the margin account is funded; set `PERP_LEVERAGE`.
+     0.1 gwei). It logs `signer gas`, or `signer gas low, top it up` below
+     the threshold, with `balance_hype` and `batches_left`;
+  4. check the margin account is funded; set `PERP_LEVERAGE`; log
+     `bot started`.
 - One tick at start, then one every `SCHEDULE_INTERVAL_SECONDS`.
 - A tick, in `alpha_bot.py` (`AlphaBot.tick`):
   1. check the margin account is funded;
@@ -207,11 +216,47 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 - Nothing is remembered between ticks: every tick re-reads both venues, so
   a missed or failed step is corrected by a later one.
 - A deposit into the vault raises the target; the next ticks deploy it.
-- Each tick logs one line: idle USDC, margin, BTC price, the unhedged delta
-  (`spot ahead` or `hedge ahead`; `SPOT HELD` when step 5 applied), then
-  each leg's step. Perp results to watch, if repeated:
-  - `FAILED`: the exchange rejected the order; the tick goes on;
-  - `FAILED (UNCERTAIN, may have applied)`: the outcome is unknown;
-  - `filled 0 (no cross)`: the order traded nothing.
+- Each tick logs one `tick` event (fields below).
 - A tick that raises stops the process (exit with a traceback); restarting
   it is up to you.
+
+### Logs
+
+- Logs go to stderr. `LOG_FORMAT=json`: one JSON object per line, for a log
+  store; `console`: the same events, rendered for a person. Unset, the
+  format depends on stderr: under `2>&1 | tee` it is JSON on screen too.
+- Every line has `ts` (RFC 3339, UTC), `level`, `logger`, `msg` (a constant
+  event name), the tags (`service`, `env`, `git_sha`) and the event's own
+  fields, all flat (no nesting). A traceback goes into `exception`.
+- Amounts are decimal strings, the unit in the key: `idle_usdc`,
+  `margin_usd`, `spot_ubtc`, `perp_short_btc`.
+- Library loggers (web3, urllib3, schedule) go through the same pipeline;
+  they never log below `warning`, whatever `LOG_LEVEL` says: at `debug`,
+  web3 would log every request's URL, API key included.
+- Masked in every field and in the rendered line (`[redacted:<NAME>]` or a
+  shortened form):
+  - the values of `PRIVATE_KEY` and `HL_AGENT_KEY`, and of every
+    environment variable whose name looks secret (`TOKEN`, `SECRET`,
+    `PASSWORD`, `PRIVATE_KEY`, `API_KEY`, `PROVIDER_URL`, ...); a hex key
+    in any spelling (with or without `0x`, any case);
+  - by form, even when the bot does not hold them: URLs with a long opaque
+    path or query segment, such as an API key (scheme and host stay),
+    prefixed token shapes, and urllib3's path-only `url: /...`.
+- Kept: transaction hashes and addresses. A bare `0x` + 64 hex digits is a
+  private key's form and a transaction hash's too, so it is masked only as
+  the value of a variable above: a key held in any other variable reaches
+  the logs.
+
+`tick` fields to watch:
+
+| Field | Meaning; watch for |
+|---|---|
+| `spot_ahead_usd` | the unhedged delta at the top of the tick. Positive: spot ahead (net long); negative: hedge ahead (net short). Should stay within about `PERP_MIN_TRADE_USD` ($10). |
+| `spot_held` | `true`: step 5 applied. Once is normal; tick after tick, the perp is not filling. |
+| `spot_direction`, `perp_direction` | what each leg did; `none`: no trade. |
+| `spot_clamped_by`, `perp_clamped_by` | why a step was smaller or skipped: `max_step`, `dust`, or (spot only) `usdc_available`; `null` with no trade: at target. |
+| `perp_error` | set: the exchange refused the order; the tick goes on. Repeated: a real problem. |
+| `perp_uncertain` | `true`: the outcome of the failed order is unknown; it may have applied. The next tick re-reads the venue. |
+| `perp_fill_btc` | `0` tick after tick: the order's limit does not cross the spread, so nothing trades. |
+| `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
+| `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |

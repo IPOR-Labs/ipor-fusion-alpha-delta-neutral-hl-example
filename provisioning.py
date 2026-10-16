@@ -49,6 +49,7 @@ from ipor_fusion.types import MarketId, Period
 from web3.types import TxReceipt
 
 import hyperevm
+from logging_config import URLLIB3_URL_PATH
 
 SWAPPER_MARKET = MarketId(IporFusionMarkets.UNIVERSAL_TOKEN_SWAPPER_V2)
 ERC20_MARKET = MarketId(IporFusionMarkets.ERC20_VAULT_BALANCE)
@@ -258,10 +259,9 @@ def _send(label: str, call: Call, gas_used: dict[str, int]) -> TxReceipt:
 def scrub_urls(text: str) -> str:
     """`text` with every http(s) URL masked: an RPC URL may carry an API key.
 
-    urllib3 connection errors quote the path alone, as `url: /v2/<key>`, so
-    that form is masked too."""
+    The path-only form urllib3 quotes is masked too."""
     text = re.sub(r"https?://\S+", "<url>", text)
-    return re.sub(r"\burl: \S+", "url: <path>", text)
+    return URLLIB3_URL_PATH.sub("url: <path>", text)
 
 
 T = TypeVar("T")

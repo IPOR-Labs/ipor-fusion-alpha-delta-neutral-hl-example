@@ -2,7 +2,7 @@
 
 One tick: read the world, aim the spot leg at `SPOT_SHARE` of the vault's
 deployable capital, let it take at most one bounded step, hedge the spot the
-vault actually ended up holding, and narrate what happened. Nothing here
+vault actually ended up holding, and log what happened. Nothing here
 remembers anything between ticks -- both legs re-read their venue every call,
 so a missed, duplicated or half-applied step is corrected by the next tick
 rather than by recovery logic. The one rule that spans ticks is enforced the
@@ -19,16 +19,16 @@ following ticks without anything having to track that it arrived.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 from typing import Protocol
 
 from ipor_fusion import Amount, PlasmaVault, PriceOracleMiddlewareManager, Web3Context
+from structlog.typing import FilteringBoundLogger
 
 from config import AppConfig
-from logging_config import LoggingConfig
+from logging_config import get_logger, units_to_str, usd_to_str
 from perp_leg import PerpLeg, PerpStepReport
 from spot_leg import OnChainCapOnlyGuard, SpotLeg, StepReport
 
@@ -74,9 +74,9 @@ class SpotLegProtocol(Protocol):
 class TickReport:
     """What one tick saw and what each leg did with it.
 
-    Built so `format_tick` is a pure function of it: the narrated line is the
-    demo's user interface and the only place a perp rejection ever surfaces,
-    so it is worth being able to test without a chain."""
+    Built so `tick_fields` is a pure function of it: the tick's event is what
+    an operator follows the strategy by, and the only place a perp rejection
+    ever surfaces, so it is worth being able to test without a chain."""
 
     idle_usdc: Amount
     held_ubtc: Amount
@@ -85,7 +85,7 @@ class TickReport:
     margin_usd: Decimal
     # Unhedged delta at the top of the tick, before either leg moved: the
     # number a delta-neutral strategy exists to keep near zero, so it goes in
-    # the line whether or not it bound anything. Signed -- positive is the spot
+    # the tick event whether or not it bound anything. Signed -- positive is the spot
     # leg ahead of the hedge (net long), negative the hedge ahead (net short).
     # Those are different risks, and the sign is what tells them apart.
     spot_ahead_usd: Fraction
@@ -136,86 +136,76 @@ def format_btc(value: Decimal) -> str:
     return f"{value:.8f}"
 
 
-def _short_hash(tx_hash: str) -> str:
-    """Abbreviate a transaction hash to something pasteable into an explorer.
-
-    `HexBytes.hex()` yields 64 bare hex characters, so the `0x` is added here.
-    The length guard is unreachable with a real receipt; it keeps the helper
-    from rendering a short string as a misleading `0xabc..xabc`, where the two
-    slices overlap."""
-    body = tx_hash if tx_hash.startswith("0x") else f"0x{tx_hash}"
-    return body if len(body) <= 18 else f"{body[:10]}..{body[-4:]}"
-
-
-def _format_spot(report: StepReport, usdc_per_ubtc: Fraction, decimals: int) -> str:
-    held = format_btc_raw(int(report.position_ubtc_before), decimals)
-    target = format_btc_raw(int(report.target_ubtc), decimals)
-    head = f"SPOT {held} -> {target}"
-    if report.direction == "none":
-        reason = report.clamped_by or "at target"
-        return f"{head}: no trade ({reason})"
+def _spot_fields(
+    report: StepReport, usdc_per_ubtc: Fraction, decimals: int
+) -> dict[str, object]:
+    traded = report.direction != "none"
     step_usd = Fraction(int(report.step_ubtc), 10**decimals) * usdc_per_ubtc
-    capped = " capped" if report.clamped_by else ""
-    tx = _short_hash(report.tx_hash) if report.tx_hash else "no tx"
-    return (
-        f"{head}: {report.direction}{capped} "
-        f"{format_btc_raw(int(report.step_ubtc), decimals)} ({format_usd(step_usd)}) tx {tx}"
-    )
+    return {
+        "spot_ubtc": units_to_str(int(report.position_ubtc_before), decimals),
+        "spot_target_ubtc": units_to_str(int(report.target_ubtc), decimals),
+        "spot_direction": report.direction,
+        # On a no-trade, why nothing traded: None is "at target".
+        "spot_clamped_by": report.clamped_by,
+        "spot_step_ubtc": (
+            units_to_str(int(report.step_ubtc), decimals) if traded else None
+        ),
+        "spot_step_usd": usd_to_str(step_usd) if traded else None,
+        "spot_tx_hash": report.tx_hash,
+    }
 
 
-def _format_perp(report: PerpStepReport) -> str:
-    head = (
-        f"PERP {format_btc(report.short_btc_before)} -> {format_btc(report.target_btc)}"
-    )
-    if report.error is not None:
+def _perp_fields(report: PerpStepReport) -> dict[str, object]:
+    sent = report.direction != "none"
+    fill = report.fill
+    return {
+        "perp_short_btc": format_btc(report.short_btc_before),
+        "perp_target_btc": format_btc(report.target_btc),
+        "perp_direction": report.direction,
+        "perp_clamped_by": report.clamped_by,
+        "perp_step_btc": format_btc(report.step_btc) if sent else None,
         # Never silently dropped. The leg reports a rejected order rather than
         # raising, so a failed send costs one tick instead of the whole run;
         # the price of that choice is that the report of a tick that was
         # refused looks exactly like the report of a tick with nothing to do.
-        # Printing the error is what separates them, and a repeated one is a
-        # real failure rather than a quiet market.
-        kind = "FAILED (UNCERTAIN, may have applied)" if report.uncertain else "FAILED"
-        return f"{head}: {report.direction} {format_btc(report.step_btc)} {kind}: {report.error}"
-    if report.direction == "none":
-        reason = report.clamped_by or "at target"
-        return f"{head}: no trade ({reason})"
-    capped = " capped" if report.clamped_by else ""
-    body = f"{head}: {report.direction}{capped} {format_btc(report.step_btc)}"
-    if report.fill is None:
-        return f"{body}, no fill reported"
-    if report.fill.size == 0:
-        # An IOC whose limit landed inside the spread crosses nothing and comes
-        # back as an empty fill with every other field looking like a trade.
-        # Repeated, that is a silent livelock, and the fill size is the only
-        # tell -- hence printing it even though the step already appears above.
-        return f"{body}, filled 0 (no cross)"
-    return f"{body}, filled {format_btc(report.fill.size)} @ {format_usd(report.fill.avg_px)}"
+        # The error is what separates them, and a repeated one is a real
+        # failure rather than a quiet market. `perp_uncertain` true: the
+        # order may have applied.
+        "perp_error": report.error,
+        "perp_uncertain": report.uncertain if report.error is not None else None,
+        # A fill of 0 is an IOC whose limit landed inside the spread: it
+        # crosses nothing and comes back with every other field looking like
+        # a trade. Repeated, that is a silent livelock, and the fill size is
+        # the only tell. None: no fill reported.
+        "perp_fill_btc": format_btc(fill.size) if fill is not None else None,
+        "perp_fill_px_usd": (
+            usd_to_str(fill.avg_px) if fill is not None and fill.size > 0 else None
+        ),
+    }
 
 
-def format_tick(report: TickReport, spot_decimals: int, usdc_decimals: int) -> str:
-    """The one narrated line a tick emits. This is the demo's readout."""
-    idle = Fraction(int(report.idle_usdc), 10**usdc_decimals)
-    # The unhedged delta is the strategy's whole point, so it is always shown.
-    # The sign is spelled out rather than printed as a minus: "spot ahead" and
-    # "hedge ahead" are the two risks, and a reader should not have to remember
-    # which way the subtraction ran. A repeated SPOT HELD is a hedge venue that
-    # needs looking at.
-    delta = f"delta {format_usd(abs(report.spot_ahead_usd))}"
-    if report.spot_ahead_usd > 0:
-        delta += " spot ahead"
-    elif report.spot_ahead_usd < 0:
-        delta += " hedge ahead"
-    if report.is_spot_held_back:
-        delta += " -- SPOT HELD"
-    return (
-        f"idle {format_usd(idle)} | margin {format_usd(report.margin_usd)} | "
-        f"BTC {format_usd(report.usdc_per_ubtc)} | {delta} | "
-        f"{_format_spot(report.spot, report.usdc_per_ubtc, spot_decimals)} | "
-        f"{_format_perp(report.perp)}"
-    )
+def tick_fields(
+    report: TickReport, spot_decimals: int, usdc_decimals: int
+) -> dict[str, object]:
+    """The fields of the one event a tick logs: what an operator reads."""
+    return {
+        "idle_usdc": units_to_str(int(report.idle_usdc), usdc_decimals),
+        "margin_usd": usd_to_str(report.margin_usd),
+        "btc_usd": usd_to_str(report.usdc_per_ubtc),
+        # The unhedged delta is the strategy's whole point, so it is always
+        # there. Positive is spot ahead (net long), negative hedge ahead (net
+        # short); "-0.00" is negative by at most half a cent, sign kept.
+        "spot_ahead_usd": usd_to_str(report.spot_ahead_usd),
+        # True when the hedge lags too far for the spot leg to grow this tick.
+        # Once is normal, the hedge catches up on the next tick; true tick
+        # after tick means the perp venue is not filling.
+        "spot_held": report.is_spot_held_back,
+        **_spot_fields(report.spot, report.usdc_per_ubtc, spot_decimals),
+        **_perp_fields(report.perp),
+    }
 
 
-def check_signer_gas(ctx: Web3Context, logger: logging.Logger) -> None:
+def check_signer_gas(ctx: Web3Context, logger: FilteringBoundLogger) -> None:
     """Warn if the alpha signer is short of HYPE for the batches ahead.
 
     Once, at startup, not per tick: gas drains slowly and predictably, and the
@@ -232,15 +222,16 @@ def check_signer_gas(ctx: Web3Context, logger: logging.Logger) -> None:
     balance = ctx.web3.eth.get_balance(signer)
     gas_price = max(int(ctx.web3.eth.gas_price), MIN_GAS_PRICE_WEI)
     batches = balance // (GAS_PER_BATCH * gas_price)
-    message = (
-        f"alpha signer {signer} holds "
-        f"{Decimal(balance).scaleb(-HYPE_DECIMALS):.6f} HYPE, about {batches} "
-        f"rebalance batches at {Decimal(gas_price).scaleb(-9):.3f} gwei"
-    )
+    fields = {
+        "signer": signer,
+        "balance_hype": units_to_str(balance, HYPE_DECIMALS),
+        "batches_left": batches,
+        "gas_price_gwei": f"{Decimal(gas_price).scaleb(-9):.3f}",
+    }
     if batches < MIN_BATCHES_OF_GAS:
-        logger.warning(f"{message} -- top it up before it runs dry")
+        logger.warning("signer gas low, top it up", **fields)
     else:
-        logger.info(message)
+        logger.info("signer gas", **fields)
 
 
 def spot_leg_from_config(ctx: Web3Context, config: AppConfig) -> SpotLeg:
@@ -272,7 +263,7 @@ class AlphaBot:
         self._spot = spot
         self._perp = perp
         self._config = config
-        self.logger = LoggingConfig.get_logger("AlphaBot")
+        self.logger = get_logger("AlphaBot")
 
     @classmethod
     def from_config(
@@ -287,9 +278,12 @@ class AlphaBot:
         """The once-only startup work, before the scheduler takes over."""
         self._perp.apply_leverage()
         self.logger.info(
-            f"hedging {self._config.perp.coin} at {self._config.perp.leverage}x for "
-            f"{self._config.perp.address}, steps capped at "
-            f"{format_usd(self._config.max_step_usd)}, tick {self._config.tick_seconds}s"
+            "bot started",
+            coin=self._config.perp.coin,
+            leverage=self._config.perp.leverage,
+            master=self._config.perp.address,
+            max_step_usd=usd_to_str(self._config.max_step_usd),
+            tick_s=self._config.tick_seconds,
         )
 
     def _ubtc_to_btc(self, ubtc: Amount) -> Decimal:
@@ -402,11 +396,12 @@ class AlphaBot:
         process and let the container's restart policy bring it back, rather
         than have this loop invent a recovery it has not been designed for.
         The perp leg's own rejections do not raise -- they arrive as `error` on
-        the report and are printed in the line below."""
+        the report and are logged in the event below."""
         self.logger.info(
-            format_tick(
+            "tick",
+            **tick_fields(
                 self.tick(),
                 spot_decimals=self._config.spot.ubtc_decimals,
                 usdc_decimals=self._config.spot.usdc_decimals,
-            )
+            ),
         )

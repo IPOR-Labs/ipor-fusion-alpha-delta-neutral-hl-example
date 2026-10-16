@@ -3,9 +3,9 @@
 Two things are pinned here that nothing else can pin. First the *order* of the
 tick: the funded check before anything is signed, and the hedge sized from the
 spot position re-read after the swap rather than from the one asked for.
-Second the narrated line, which under the current demo shape is the whole user
-interface -- a perp rejection and a zero fill exist nowhere else, so a
-refactor that drops either from the line loses them entirely.
+Second the tick's log event, which is the operator's whole view of the
+strategy -- a perp rejection and a zero fill exist nowhere else, so a refactor
+that drops either from the event loses them entirely.
 
 The perp leg is the real one over a `StubVenue`; only the spot leg is stubbed,
 since constructing a `SpotLeg` needs four SDK objects and a faked vault is
@@ -14,14 +14,29 @@ exactly the plausible-but-wrong test this repo avoids.
 
 from decimal import Decimal
 from fractions import Fraction
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
-from ipor_fusion import Amount
+from ipor_fusion import Amount, Web3Context
+from structlog.testing import capture_logs
+from structlog.typing import EventDict
 
 import hyperevm
-from alpha_bot import SPOT_SHARE, AlphaBot, TickReport, format_tick, target_ubtc
+from alpha_bot import (
+    GAS_PER_BATCH,
+    MIN_GAS_PRICE_WEI,
+    MIN_BATCHES_OF_GAS,
+    SPOT_SHARE,
+    AlphaBot,
+    TickReport,
+    check_signer_gas,
+    target_ubtc,
+    tick_fields,
+)
 from config import AppConfig, load_config
 from core_venue import CoreVenueError, CoreVenueUncertainError, Fill
+from logging_config import get_logger
 from perp_leg import PerpLeg, PerpStepReport
 from spot_leg import StepReport
 from tests.core_stubs import MASTER_ADDRESS, StubVenue, short_position
@@ -304,7 +319,7 @@ def test_the_unhedged_delta_is_measured_before_either_leg_moves() -> None:
     assert report.spot_ahead_usd == Fraction(30)
 
 
-# --- the narrated line ------------------------------------------------------
+# --- the tick event --------------------------------------------------------
 
 
 def tick_report(
@@ -344,93 +359,122 @@ def perp_report(**overrides) -> PerpStepReport:
     return PerpStepReport(**fields)  # type: ignore[arg-type]
 
 
-def line(report: TickReport) -> str:
-    return format_tick(
+NO_PERP_TRADE = {
+    "direction": "none",
+    "step_btc": Decimal(0),
+    "fill": None,
+    "limit_px": None,
+    "clamped_by": "dust",
+}
+
+
+def fields(report: TickReport) -> dict[str, object]:
+    return tick_fields(
         report,
         spot_decimals=hyperevm.UBTC_DECIMALS,
         usdc_decimals=hyperevm.USDC_DECIMALS,
     )
 
 
-def test_the_line_prints_a_perp_rejection() -> None:
+def test_the_event_carries_a_perp_rejection() -> None:
     """The leg reports a rejected order instead of raising, so a failed send
     costs one tick rather than the run. The price of that is that an unlogged
     rejection is indistinguishable from a quiet tick."""
-    rendered = line(
+    logged = fields(
         tick_report(perp_report(error="order rejected: bad price", fill=None))
     )
-    assert "order rejected: bad price" in rendered
-    assert "FAILED" in rendered
+    assert logged["perp_error"] == "order rejected: bad price"
+    assert logged["perp_uncertain"] is False
 
 
-def test_the_line_marks_an_uncertain_send_differently() -> None:
+def test_the_event_marks_an_uncertain_send_differently() -> None:
     # A refusal means nothing applied; an uncertain send may have.
-    rendered = line(
+    logged = fields(
         tick_report(perp_report(error="502 from gateway", fill=None, uncertain=True))
     )
-    assert "UNCERTAIN" in rendered
-    assert "502 from gateway" in rendered
+    assert logged["perp_error"] == "502 from gateway"
+    assert logged["perp_uncertain"] is True
 
 
-def test_the_line_prints_the_fill_size_not_only_the_step() -> None:
-    rendered = line(tick_report(perp_report()))
-    assert "filled 0.00050000" in rendered
+def test_the_event_carries_the_fill_size_not_only_the_step() -> None:
+    logged = fields(tick_report(perp_report()))
+    assert logged["perp_step_btc"] == "0.00050000"
+    assert logged["perp_fill_btc"] == "0.00050000"
+    assert logged["perp_fill_px_usd"] == "99960.00"
 
 
-def test_the_line_flags_an_order_that_crossed_nothing() -> None:
+def test_the_event_flags_an_order_that_crossed_nothing() -> None:
     """The silent-livelock tell. An IOC whose limit lands inside the spread
     comes back with error=None, direction="increase", step_btc set and an
     *empty* fill -- the shape of a tick that traded. Only the fill size
-    distinguishes them, so four identical "increase" lines above a position
-    that never grew is what printing the step alone would produce."""
+    distinguishes them, so it must not read as "no fill reported"."""
     empty = Fill(avg_px=Decimal(0), size=Decimal(0), ref_id=None)
-    rendered = line(tick_report(perp_report(fill=empty)))
-    assert "no cross" in rendered
+    logged = fields(tick_report(perp_report(fill=empty)))
+    assert logged["perp_fill_btc"] == "0.00000000"
+    assert logged["perp_fill_px_usd"] is None
+    assert fields(tick_report(perp_report(fill=None)))["perp_fill_btc"] is None
 
 
-def test_the_line_names_what_capped_a_step() -> None:
-    rendered = line(tick_report(perp_report(clamped_by="max_step")))
-    assert "capped" in rendered
+def test_the_event_names_what_capped_a_step() -> None:
+    logged = fields(tick_report(perp_report(clamped_by="max_step")))
+    assert logged["perp_clamped_by"] == "max_step"
 
 
-def test_the_line_names_why_nothing_traded() -> None:
-    rendered = line(
-        tick_report(
-            perp_report(
-                direction="none",
-                step_btc=Decimal(0),
-                fill=None,
-                limit_px=None,
-                clamped_by="dust",
-            )
-        )
-    )
-    assert "no trade (dust)" in rendered
+def test_the_event_names_why_nothing_traded() -> None:
+    logged = fields(tick_report(perp_report(**NO_PERP_TRADE)))
+    assert logged["perp_direction"] == "none"
+    assert logged["perp_clamped_by"] == "dust"
+    assert logged["perp_step_btc"] is None
 
 
-def test_the_line_carries_the_money_the_demo_narrates() -> None:
-    rendered = line(tick_report(perp_report()))
-    assert "idle $100.00" in rendered
-    assert "margin $43.07" in rendered
-    assert "BTC $100,000.00" in rendered
-    assert "delta $0.00" in rendered
+def test_the_event_carries_the_money() -> None:
+    logged = fields(tick_report(perp_report()))
+    assert logged["idle_usdc"] == "100.000000"
+    assert logged["margin_usd"] == "43.07"
+    assert logged["btc_usd"] == "100000.00"
+    assert logged["spot_ahead_usd"] == "0.00"
 
 
-def test_the_line_shouts_when_the_hedge_is_behind() -> None:
+def test_the_event_flags_a_held_spot_leg() -> None:
     # The condition that stops the bot deploying capital must not be inferable
     # only from the absence of a spot step.
-    rendered = line(
+    logged = fields(
         tick_report(perp_report(), spot_ahead_usd=Fraction(50), is_spot_held_back=True)
     )
-    assert "delta $50.00" in rendered
-    assert "spot ahead" in rendered
-    assert "SPOT HELD" in rendered
+    assert logged["spot_ahead_usd"] == "50.00"
+    assert logged["spot_held"] is True
 
 
-def test_the_line_is_one_line() -> None:
-    # It is a log record and the demo's readout; a newline would split one
-    # tick across two records and break grepping the server's log.
-    assert "\n" not in line(tick_report(perp_report()))
+@pytest.mark.parametrize(
+    "perp",
+    [
+        {},
+        {"error": "order rejected: bad price", "fill": None},
+        {"fill": None},
+        NO_PERP_TRADE,
+    ],
+    ids=["filled", "rejected", "no fill", "no trade"],
+)
+def test_the_event_is_flat(perp: dict[str, object]) -> None:
+    # Log stores flatten nesting into a_b_c when they parse JSON, and a value
+    # the JSON renderer cannot serialize comes out as its repr.
+    for value in fields(tick_report(perp_report(**perp))).values():
+        assert value is None or isinstance(value, (str, int, bool))
+
+
+def test_without_an_error_uncertain_is_not_a_claim() -> None:
+    logged = fields(tick_report(perp_report()))
+    assert logged["perp_error"] is None
+    assert logged["perp_uncertain"] is None
+
+
+def test_a_spot_no_trade_carries_no_step() -> None:
+    logged = fields(tick_report(perp_report()))
+    assert logged["spot_direction"] == "none"
+    assert logged["spot_clamped_by"] is None  # at target
+    assert logged["spot_step_ubtc"] is None
+    assert logged["spot_step_usd"] is None
+    assert logged["spot_tx_hash"] is None
 
 
 def test_a_spot_swap_shows_its_notional_and_transaction() -> None:
@@ -446,10 +490,12 @@ def test_a_spot_swap_shows_its_notional_and_transaction() -> None:
         tx_hash="0x" + "ab" * 32,
         gas_used=1_200_000,
     )
-    rendered = line(tick_report(perp_report(), spot=swapped))
-    assert "increase capped 0.00025000" in rendered
-    assert "$25.00" in rendered
-    assert "tx 0xabababab" in rendered
+    logged = fields(tick_report(perp_report(), spot=swapped))
+    assert logged["spot_direction"] == "increase"
+    assert logged["spot_clamped_by"] == "max_step"
+    assert logged["spot_step_ubtc"] == "0.00025000"
+    assert logged["spot_step_usd"] == "25.00"
+    assert logged["spot_tx_hash"] == "0x" + "ab" * 32
 
 
 def test_an_uncertain_perp_error_does_not_kill_the_tick() -> None:
@@ -462,7 +508,7 @@ def test_an_uncertain_perp_error_does_not_kill_the_tick() -> None:
     )
     report = bot(spot, venue).tick()
     assert report.perp.uncertain is True
-    assert "gateway 502" in line(report)
+    assert "gateway 502" in str(fields(report)["perp_error"])
 
 
 def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
@@ -517,13 +563,51 @@ def test_an_over_hedged_position_does_not_hold_the_spot_leg_back() -> None:
     assert int(spot.targets[0][0]) > held  # the increase went through
 
 
-def test_the_line_says_which_way_the_delta_runs() -> None:
-    """Net long and net short are different risks, so the line must not
+def test_the_event_says_which_way_the_delta_runs() -> None:
+    """Net long and net short are different risks, so the event must not
     collapse them into one magnitude."""
-    ahead = line(tick_report(perp_report(), spot_ahead_usd=Fraction(30)))
-    behind = line(tick_report(perp_report(), spot_ahead_usd=Fraction(-30)))
-    assert "delta $30.00 spot ahead" in ahead
-    assert "delta $30.00 hedge ahead" in behind
-    # Converged reads as neither, rather than as an arbitrary direction.
-    flat = line(tick_report(perp_report(), spot_ahead_usd=Fraction(0)))
-    assert "delta $0.00 |" in flat
+    ahead = fields(tick_report(perp_report(), spot_ahead_usd=Fraction(30)))
+    behind = fields(tick_report(perp_report(), spot_ahead_usd=Fraction(-30)))
+    assert ahead["spot_ahead_usd"] == "30.00"
+    assert behind["spot_ahead_usd"] == "-30.00"
+
+
+# --- the signer's gas, checked once at startup -------------------------------
+
+GWEI = 10**9
+
+
+def gas_ctx(balance: int, gas_price: int, signer: str | None = MASTER_ADDRESS):
+    eth = SimpleNamespace(get_balance=lambda _address: balance, gas_price=gas_price)
+    return cast(
+        Web3Context, SimpleNamespace(signer=signer, web3=SimpleNamespace(eth=eth))
+    )
+
+
+def signer_gas(balance: int, gas_price: int = GWEI) -> EventDict:
+    with capture_logs() as logs:
+        check_signer_gas(gas_ctx(balance, gas_price), get_logger("test"))
+    [entry] = logs
+    return entry
+
+
+def test_enough_gas_is_reported_at_info() -> None:
+    entry = signer_gas(MIN_BATCHES_OF_GAS * GAS_PER_BATCH * GWEI)
+    assert (entry["log_level"], entry["batches_left"]) == ("info", MIN_BATCHES_OF_GAS)
+
+
+def test_one_batch_short_is_a_warning() -> None:
+    entry = signer_gas(MIN_BATCHES_OF_GAS * GAS_PER_BATCH * GWEI - 1)
+    assert entry["log_level"] == "warning"
+    assert entry["batches_left"] == MIN_BATCHES_OF_GAS - 1
+
+
+def test_a_zero_gas_price_is_floored() -> None:
+    # A node answering 0 would otherwise make every balance look sufficient.
+    entry = signer_gas(GAS_PER_BATCH * MIN_GAS_PRICE_WEI, gas_price=0)
+    assert entry["batches_left"] == 1
+
+
+def test_no_signer_is_refused() -> None:
+    with pytest.raises(RuntimeError, match="no signer"):
+        check_signer_gas(gas_ctx(0, GWEI, signer=None), get_logger("test"))

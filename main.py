@@ -1,31 +1,49 @@
-import logging
 import os
+import sys
 
 from dotenv import load_dotenv
 from eth_account import Account
 from ipor_fusion import Web3Context
 
 from alpha_bot import AlphaBot, check_signer_gas
-from config import ConfigError, load_config, read_secret
+from config import (
+    ConfigError,
+    apply_log_settings,
+    load_config,
+    load_log_settings,
+    read_secret,
+)
 from core_venue_hl import CoreVenueHL
-from logging_config import LoggingConfig
+from logging_config import get_logger
 from perp_leg import PerpLeg
 from scheduler import Scheduler
 
+# Before any logging: the redaction reads the environment at the first line.
 load_dotenv(verbose=True)
 
-logging.getLogger("web3").setLevel(logging.INFO)
-logging.getLogger("urllib3").setLevel(logging.INFO)
-logging.getLogger("schedule").setLevel(logging.INFO)
+logger = get_logger("main")
 
-logger = LoggingConfig.get_logger("main")
+
+def configure_logging() -> None:
+    try:
+        settings = load_log_settings(os.environ)
+    except ConfigError as exc:
+        # No logger yet to report it through.
+        print(f"configuration error: {exc}", file=sys.stderr)
+        exit(1)
+    apply_log_settings(settings)
+
 
 if __name__ == "__main__":
+    configure_logging()
     try:
         config = load_config(os.environ)
     except ConfigError as exc:
-        logger.error(f"configuration error: {exc}")
-        logger.error("Fix it in your .env file or environment, then rerun.")
+        logger.error(
+            "configuration error",
+            error=str(exc),
+            hint="fix it in your .env file or environment, then rerun",
+        )
         exit(1)
 
     # Both keys go straight from the environment into the object that signs

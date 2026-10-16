@@ -12,6 +12,7 @@ dependencies = [
     "ipor-fusion>=3.16.0",
     "python-dotenv>=1.1.0",
     "schedule>=1.2.2",
+    "structlog>=26.1.0",
     "web3>=7.16.0",
 ]
 

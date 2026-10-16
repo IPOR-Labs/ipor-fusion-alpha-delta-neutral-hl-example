@@ -18,7 +18,9 @@ from config import (
     DEFAULT_TICK_SECONDS,
     PERP_MIN_TRADE_USD,
     ConfigError,
+    LogSettings,
     load_config,
+    load_log_settings,
     read_secret,
 )
 
@@ -243,3 +245,53 @@ def test_read_secret_returns_the_raw_value() -> None:
     assert read_secret("PRIVATE_KEY", env()) == "0x" + "11" * 32
     with pytest.raises(ConfigError, match="PRIVATE_KEY"):
         read_secret("PRIVATE_KEY", {})
+
+
+# --- LOG_FORMAT and LOG_LEVEL ----------------------------------------------
+
+
+def test_unset_log_settings_pick_by_terminal_at_info() -> None:
+    assert load_log_settings({}) == LogSettings(json_logs=None, level="info")
+
+
+@pytest.mark.parametrize(
+    ("log_format", "json_logs"), [("json", True), ("JSON", True), ("console", False)]
+)
+def test_log_format_is_read_case_blind(log_format: str, json_logs: bool) -> None:
+    assert load_log_settings({"LOG_FORMAT": log_format}).json_logs is json_logs
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [("LOG_FORMAT", "jsno"), ("LOG_LEVEL", "verbose")]
+)
+def test_an_unknown_log_setting_is_refused(name: str, value: str) -> None:
+    # A typo must not silently change what gets logged.
+    with pytest.raises(ConfigError, match=name):
+        load_log_settings({name: value})
+
+
+def test_an_empty_log_setting_means_its_default() -> None:
+    # As `.env.example` leaves the optional ones.
+    settings = load_log_settings({"LOG_FORMAT": "", "LOG_LEVEL": ""})
+    assert settings == LogSettings(json_logs=None, level="info")
+
+
+def test_the_service_tags_are_read() -> None:
+    settings = load_log_settings(
+        {"SERVICE_NAME": "dn-alpha", "ENV": "prod", "GIT_SHA": "30b341c"}
+    )
+    assert (settings.service, settings.env, settings.git_sha) == (
+        "dn-alpha",
+        "prod",
+        "30b341c",
+    )
+
+
+def test_empty_service_tags_mean_their_defaults() -> None:
+    settings = load_log_settings({"SERVICE_NAME": "", "ENV": "", "GIT_SHA": ""})
+    assert settings == load_log_settings({})
+    assert (settings.env, settings.git_sha) == ("dev", None)
+
+
+def test_log_level_is_lowercased() -> None:
+    assert load_log_settings({"LOG_LEVEL": "DEBUG"}).level == "debug"

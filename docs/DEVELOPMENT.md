@@ -20,6 +20,8 @@ How to change and extend the alpha bot. To set it up and run it, read
   `core_venue_hl.py`, `hl_precision.py`: how the bot talks to the exchange
   the hedge lives on; agent wallets. When changing what the perp leg asks of
   it.
+- [Logging](#logging) – `logging_config.py`: structured events, the
+  redaction, how to log a new field. When adding a log event or a secret.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
   a local `ipor-fusion.py` checkout. When the bot needs SDK features not on
   PyPI yet.
@@ -135,13 +137,13 @@ changing the strategy. What a tick does, step by step, is in
 - `main.py` builds everything: the configuration, both signers, the Hyper
   Core venue, the legs, `AlphaBot`. Then `AlphaBot.start` (once) and the
   scheduler, which calls `AlphaBot.do_fusion` every tick.
-- `AlphaBot.tick` returns a `TickReport`; `do_fusion` logs it as one line
-  (`format_tick`, a pure function: tests render it without a chain).
-- `vault_admin.py status` shares the tick's wiring and vocabulary:
-  `spot_leg_from_config` builds the spot leg for both, and its line uses
-  the tick line's formatters (`format_usd`, `format_btc`, `format_btc_raw`).
-  `read_status` makes the tick's reads in the tick's order; a change to
-  what the tick reads belongs in both.
+- `AlphaBot.tick` returns a `TickReport`; `do_fusion` logs it as one `tick`
+  event, its fields from `tick_fields` (a pure function: tests check them
+  without a chain).
+- `vault_admin.py status` shares the tick's wiring: `spot_leg_from_config`
+  builds the spot leg for both. `read_status` makes the tick's reads in the
+  tick's order; a change to what the tick reads belongs in both. Its line
+  uses `alpha_bot.py`'s `format_usd`, `format_btc` and `format_btc_raw`.
 - Spot target: `target_ubtc`, `SPOT_SHARE` of idle USDC plus the spot's
   value. A fixed point, not a ratchet: a swap moves value between the two
   terms and leaves the sum alone. The share is a parameter; change it at
@@ -157,7 +159,8 @@ changing the strategy. What a tick does, step by step, is in
   (`tests/test_tick.py`, offline); the perp leg runs there over a stubbed
   `CoreVenue`.
 - Nothing is caught in `do_fusion`: a tick that raises stops the process.
-  The perp leg's order errors do not raise; they appear in the tick line.
+  The perp leg's order errors do not raise; they appear in the `tick`
+  event (`perp_error`).
 - `check_signer_gas`: the alpha bot signer's HYPE, once at startup.
 
 ## The spot leg
@@ -292,6 +295,49 @@ perp leg asks of it.
 - Orders are immediate-or-cancel only: nothing rests on the book.
 - Every SDK call times out after `HTTP_TIMEOUT_S` (10 s).
 - `main.py` builds it; the perp leg uses it.
+
+## Logging
+
+`logging_config.py`: structured events, the redaction, how to log a new
+field. When adding a log event or a secret. The format as an operator sees
+it is in [SETUP.md](SETUP.md#logs).
+
+- Built on `structlog` (a dependency). `configure()` once per entry point
+  (`main.py`, through `config.apply_log_settings`); `get_logger(name)`
+  everywhere else. The stdlib's loggers (web3, urllib3, schedule) and
+  uncaught exceptions go through the same chain.
+- An event is a constant `msg` plus flat keyword fields:
+  `logger.info("tick", **tick_fields(...))`. Keep the message constant and
+  put what varies in fields, so a log store can filter on it.
+- Fields are flat values (`str`, `int`, `bool` or `None`): a log store
+  flattens nesting into `a_b_c`, and a value the JSON renderer cannot
+  serialize comes out as its repr. `tests/test_tick.py` checks this for the
+  tick event.
+- Amounts are decimal strings, the unit in the key, sign kept:
+  `units_to_str(raw, decimals)` for token units at the token's full
+  precision (`idle_usdc`, `balance_hype`), `usd_to_str` for USD values to
+  the cent (`margin_usd`).
+- `config.py` parses the settings (`load_log_settings`: `LOG_FORMAT` and
+  `LOG_LEVEL` are validated, an unknown value refused) and passes
+  `logging_config.configure` the secrets to mask (`SECRET_VARS`) and the
+  loggers to keep at `WARNING` (`LOG_QUIET_LOGGERS`). `logging_config.py`
+  itself holds nothing specific to this bot.
+- Redaction (`redact`, `redact_value`) runs last on every field, and once
+  more on the rendered line. It never raises; text it cannot parse is
+  masked whole. Two layers:
+  - by value: the values of the variables in `secret_names` and of every
+    variable whose name matches `_SENSITIVE_NAME`, read from the
+    environment at the first log line (hence `load_dotenv` before any
+    logging in `main.py`); hex values in any case, with or without `0x`;
+  - by form: prefixed token shapes, long opaque URL path or query
+    segments, urllib3's path-only URL (`URLLIB3_URL_PATH`, shared with
+    `provisioning.scrub_urls`).
+  - A new secret variable: add it to `config.SECRET_VARS` unless its name
+    already matches `_SENSITIVE_NAME`. `tests/test_logging_config.py`
+    checks every name in `SECRET_VARS` is masked.
+- `tests/test_logging_config.py`: the pipeline end to end (what reaches
+  stderr, JSON and console), the redaction layers, idempotence, and that
+  redaction never raises.
 
 ## Working against an unreleased SDK
 
