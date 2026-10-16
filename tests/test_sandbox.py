@@ -2,7 +2,8 @@
 
 from ipor_fusion import Roles, UniversalTokenSwapperSubstrates
 
-from tests import hyperevm, price_feed
+import hyperevm
+from tests import price_feed
 from tests.conftest import (
     DEPOSIT_USDC,
     ERC20_MARKET,

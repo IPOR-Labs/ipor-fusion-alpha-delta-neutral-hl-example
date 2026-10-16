@@ -21,6 +21,7 @@ from ipor_fusion.core.fusion_factory import FusionFactory, FusionInstance
 from ipor_fusion.types import Amount, MarketId, Period
 from web3.exceptions import ContractLogicError
 
+import hyperevm
 from dex import encode_path, exact_input_calldata, read_executor
 from spot_leg import (
     DEADLINE_BUFFER_SECONDS,
@@ -28,9 +29,9 @@ from spot_leg import (
     SpotLeg,
     SpotLegConfig,
 )
-from tests import hyperevm, price_feed, univ3
+from tests import price_feed, univ3
 from tests.anvil import AnvilForkContainer, pinned_fork_block
-from tests.constants import TEST_PRIVATE_KEY, TEST_WALLET
+from tests.constants import TEST_PRIVATE_KEY, TEST_WALLET, WHALE
 from tests.forked_context import ForkedWeb3Context
 
 FORK_URL_ENV = "FORK_PROVIDER_URL"
@@ -238,10 +239,8 @@ def sandbox(anvil: AnvilForkContainer, alpha_ctx: Web3Context) -> Sandbox:
 @pytest.fixture(scope="session")
 def funded_sandbox(anvil: AnvilForkContainer, sandbox: Sandbox) -> Sandbox:
     """The sandbox with USDC deposited: whale -> test wallet -> vault."""
-    anvil.set_balance(hyperevm.WHALE, 10**19)  # gas for the impersonated whale
-    whale_ctx = ForkedWeb3Context.from_url(
-        url=anvil.http_url, impersonate=hyperevm.WHALE
-    )
+    anvil.set_balance(WHALE, 10**19)  # gas for the impersonated whale
+    whale_ctx = ForkedWeb3Context.from_url(url=anvil.http_url, impersonate=WHALE)
     ERC20(whale_ctx, hyperevm.USDC).transfer(TEST_WALLET, DEPOSIT_USDC).send()
 
     sandbox.usdc.approve(sandbox.instance.plasma_vault, DEPOSIT_USDC).send()

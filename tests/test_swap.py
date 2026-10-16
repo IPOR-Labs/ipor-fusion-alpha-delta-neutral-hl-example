@@ -11,9 +11,10 @@ from ipor_fusion import (
     Web3Context,
 )
 
+import hyperevm
 from dex import read_executor
 from spot_leg import DEADLINE_BUFFER_SECONDS
-from tests import hyperevm, univ3
+from tests import univ3
 from tests.conftest import (
     INCREASE_PATH,
     Sandbox,

@@ -1,7 +1,11 @@
-"""HyperEVM (chain 999) addresses used by the sandbox.
+"""HyperEVM (chain 999) addresses.
 
 All values verified on-chain (getter probes / bytecode fingerprints /
 Morpho API cross-checks); fuse market bindings read via ``MARKET_ID()``.
+
+Chain facts, not configuration: the service reads them from here rather than
+from the environment, because an operator retyping a token address into a
+`.env` is a way to lose money that no amount of validation catches.
 """
 
 from web3 import Web3
@@ -38,10 +42,6 @@ PROJECTX_FACTORY = Web3.to_checksum_address(
 # trade size — liquidity migrates between tiers.
 FEE_USDC_WHYPE = 500  # 0.05%
 FEE_WHYPE_UBTC = 3000  # 0.30%
-
-# Morpho Blue core: holds several million USDC + dozens of UBTC across
-# its markets — the impersonation whale for funding fixtures.
-WHALE = Web3.to_checksum_address("0x68e37dE8d93d3496ae143F2E900490f6280C57cD")
 
 # Vault-side slippage cap for the swapper market (WAD, 1e16 = 1%)
 SLIPPAGE_WAD = 10**16
