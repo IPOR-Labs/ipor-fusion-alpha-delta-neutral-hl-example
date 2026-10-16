@@ -2,9 +2,14 @@ import logging
 import os
 
 from dotenv import load_dotenv
+from eth_account import Account
+from ipor_fusion import Web3Context
 
-from alpha_bot import AlphaBot
+from alpha_bot import AlphaBot, check_signer_gas
+from config import ConfigError, load_config, read_secret
+from core_venue_hl import CoreVenueHL
 from logging_config import LoggingConfig
+from perp_leg import PerpLeg
 from scheduler import Scheduler
 
 load_dotenv(verbose=True)
@@ -16,37 +21,34 @@ logging.getLogger("schedule").setLevel(logging.INFO)
 logger = LoggingConfig.get_logger("main")
 
 if __name__ == "__main__":
-    provider_url = os.getenv("PROVIDER_URL")
-    private_key = os.getenv("PRIVATE_KEY")
-    plasma_vault_address = os.getenv("PLASMA_VAULT_ADDRESS")
-    interval = int(os.getenv("SCHEDULE_INTERVAL_SECONDS", "60"))
-
-    missing_vars = []
-    if provider_url is None:
-        missing_vars.append("PROVIDER_URL")
-    if private_key is None:
-        missing_vars.append("PRIVATE_KEY")
-    if plasma_vault_address is None:
-        missing_vars.append("PLASMA_VAULT_ADDRESS")
-
-    if missing_vars:
-        logger.error(
-            f"Error: The following required environment variables are missing: {', '.join(missing_vars)}"
-        )
-        logger.error(
-            "Please set these variables in your .env file or environment before running the application."
-        )
+    try:
+        config = load_config(os.environ)
+    except ConfigError as exc:
+        logger.error(f"configuration error: {exc}")
+        logger.error("Fix it in your .env file or environment, then rerun.")
         exit(1)
 
-    # Unreachable when any var is missing; narrows str | None for pyright.
-    assert provider_url and private_key and plasma_vault_address
-
-    fusion_alpha_bot = AlphaBot(
-        provider_url=provider_url,
-        private_key=private_key,
-        plasma_vault_address=plasma_vault_address,
+    # Both keys go straight from the environment into the object that signs
+    # with them and are never held anywhere else -- see config.py's docstring.
+    ctx = Web3Context.from_url(
+        url=config.provider_url,
+        private_key=read_secret("PRIVATE_KEY", os.environ),
+    )
+    venue = CoreVenueHL.from_account(
+        config.core_network,
+        Account.from_key(read_secret("HL_AGENT_KEY", os.environ)),
+        account_address=config.perp.address,
     )
 
-    scheduler = Scheduler(fusion_alpha_bot=fusion_alpha_bot, interval=interval)
+    # The free read before the signed write: a signer with no gas should stop
+    # the operator here, not at the first rebalance.
+    check_signer_gas(ctx, logger)
 
-    scheduler.schedule()
+    bot = AlphaBot.from_config(
+        ctx=ctx,
+        venue_perp=PerpLeg(venue, config.perp),
+        config=config,
+    )
+    bot.start()
+
+    Scheduler(fusion_alpha_bot=bot, interval=config.tick_seconds).schedule()

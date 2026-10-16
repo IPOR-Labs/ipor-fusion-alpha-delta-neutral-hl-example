@@ -1,0 +1,529 @@
+"""The strategy tick, offline.
+
+Two things are pinned here that nothing else can pin. First the *order* of the
+tick: the funded check before anything is signed, and the hedge sized from the
+spot position re-read after the swap rather than from the one asked for.
+Second the narrated line, which under the current demo shape is the whole user
+interface -- a perp rejection and a zero fill exist nowhere else, so a
+refactor that drops either from the line loses them entirely.
+
+The perp leg is the real one over a `StubVenue`; only the spot leg is stubbed,
+since constructing a `SpotLeg` needs four SDK objects and a faked vault is
+exactly the plausible-but-wrong test this repo avoids.
+"""
+
+from decimal import Decimal
+from fractions import Fraction
+
+import pytest
+from ipor_fusion import Amount
+
+import hyperevm
+from alpha_bot import SPOT_SHARE, AlphaBot, TickReport, format_tick, target_ubtc
+from config import AppConfig, load_config
+from core_venue import CoreVenueError, CoreVenueUncertainError, Fill
+from perp_leg import PerpLeg, PerpStepReport
+from spot_leg import StepReport
+from tests.core_stubs import MASTER_ADDRESS, StubVenue, short_position
+from tests.test_config import env
+
+_USDC = 10**hyperevm.USDC_DECIMALS
+_UBTC = 10**hyperevm.UBTC_DECIMALS
+# What the stub venue quotes, so the two sides of a test agree on the price.
+MID = Decimal("100000")
+PRICE = Fraction(100_000)
+
+
+class StubSpotLeg:
+    """Canned reads and a canned step, recording the order it was called in.
+
+    `position_after` is what `read_position_ubtc` answers once `step_towards`
+    has run -- the realized position, which is not the one the step asked for
+    and is what the hedge must be sized from."""
+
+    def __init__(
+        self,
+        idle_usdc: int = 0,
+        position: int = 0,
+        position_after: int | None = None,
+        price: Fraction = PRICE,
+        report: StepReport | None = None,
+    ) -> None:
+        self._idle = idle_usdc
+        self._position = position
+        self._position_after = position if position_after is None else position_after
+        self._price = price
+        self._report = report
+        self.calls: list[str] = []
+        self.targets: list[tuple[Amount, Decimal | float | None]] = []
+
+    def read_idle_usdc(self) -> Amount:
+        self.calls.append("read_idle_usdc")
+        return Amount(self._idle)
+
+    def read_position_ubtc(self) -> Amount:
+        self.calls.append("read_position_ubtc")
+        stepped = "step_towards" in self.calls
+        return Amount(self._position_after if stepped else self._position)
+
+    def usdc_per_ubtc(self) -> Fraction:
+        self.calls.append("usdc_per_ubtc")
+        return self._price
+
+    def step_towards(
+        self, target_ubtc: Amount, max_step_usd: Decimal | float | None = None
+    ) -> StepReport:
+        self.calls.append("step_towards")
+        self.targets.append((target_ubtc, max_step_usd))
+        if self._report is not None:
+            return self._report
+        return no_spot_trade(target_ubtc, Amount(self._position))
+
+
+def no_spot_trade(target: Amount, position: Amount) -> StepReport:
+    return StepReport(
+        target_ubtc=target,
+        position_ubtc_before=position,
+        gap_ubtc_before=int(target) - int(position),
+        direction="none",
+        step_ubtc=Amount(0),
+        amount_in=Amount(0),
+        min_amount_out=Amount(0),
+        clamped_by=None,
+        tx_hash=None,
+        gas_used=None,
+    )
+
+
+def config() -> AppConfig:
+    return load_config(env(MAX_STEP_USD="25", HL_MASTER_ADDRESS=MASTER_ADDRESS))
+
+
+def bot(spot: StubSpotLeg, venue: StubVenue | None = None) -> AlphaBot:
+    app = config()
+    return AlphaBot(
+        spot=spot,
+        perp=PerpLeg(venue or StubVenue(mid=MID), app.perp),
+        config=app,
+    )
+
+
+# --- the 50/50 target -------------------------------------------------------
+
+
+def test_target_is_half_of_idle_when_flat() -> None:
+    # $100 idle, nothing held, BTC at $100k -> half of $100 is 0.0005 BTC.
+    target = target_ubtc(
+        Amount(100 * _USDC),
+        Amount(0),
+        PRICE,
+        SPOT_SHARE,
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+    )
+    assert int(target) == int(Fraction(50, 100_000) * _UBTC)
+
+
+def test_target_counts_the_position_already_held() -> None:
+    # $50 idle plus 0.0005 BTC held ($50) is $100 deployable, so the target is
+    # the position already held: converged, not another $25 of buying.
+    held = Amount(int(Fraction(50, 100_000) * _UBTC))
+    target = target_ubtc(
+        Amount(50 * _USDC),
+        held,
+        PRICE,
+        SPOT_SHARE,
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+    )
+    assert int(target) == int(held)
+
+
+def test_target_is_a_fixed_point_a_deposit_moves() -> None:
+    """Buying moves value from one side of the sum to the other, so only a
+    deposit or a price move shifts the target."""
+    held = Amount(int(Fraction(50, 100_000) * _UBTC))
+    settled = target_ubtc(
+        Amount(50 * _USDC),
+        held,
+        PRICE,
+        SPOT_SHARE,
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+    )
+    after_deposit = target_ubtc(
+        Amount(150 * _USDC),
+        held,
+        PRICE,
+        SPOT_SHARE,
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+    )
+    assert int(after_deposit) > int(settled)
+
+
+def test_the_tick_aims_the_spot_leg_at_that_target() -> None:
+    spot = StubSpotLeg(idle_usdc=100 * _USDC, position=0)
+    bot(spot).tick()
+    target, cap = spot.targets[0]
+    assert int(target) == int(Fraction(50, 100_000) * _UBTC)
+    assert cap == Decimal(25)
+
+
+# --- ordering ---------------------------------------------------------------
+
+
+def test_the_funded_check_runs_before_anything_is_read_or_sent() -> None:
+    """Every tick, not only at startup: it catches the margin account being
+    drained mid-run, which would otherwise surface as a rejected order."""
+    venue = StubVenue(mid=MID, account_value=Decimal(0))
+    spot = StubSpotLeg(idle_usdc=100 * _USDC)
+    with pytest.raises(CoreVenueError, match="no funded Core account"):
+        bot(spot, venue).tick()
+    assert spot.calls == []
+    assert venue.orders == []
+
+
+def test_the_funded_check_runs_on_every_tick_not_just_the_first() -> None:
+    venue = StubVenue(mid=MID)
+    spot = StubSpotLeg(idle_usdc=100 * _USDC)
+    strategy = bot(spot, venue)
+    strategy.tick()
+    strategy.tick()
+    account_value_reads = [r for r in venue.reads if r.method == "account_value"]
+    assert len(account_value_reads) == 2
+
+
+def test_the_hedge_is_sized_from_the_realized_spot_position() -> None:
+    """An increase buys a little less than its USD estimate, and that
+    shortfall is exactly the delta the hedge exists to remove -- so the perp
+    target comes from a read *after* the swap, not from the step requested."""
+    wanted = int(Fraction(50, 100_000) * _UBTC)
+    realized = wanted - 137  # the swap undershot by a few satoshis
+    venue = StubVenue(mid=MID)
+    spot = StubSpotLeg(idle_usdc=100 * _USDC, position=0, position_after=realized)
+    report = bot(spot, venue).tick()
+    assert report.perp.target_btc == Decimal(realized).scaleb(-hyperevm.UBTC_DECIMALS)
+    assert spot.calls.count("read_position_ubtc") == 2
+
+
+def test_the_hedge_sells_to_open_the_short() -> None:
+    venue = StubVenue(mid=MID)
+    spot = StubSpotLeg(
+        idle_usdc=100 * _USDC,
+        position=0,
+        position_after=int(Fraction(50, 100_000) * _UBTC),
+    )
+    report = bot(spot, venue).tick()
+    assert len(venue.orders) == 1
+    assert venue.orders[0].is_buy is False
+    assert venue.orders[0].reduce_only is False
+    # The size too, not only the side: a $50 gap against the $25 cap must come
+    # out capped. Asserting the side alone left dropping `max_step_usd` from
+    # the perp call invisible, which is the one control that bounds how much
+    # the hedge moves in a tick.
+    assert venue.orders[0].size == Decimal("0.00025")
+    assert report.perp.clamped_by == "max_step"
+
+
+def test_a_converged_tick_sends_nothing() -> None:
+    held = int(Fraction(50, 100_000) * _UBTC)
+    venue = StubVenue(mid=MID, position=short_position(str(Decimal(held).scaleb(-8))))
+    spot = StubSpotLeg(idle_usdc=50 * _USDC, position=held)
+    report = bot(spot, venue).tick()
+    assert report.spot.direction == "none"
+    assert report.perp.direction == "none"
+    assert venue.orders == []
+
+
+# --- the spot leg may not outrun the hedge ----------------------------------
+
+
+def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
+    """The unbounded-naked-long guard.
+
+    `max_step_usd` bounds one tick, never the running total, so a hedge that
+    keeps failing while the spot leg keeps buying leaves the vault long BTC
+    with nothing against it -- and the only symptom is a repeated FAILED in a
+    log nobody is reading. Here the vault already holds 0.0005 BTC ($50) with
+    a flat hedge, which is two full $25 steps of exposure."""
+    held = int(Fraction(50, 100_000) * _UBTC)
+    venue = StubVenue(mid=MID)  # flat: no short at all
+    spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
+    report = bot(spot, venue).tick()
+
+    assert report.is_spot_held_back is True
+    # The leg was still called, with a target equal to what it already holds,
+    # so it converges honestly instead of being skipped.
+    assert int(spot.targets[0][0]) == held
+    assert report.spot.direction == "none"
+
+
+def test_a_held_back_tick_still_lets_the_hedge_catch_up() -> None:
+    held = int(Fraction(50, 100_000) * _UBTC)
+    venue = StubVenue(mid=MID)
+    spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
+    report = bot(spot, venue).tick()
+    # Holding the spot back is pointless if the perp does not then close it.
+    assert report.perp.direction == "increase"
+    assert len(venue.orders) == 1
+    assert venue.orders[0].is_buy is False
+
+
+def test_a_decrease_is_never_held_back() -> None:
+    """Selling spot shrinks the very exposure the guard protects, so the
+    guard must not block it -- otherwise an unhedged position can never be
+    unwound."""
+    held = int(Fraction(50, 100_000) * _UBTC)
+    venue = StubVenue(mid=MID)
+    # No idle USDC, so the 50/50 target is half the held position: a decrease.
+    spot = StubSpotLeg(idle_usdc=0, position=held)
+    report = bot(spot, venue).tick()
+    assert report.is_spot_held_back is False
+    assert int(spot.targets[0][0]) < held
+
+
+def test_a_hedge_lagging_within_tolerance_does_not_hold_the_spot_back() -> None:
+    # The perp leg will not send below its own dust floor, so a residual under
+    # that floor is the resting state rather than a failure.
+    held = int(Fraction(50, 100_000) * _UBTC)
+    short = Decimal("0.00045")  # $45 hedged against $50 held: $5 lag
+    venue = StubVenue(mid=MID, position=short_position(str(short)))
+    spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
+    report = bot(spot, venue).tick()
+    assert report.is_spot_held_back is False
+    assert int(spot.targets[0][0]) > held
+
+
+def test_the_unhedged_delta_is_measured_before_either_leg_moves() -> None:
+    held = int(Fraction(50, 100_000) * _UBTC)
+    venue = StubVenue(mid=MID, position=short_position("0.0002"))
+    spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
+    report = bot(spot, venue).tick()
+    # 0.0005 held - 0.0002 short = 0.0003 BTC at $100k = $30.
+    assert report.spot_ahead_usd == Fraction(30)
+
+
+# --- the narrated line ------------------------------------------------------
+
+
+def tick_report(
+    perp: PerpStepReport,
+    spot: StepReport | None = None,
+    spot_ahead_usd: Fraction = Fraction(0),
+    is_spot_held_back: bool = False,
+) -> TickReport:
+    target = Amount(50_000)
+    return TickReport(
+        idle_usdc=Amount(100 * _USDC),
+        held_ubtc=Amount(0),
+        target_ubtc=target,
+        usdc_per_ubtc=PRICE,
+        margin_usd=Decimal("43.07"),
+        spot_ahead_usd=spot_ahead_usd,
+        is_spot_held_back=is_spot_held_back,
+        spot=spot or no_spot_trade(target, Amount(0)),
+        perp=perp,
+    )
+
+
+def perp_report(**overrides) -> PerpStepReport:
+    fields = {
+        "target_btc": Decimal("0.0005"),
+        "short_btc_before": Decimal(0),
+        "gap_btc_before": Decimal("0.0005"),
+        "direction": "increase",
+        "step_btc": Decimal("0.0005"),
+        "limit_px": Decimal("99950"),
+        "fill": Fill(avg_px=Decimal("99960"), size=Decimal("0.0005"), ref_id=7),
+        "clamped_by": None,
+        "error": None,
+        "uncertain": False,
+    }
+    fields.update(overrides)
+    return PerpStepReport(**fields)  # type: ignore[arg-type]
+
+
+def line(report: TickReport) -> str:
+    return format_tick(
+        report,
+        spot_decimals=hyperevm.UBTC_DECIMALS,
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+    )
+
+
+def test_the_line_prints_a_perp_rejection() -> None:
+    """The leg reports a rejected order instead of raising, so a failed send
+    costs one tick rather than the run. The price of that is that an unlogged
+    rejection is indistinguishable from a quiet tick."""
+    rendered = line(
+        tick_report(perp_report(error="order rejected: bad price", fill=None))
+    )
+    assert "order rejected: bad price" in rendered
+    assert "FAILED" in rendered
+
+
+def test_the_line_marks_an_uncertain_send_differently() -> None:
+    # A refusal means nothing applied; an uncertain send may have.
+    rendered = line(
+        tick_report(perp_report(error="502 from gateway", fill=None, uncertain=True))
+    )
+    assert "UNCERTAIN" in rendered
+    assert "502 from gateway" in rendered
+
+
+def test_the_line_prints_the_fill_size_not_only_the_step() -> None:
+    rendered = line(tick_report(perp_report()))
+    assert "filled 0.00050000" in rendered
+
+
+def test_the_line_flags_an_order_that_crossed_nothing() -> None:
+    """The silent-livelock tell. An IOC whose limit lands inside the spread
+    comes back with error=None, direction="increase", step_btc set and an
+    *empty* fill -- the shape of a tick that traded. Only the fill size
+    distinguishes them, so four identical "increase" lines above a position
+    that never grew is what printing the step alone would produce."""
+    empty = Fill(avg_px=Decimal(0), size=Decimal(0), ref_id=None)
+    rendered = line(tick_report(perp_report(fill=empty)))
+    assert "no cross" in rendered
+
+
+def test_the_line_names_what_capped_a_step() -> None:
+    rendered = line(tick_report(perp_report(clamped_by="max_step")))
+    assert "capped" in rendered
+
+
+def test_the_line_names_why_nothing_traded() -> None:
+    rendered = line(
+        tick_report(
+            perp_report(
+                direction="none",
+                step_btc=Decimal(0),
+                fill=None,
+                limit_px=None,
+                clamped_by="dust",
+            )
+        )
+    )
+    assert "no trade (dust)" in rendered
+
+
+def test_the_line_carries_the_money_the_demo_narrates() -> None:
+    rendered = line(tick_report(perp_report()))
+    assert "idle $100.00" in rendered
+    assert "margin $43.07" in rendered
+    assert "BTC $100,000.00" in rendered
+    assert "delta $0.00" in rendered
+
+
+def test_the_line_shouts_when_the_hedge_is_behind() -> None:
+    # The condition that stops the bot deploying capital must not be inferable
+    # only from the absence of a spot step.
+    rendered = line(
+        tick_report(perp_report(), spot_ahead_usd=Fraction(50), is_spot_held_back=True)
+    )
+    assert "delta $50.00" in rendered
+    assert "spot ahead" in rendered
+    assert "SPOT HELD" in rendered
+
+
+def test_the_line_is_one_line() -> None:
+    # It is a log record and the demo's readout; a newline would split one
+    # tick across two records and break grepping the server's log.
+    assert "\n" not in line(tick_report(perp_report()))
+
+
+def test_a_spot_swap_shows_its_notional_and_transaction() -> None:
+    swapped = StepReport(
+        target_ubtc=Amount(50_000),
+        position_ubtc_before=Amount(0),
+        gap_ubtc_before=50_000,
+        direction="increase",
+        step_ubtc=Amount(25_000),
+        amount_in=Amount(25 * _USDC),
+        min_amount_out=Amount(0),
+        clamped_by="max_step",
+        tx_hash="0x" + "ab" * 32,
+        gas_used=1_200_000,
+    )
+    rendered = line(tick_report(perp_report(), spot=swapped))
+    assert "increase capped 0.00025000" in rendered
+    assert "$25.00" in rendered
+    assert "tx 0xabababab" in rendered
+
+
+def test_an_uncertain_perp_error_does_not_kill_the_tick() -> None:
+    # The whole reason the leg reports instead of raising.
+    venue = StubVenue(mid=MID, order_raises=CoreVenueUncertainError("gateway 502"))
+    spot = StubSpotLeg(
+        idle_usdc=100 * _USDC,
+        position=0,
+        position_after=int(Fraction(50, 100_000) * _UBTC),
+    )
+    report = bot(spot, venue).tick()
+    assert report.perp.uncertain is True
+    assert "gateway 502" in line(report)
+
+
+def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
+    """The guard must stay absolute, or it stops firing as the cap grows.
+
+    With the tolerance derived from `max_step_usd`, a delta settles just under
+    the cap and parks there: the guard never fires, and the spot leg keeps
+    buying while carrying a permanently unhedged position that scales with the
+    cap. Deriving it from the dust floors instead keeps the tolerance fixed
+    while the cap is free to grow."""
+    app = load_config(env(MAX_STEP_USD="5000", HL_MASTER_ADDRESS=MASTER_ADDRESS))
+    # Just under the cap, and far above the dust floors: the case that used to
+    # sail through.
+    held = int(Fraction(4950, 100_000) * _UBTC)
+    venue = StubVenue(mid=MID)  # flat hedge, so the whole $4,950 is unhedged
+    spot = StubSpotLeg(idle_usdc=100_000 * _USDC, position=held)
+    report = AlphaBot(spot=spot, perp=PerpLeg(venue, app.perp), config=app).tick()
+
+    assert app.max_step_usd == Decimal(5000)
+    assert app.max_hedge_lag_usd == Decimal(10)
+    assert report.spot_ahead_usd == Fraction(4950)
+    assert report.is_spot_held_back is True
+    assert int(spot.targets[0][0]) == held
+
+
+def test_the_tolerance_is_what_the_perp_leg_will_trade() -> None:
+    """Which is what makes the guard deadlock-free: any delta wide enough to
+    hold the spot leg back is wide enough for the perp leg to trade away."""
+    app = load_config(env(HL_MASTER_ADDRESS=MASTER_ADDRESS))
+    assert app.max_hedge_lag_usd == app.perp.min_trade_usd
+    assert app.min_trade_usd == max(
+        Decimal(str(app.spot.min_trade_usd)), app.perp.min_trade_usd
+    )
+
+
+def test_an_over_hedged_position_does_not_hold_the_spot_leg_back() -> None:
+    """The guard is about the spot leg outrunning the hedge, not about the
+    two differing.
+
+    When the short exceeds the spot position the vault is net *short*, and
+    growing spot closes that gap rather than widening it -- so blocking the
+    increase would block the one trade that fixes it. Comparing magnitudes
+    rather than the signed difference gets this backwards."""
+    held = int(Fraction(20, 100_000) * _UBTC)  # $20 of spot
+    venue = StubVenue(mid=MID, position=short_position("0.0005"))  # $50 short
+    spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
+    report = bot(spot, venue).tick()
+
+    # Signed: the hedge is ahead, which is a different risk from being behind.
+    assert report.spot_ahead_usd == Fraction(-30)
+    assert report.is_spot_held_back is False
+    assert int(spot.targets[0][0]) > held  # the increase went through
+
+
+def test_the_line_says_which_way_the_delta_runs() -> None:
+    """Net long and net short are different risks, so the line must not
+    collapse them into one magnitude."""
+    ahead = line(tick_report(perp_report(), spot_ahead_usd=Fraction(30)))
+    behind = line(tick_report(perp_report(), spot_ahead_usd=Fraction(-30)))
+    assert "delta $30.00 spot ahead" in ahead
+    assert "delta $30.00 hedge ahead" in behind
+    # Converged reads as neither, rather than as an arbitrary direction.
+    flat = line(tick_report(perp_report(), spot_ahead_usd=Fraction(0)))
+    assert "delta $0.00 |" in flat

@@ -10,6 +10,8 @@ How to change and extend the alpha bot. To set it up and run it, read
   `FORK_PROVIDER_URL`. Before every commit.
 - [Configuration parsing](#configuration-parsing) – `config.py`: the
   environment to typed settings. When adding or changing a setting.
+- [The tick loop](#the-tick-loop) – `alpha_bot.py`, `main.py`: how the two
+  legs are driven, tick by tick. When changing the strategy.
 - [The spot leg](#the-spot-leg) – `spot_leg.py`: how the vault's UBTC
   holding moves towards a target. When changing how the bot trades spot.
 - [The perp leg](#the-perp-leg) – `perp_leg.py`: how the short BTC perp on
@@ -110,7 +112,36 @@ setting.
     vault with real orders;
   - `MAX_STEP_USD` below the larger of the two legs' `min_trade_usd` is
     refused: every step would clamp to dust.
-- Not called by the alpha bot yet.
+- `main.py` calls it once, at startup.
+
+## The tick loop
+
+`alpha_bot.py`, `main.py`: how the two legs are driven, tick by tick. When
+changing the strategy. What a tick does, step by step, is in
+[SETUP.md](SETUP.md#running).
+
+- `main.py` builds everything: the configuration, both signers, the Hyper
+  Core venue, the legs, `AlphaBot`. Then `AlphaBot.start` (once) and the
+  scheduler, which calls `AlphaBot.do_fusion` every tick.
+- `AlphaBot.tick` returns a `TickReport`; `do_fusion` logs it as one line
+  (`format_tick`, a pure function: tests render it without a chain).
+- Spot target: `target_ubtc`, `SPOT_SHARE` of idle USDC plus the spot's
+  value. A fixed point, not a ratchet: a swap moves value between the two
+  terms and leaves the sum alone. The share is a parameter; change it at
+  the call site.
+- The spot leg may not outrun the hedge: an increase waits while the spot
+  is ahead by more than `AppConfig.max_hedge_lag_usd`. That is the perp
+  leg's `min_trade_usd`: a smaller delta is one the perp leg will not
+  trade, so it is the resting state. The delta is signed: a hedge ahead of
+  the spot never blocks an increase; a decrease is never blocked.
+- The perp leg aims at the UBTC re-read after the swap, not at the planned
+  step: fees and price impact make them differ.
+- `SpotLegProtocol`: what the tick needs from the spot leg. Tests stub it
+  (`tests/test_tick.py`, offline); the perp leg runs there over a stubbed
+  `CoreVenue`.
+- Nothing is caught in `do_fusion`: a tick that raises stops the process.
+  The perp leg's order errors do not raise; they appear in the tick line.
+- `check_signer_gas`: the alpha bot signer's HYPE, once at startup.
 
 ## The spot leg
 
@@ -139,7 +170,7 @@ changing how the bot trades spot.
 - Slippage: a `SlippageGuard` gives the minimum output of each swap; inject
   your own. `OnChainCapOnlyGuard` returns 0, so the vault's on-chain
   slippage cap (a swapper-fuse substrate) is the only floor.
-- Not called by the alpha bot yet: a tick only logs.
+- `AlphaBot.tick` calls it every tick.
 
 ## The perp leg
 
@@ -171,7 +202,8 @@ When changing how the bot hedges.
   master, not the agent wallet); the constructor checks it.
 - Integer settings must be `int`: a float leverage signs for the wrong
   address.
-- Not called by the alpha bot yet.
+- `AlphaBot.tick` calls it every tick; `AlphaBot.start` calls
+  `apply_leverage`.
 
 ## The Hyper Core venue
 
@@ -222,7 +254,7 @@ perp leg asks of it.
   (`core_venue.require_plain_int`; `PerpLegConfig` checks it too).
 - Orders are immediate-or-cancel only: nothing rests on the book.
 - Every SDK call times out after `HTTP_TIMEOUT_S` (10 s).
-- Not called by the alpha bot yet.
+- `main.py` builds it; the perp leg uses it.
 
 ## Working against an unreleased SDK
 

@@ -6,9 +6,10 @@ How to set up and run the alpha bot. To change or extend it, read
 ## Contents
 
 - [Install](#install) – software and dependencies. For a new checkout.
-- [Configuration](#configuration) – the `.env` file, every variable, where
-  the signer's key belongs. Before the first run.
-- [Running](#running) – start the alpha bot; what a tick does.
+- [Configuration](#configuration) – the `.env` file, every variable, the
+  Hyper Core accounts, where the keys belong. Before the first run.
+- [Running](#running) – start the alpha bot; what startup checks; what a
+  tick does and logs.
 
 ## Install
 
@@ -30,27 +31,70 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 
 - `cp .env.example .env`, then edit `.env`.
 - A variable already set in the environment wins over `.env`.
-- A required variable not set at all: the alpha bot logs which ones and
-  exits with status 1. Set but empty (as in a fresh copy of
-  `.env.example`): it stops with an `AssertionError` instead.
+- An empty variable counts as unset.
+- Every variable is checked at startup, before anything is signed. A
+  missing or malformed one: the alpha bot logs `configuration error:` with
+  its name and exits with status 1.
 
 | Variable | Meaning | Required |
 |---|---|---|
 | `PROVIDER_URL` | HyperEVM RPC endpoint (fork or mainnet: see `.env.example`) | yes |
-| `PRIVATE_KEY` | key of the alpha bot signer | yes |
+| `PRIVATE_KEY` | key of the alpha bot signer: pays gas in HYPE, holds the vault's ALPHA role | yes |
 | `PLASMA_VAULT_ADDRESS` | the Plasma Vault | yes |
-| `SCHEDULE_INTERVAL_SECONDS` | seconds between ticks | no (default 60) |
+| `HL_NETWORK` | Hyper Core network: `mainnet` or `testnet` | yes, no default |
+| `HL_AGENT_KEY` | key of the agent wallet that signs Hyper Core orders | yes |
+| `HL_MASTER_ADDRESS` | the Hyper Core account holding the margin and the short | yes |
+| `SCHEDULE_INTERVAL_SECONDS` | seconds between ticks, at least 1 | no (default 60) |
+| `MAX_STEP_USD` | largest USD notional either leg moves in one tick | no (default 25) |
+| `PERP_LEVERAGE` | cross-margin leverage of the short; a whole number | no (default 3) |
+| `PERP_SLIPPAGE_BPS` | limit price distance from mid of the perp's orders, 1-9999 bps | no (default 50) |
 
-### The alpha bot signer's key
+Refused at startup:
 
-- The alpha bot reads `PRIVATE_KEY` from the environment; `.env` supplies
-  it. So a key in `.env` sits in a file inside the repository directory.
+- `HL_NETWORK=mainnet` with a local `PROVIDER_URL` (localhost, loopback or
+  private address). Hyper Core has no forks: the hedge would trade for real
+  against a vault on a fork. Use `testnet` against a fork. A fork behind a
+  public address is not detected.
+- `MAX_STEP_USD` below `PERP_MIN_TRADE_USD` ($10), the larger of the two
+  legs' minimum trades (spot: `SPOT_MIN_TRADE_USD`, $5): every step would
+  be too small to send, and nothing would ever trade.
+- A `PERP_LEVERAGE` like `3.0`: a float signs for the wrong address.
+
+### Hyper Core: master account and agent wallet
+
+- Hyper Core is Hyperliquid's exchange; the short lives there. Two accounts:
+  - the master account (`HL_MASTER_ADDRESS`): holds the margin and the
+    short;
+  - an agent (API) wallet (`HL_AGENT_KEY`): signs orders for the master,
+    holds no funds. Approve it on Hyperliquid from the master account.
+    Approvals expire: note the date.
+- Startup checks that the agent is approved for the master. If not, it
+  stops and lists the agents it found, with their expiry. A missing
+  approval, an expired one and the wrong `HL_NETWORK` otherwise all look
+  the same: "account does not exist".
+- The margin is the master account's Perps balance. Hyper Core keeps Spot
+  and Perps balances apart; USDC in Spot does not count. Startup, and every
+  tick, stop if the Perps account value is 0.
+- The alpha bot does not move funds from the vault to Hyper Core: deposit
+  the margin yourself before the first run. The short's notional follows
+  the vault's spot position (see [Running](#running)); it needs at least
+  notional / `PERP_LEVERAGE` of margin, plus room for BTC to rise.
+
+### The keys
+
+- The alpha bot reads two keys from the environment: `PRIVATE_KEY` (the
+  alpha bot signer) and `HL_AGENT_KEY` (the agent wallet). `.env` supplies
+  them. So keys in `.env` sit in a file inside the repository directory.
 - `.gitignore` stops only `git add`. It does not stop `git add -f`,
   `git stash`, a tarball or `scp -r` of the directory, an editor backup, a
   Docker `COPY . .`, or a bind-mounted directory.
-- So `.env` holds a burner key only. A key that controls real value goes
+- So `.env` holds burner keys only. A key that controls real value goes
   into the environment for the run (exported, or injected by your secret
   store), never into the directory.
+- Neither key is stored in the parsed configuration (`config.AppConfig`),
+  which a traceback could print: each goes straight to the object that
+  signs with it. That is not containment: those objects (`Web3Context`,
+  the Hyperliquid SDK's `Exchange`) hold their key while the process runs.
 - `.env.example` ships anvil's account #0: a public key, for a local fork
   only. Never fund it. Its `PROVIDER_URL` is empty on purpose: a mainnet
   endpoint next to this key would sign mainnet transactions with a key
@@ -58,8 +102,39 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 
 ## Running
 
-Start the alpha bot; what a tick does.
+Start the alpha bot; what startup checks; what a tick does and logs.
 
 - `uv run python main.py`
+- Startup, in order:
+  1. parse the configuration (see [Configuration](#configuration));
+  2. connect to Hyper Core; check the agent wallet is approved;
+  3. check the alpha bot signer's HYPE: a warning below
+     `MIN_BATCHES_OF_GAS` (20) batches, where batches = balance /
+     (`GAS_PER_BATCH` (1.6M) x gas price, at least `MIN_GAS_PRICE_WEI`,
+     0.1 gwei). The log line shows the balance and the batch count;
+  4. check the margin account is funded; set `PERP_LEVERAGE`.
 - One tick at start, then one every `SCHEDULE_INTERVAL_SECONDS`.
-- A tick only logs a line: the strategy is not implemented yet.
+- A tick, in `alpha_bot.py` (`AlphaBot.tick`):
+  1. check the margin account is funded;
+  2. read the short;
+  3. read the vault: idle USDC, UBTC held, the BTC price from the vault's
+     own price oracle;
+  4. spot target: `SPOT_SHARE` (half) of idle USDC plus the UBTC's value.
+     The other half stays idle: it stands for the margin on Hyper Core;
+  5. if the spot leg is ahead of the short by more than
+     `PERP_MIN_TRADE_USD` ($10), it may not grow this tick (it may shrink);
+  6. spot leg: at most one swap towards the target, at most
+     `MAX_STEP_USD`;
+  7. re-read the UBTC held; perp leg: at most one order towards a short of
+     the same BTC size, at most `MAX_STEP_USD`.
+- Nothing is remembered between ticks: every tick re-reads both venues, so
+  a missed or failed step is corrected by a later one.
+- A deposit into the vault raises the target; the next ticks deploy it.
+- Each tick logs one line: idle USDC, margin, BTC price, the unhedged delta
+  (`spot ahead` or `hedge ahead`; `SPOT HELD` when step 5 applied), then
+  each leg's step. Perp results to watch, if repeated:
+  - `FAILED`: the exchange rejected the order; the tick goes on;
+  - `FAILED (UNCERTAIN, may have applied)`: the outcome is unknown;
+  - `filled 0 (no cross)`: the order traded nothing.
+- A tick that raises stops the process (exit with a traceback); restarting
+  it is up to you.
