@@ -3,10 +3,12 @@ tests that need a node: what the fork calls itself, and `deposit` refusing an
 unverified vault.
 Provisioning and `verify` themselves run against the fork in test_sandbox.py."""
 
+import re
 import time
 from argparse import ArgumentTypeError, Namespace
 from dataclasses import replace
-from decimal import Decimal
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from types import SimpleNamespace
 from typing import Any, cast
@@ -530,13 +532,19 @@ def status(
     )
 
 
+def status_lines(text: str) -> list[tuple[str, str]]:
+    """`text`'s `label: value` lines, in order."""
+    pairs = (
+        line.split(":", 1)
+        for line in text.splitlines()
+        if line.startswith("  ") and ":" in line
+    )
+    return [(label.strip(), value.strip()) for label, value in pairs]
+
+
 def field(text: str, label: str) -> str:
     """The value on `text`'s one `label:` line."""
-    [value] = [
-        line.split(":", 1)[1].strip()
-        for line in text.splitlines()
-        if line.lstrip().startswith(f"{label}:")
-    ]
+    [value] = [value for name, value in status_lines(text) if name == label]
     return value
 
 
@@ -631,6 +639,69 @@ def test_the_status_fields_of_a_converged_vault(warsaw: None):
         "funding_payments": 3,
         "funding_since": "2026-09-29T11:00:00Z",
     }
+
+
+# Every `status_fields` key and the text line that shows it. A key added to
+# one side only fails `test_the_text_and_the_json_carry_the_same_fields`.
+FIELD_LABELS: dict[str, str] = {
+    "idle_usdc": "idle",
+    "total_assets_usdc": "total assets",
+    "cache_drift_usd": "cache drift",
+    "total_supply_shares": "supply",
+    "share_price_usdc": "share price",
+    "spot_ubtc": "held",
+    "spot_usd": "held",
+    "perp_short_btc": "short",
+    "perp_short_usd": "short",
+    "spot_ahead_usd": "delta",
+    "spot_target_ubtc": "target",
+    "margin_usd": "margin",
+    "btc_usd": "BTC",
+    "funding_usdc": "funding",
+    "funding_payments": "funding",
+    "funding_since": "funding",
+}
+
+
+def shown_as(value: object) -> list[str]:
+    """How the text may show a JSON value: an amount to 2, 4 or 8 places
+    (unsigned: the text puts the sign before `$`), a UTC time in local time
+    or a count as is."""
+    if isinstance(value, int):
+        return [str(value)]
+    assert isinstance(value, str)
+    if value.endswith("Z"):
+        local = datetime.fromtimestamp(datetime.fromisoformat(value).timestamp())
+        return [f"{local:%Y-%m-%d %H:%M}"]
+    try:
+        amount = abs(Decimal(value))
+    except InvalidOperation:
+        return [value]
+    return [f"{amount:,.{places}f}" for places in (2, 4, 8)]
+
+
+def test_the_text_and_the_json_carry_the_same_fields(warsaw: None):
+    """Over a status with no null field: the text's lines are the table's,
+    and each JSON key's value is on its line."""
+    read = status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING)
+    fields = status_fields(read)
+    assert set(fields) == set(FIELD_LABELS)
+    assert None not in fields.values()
+    pairs = status_lines(format_status(read))
+    lines = dict(pairs)
+    assert len(lines) == len(pairs), "a label on two lines"
+    assert set(lines) == set(FIELD_LABELS.values())
+    for key, label in FIELD_LABELS.items():
+        shown = shown_as(fields[key])
+        assert any(on_its_own(form, lines[label]) for form in shown), (key, shown)
+
+
+def on_its_own(form: str, line: str) -> bool:
+    """`form` in `line` as a whole token: `3` is not in `13:00`, nor `0.00`
+    in `$0.0010`."""
+    # A `.` or `,` belongs to the number only with a digit on its far side.
+    token = rf"(?<!\d)(?<!\d[.,]){re.escape(form)}(?!\d)(?![.,]\d)"
+    return re.search(token, line) is not None
 
 
 def test_status_fields_are_null_where_there_is_nothing():
