@@ -30,14 +30,14 @@ from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import TypeVar
+from typing import Protocol, TypeVar
 
 from dotenv import load_dotenv
 from eth_account import Account
 from eth_typing import ChecksumAddress
 from hyperliquid.exchange import Exchange
 from hyperliquid.utils.constants import MAINNET_API_URL
-from ipor_fusion import ERC20, PlasmaVault, Web3Context
+from ipor_fusion import ERC20, PlasmaVault, Shares, Web3Context
 from ipor_fusion.core.fusion_factory import FusionInstance
 from ipor_fusion.types import Amount
 from web3 import Web3
@@ -58,6 +58,7 @@ from core_venue_hl import CoreVenueHL
 from logging_config import units_to_str, usd_to_str
 from perp_leg import PerpLeg
 from provisioning import (
+    ERC20_MARKET,
     PriceSources,
     VaultStack,
     clone_vault,
@@ -381,6 +382,63 @@ def cmd_big_blocks_off(
     return 0
 
 
+class TotalsReads(Protocol):
+    """What `status` reads of the vault's own accounting, without sending.
+    Declared here so tests use a plain fake; `VaultTotalsReads` is the real
+    one. Amounts in the vault's asset units, the supply in share units."""
+
+    def total_assets(self) -> int: ...
+
+    def total_supply(self) -> int: ...
+
+    def share_decimals(self) -> int: ...
+
+    def share_price(self, share_decimals: int) -> int:
+        """One whole share's value (`convertToAssets`): what `redeem` pays
+        while no exit fee is set."""
+        ...
+
+    def spot_market_assets(self) -> int:
+        """The spot market's balance as the vault last cached it."""
+        ...
+
+
+class VaultTotalsReads:
+    """The real `TotalsReads`, over the SDK's `PlasmaVault`."""
+
+    def __init__(self, vault: PlasmaVault):
+        self._vault = vault
+
+    def total_assets(self) -> int:
+        return self._vault.total_assets().call()
+
+    def total_supply(self) -> int:
+        return self._vault.total_supply().call()
+
+    def share_decimals(self) -> int:
+        return self._vault.decimals().call()
+
+    def share_price(self, share_decimals: int) -> int:
+        # Rounds down: at most one unit below `totalAssets / totalSupply`.
+        whole_share = Shares(10**share_decimals)
+        return self._vault.convert_to_assets(whole_share).call()
+
+    def spot_market_assets(self) -> int:
+        return self._vault.total_assets_in_market(ERC20_MARKET).call()
+
+
+@dataclass(frozen=True)
+class VaultTotals:
+    """The vault's accounting as the vault holds it: market balances as last
+    cached, not valued now. Amounts in USDC units, the supply in share units."""
+
+    total_assets: int
+    total_supply: int
+    share_decimals: int
+    share_price: int
+    spot_market: int
+
+
 @dataclass(frozen=True)
 class Status:
     """Both legs as the tick reads them, plus what the tick derives from that.
@@ -396,12 +454,16 @@ class Status:
     margin_usd: Decimal
     # the hedge's funding payments on its coin, in time order
     funding: tuple[FundingEntry, ...]
+    totals: VaultTotals
     usdc_decimals: int
     ubtc_decimals: int
 
     @property
     def held_btc(self) -> Fraction:
         return Fraction(int(self.held_ubtc), 10**self.ubtc_decimals)
+
+    def usdc_to_usd(self, usdc_units: int) -> Fraction:
+        return Fraction(usdc_units, 10**self.usdc_decimals)
 
     @property
     def spot_usd(self) -> Fraction:
@@ -415,6 +477,12 @@ class Status:
     def spot_ahead_usd(self) -> Fraction:
         """Signed as in `AlphaBot.tick`: positive is net long."""
         return (self.held_btc - Fraction(self.short_btc)) * self.usdc_per_ubtc
+
+    @property
+    def cache_drift_usd(self) -> Fraction:
+        """The spot market's cached balance minus the spot leg's value now:
+        positive when `totalAssets` overstates it."""
+        return self.usdc_to_usd(self.totals.spot_market) - self.spot_usd
 
     @property
     def target_ubtc(self) -> Amount:
@@ -434,14 +502,20 @@ def read_status(
     usdc_decimals: int,
     ubtc_decimals: int,
     since_ms: int,
+    totals: TotalsReads,
 ) -> Status:
     """The reads of `AlphaBot.tick`'s steps 1-3, in its order, then the
-    funding paid to the hedge from `since_ms` on; nothing is sent."""
+    vault's totals and the funding paid to the hedge from `since_ms` on;
+    nothing is sent.
+
+    The reads are not pinned to one block: a tick trading between the spot
+    leg's reads and the totals shows part of its trade as cache drift."""
     margin_usd = perp.require_funded()
     short_btc = perp.read_short_btc()
     idle_usdc = spot.read_idle_usdc()
     held_ubtc = spot.read_position_ubtc()
     usdc_per_ubtc = spot.usdc_per_ubtc()
+    vault_totals = read_totals(totals)
     funding = tuple(perp.funding_received(since_ms))
     return Status(
         idle_usdc=idle_usdc,
@@ -450,8 +524,20 @@ def read_status(
         short_btc=short_btc,
         margin_usd=margin_usd,
         funding=funding,
+        totals=vault_totals,
         usdc_decimals=usdc_decimals,
         ubtc_decimals=ubtc_decimals,
+    )
+
+
+def read_totals(totals: TotalsReads) -> VaultTotals:
+    share_decimals = totals.share_decimals()
+    return VaultTotals(
+        total_assets=totals.total_assets(),
+        total_supply=totals.total_supply(),
+        share_decimals=share_decimals,
+        share_price=totals.share_price(share_decimals),
+        spot_market=totals.spot_market_assets(),
     )
 
 
@@ -485,8 +571,33 @@ def format_field(label: str, value: str | None) -> str:
 
 
 def format_vault(status: Status) -> str:
-    idle = Fraction(int(status.idle_usdc), 10**status.usdc_decimals)
-    return format_section("vault", [format_field("idle", format_usd(idle))])
+    totals = status.totals
+    supply = Decimal(totals.total_supply).scaleb(-totals.share_decimals)
+    return format_section(
+        "vault",
+        [
+            format_field("idle", format_usd(status.usdc_to_usd(int(status.idle_usdc)))),
+            format_field(
+                "total assets", format_usd(status.usdc_to_usd(totals.total_assets))
+            ),
+            format_field("cache drift", format_signed_usd(status.cache_drift_usd)),
+            format_field("supply", f"{supply:,.4f} shares"),
+            format_field("share price", format_usdc(totals.share_price)),
+        ],
+    )
+
+
+def format_signed_usd(value: Fraction) -> str:
+    """`+$0.53`, `-$0.53`; signed by the exact value, so a drift below a cent
+    still shows its direction (`-$0.00`), and only 0 is unsigned."""
+    sign = "+" if value > 0 else "-" if value < 0 else ""
+    return f"{sign}{format_usd(abs(value))}"
+
+
+def format_usdc(units: int) -> str:
+    """USDC units for a person, to four places; `-$1.8462` when negative."""
+    sign = "-" if units < 0 else ""
+    return f"{sign}${Decimal(abs(units)).scaleb(-hyperevm.USDC_DECIMALS):,.4f}"
 
 
 def format_spot(status: Status) -> str:
@@ -566,6 +677,7 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
         usdc_decimals=config.spot.usdc_decimals,
         ubtc_decimals=config.spot.ubtc_decimals,
         since_ms=args.since,
+        totals=VaultTotalsReads(PlasmaVault(ctx, config.plasma_vault)),
     )
     as_json = json_output(args.json)
     print(json.dumps(status_fields(status)) if as_json else format_status(status))
@@ -613,9 +725,14 @@ def status_fields(status: Status) -> dict[str, object]:
     """`status` as one flat JSON object, under the tick log's field names where
     the tick has the value. Every key is always there: null when there is
     nothing to report, and a sum of no funding payments is `"0"`."""
-    funding = status.funding
+    funding, totals = status.funding, status.totals
     return {
         "idle_usdc": units_to_str(int(status.idle_usdc), status.usdc_decimals),
+        "total_assets_usdc": units_to_str(totals.total_assets, status.usdc_decimals),
+        # Positive is `totalAssets` overstating the spot leg.
+        "cache_drift_usd": usd_to_str(status.cache_drift_usd),
+        "total_supply_shares": units_to_str(totals.total_supply, totals.share_decimals),
+        "share_price_usdc": units_to_str(totals.share_price, status.usdc_decimals),
         "spot_ubtc": units_to_str(int(status.held_ubtc), status.ubtc_decimals),
         "spot_usd": usd_to_str(status.spot_usd),
         "perp_short_btc": format_btc(status.short_btc),

@@ -5,6 +5,7 @@ Provisioning and `verify` themselves run against the fork in test_sandbox.py."""
 
 import time
 from argparse import ArgumentTypeError, Namespace
+from dataclasses import replace
 from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
@@ -21,27 +22,32 @@ from config import ConfigError
 from core_venue import FundingEntry
 from perp_leg import PerpLeg
 from tests.anvil import AnvilForkContainer
-from tests.conftest import SANDBOX_PRICE_SOURCES, Sandbox
+from tests.conftest import SANDBOX_PRICE_SOURCES, Sandbox, assert_fits_small_block
 from tests.constants import TEST_WALLET
 from tests.core_stubs import StubVenue, funding_entry, short_position
 from tests.test_config import env
 from tests.test_tick import _UBTC, _USDC, MID, StubSpotLeg, bot
 from tests.test_tick import config as tick_config
 from provisioning import scrub_urls
+from spot_leg import SpotLeg
 from vault_admin import (
     Status,
+    VaultTotals,
+    VaultTotalsReads,
     _address,
     _node_identity,
     big_blocks_flag,
     cmd_deposit,
     cmd_status,
     format_funding,
+    format_signed_usd,
     format_status,
     json_output,
     _parser,
     parse_since,
     parse_usdc,
     read_status,
+    read_totals,
     status_fields,
     refuse_unless_mainnet,
     set_big_blocks,
@@ -468,8 +474,46 @@ def warsaw():
     time.tzset()
 
 
+# The converged vault's accounting: idle and the spot market cached at $43.53
+# (the leg is worth $43.5124 now); 86 shares.
+TOTALS = VaultTotals(
+    total_assets=87_031_931,
+    total_supply=8_600_000_000,
+    share_decimals=8,
+    share_price=1_012_003,
+    spot_market=43_530_000,
+)
+
+
+class FakeTotals:
+    """`TotalsReads` answering `totals`."""
+
+    def __init__(self, totals: VaultTotals = TOTALS):
+        self._totals = totals
+
+    def total_assets(self) -> int:
+        return self._totals.total_assets
+
+    def total_supply(self) -> int:
+        return self._totals.total_supply
+
+    def share_decimals(self) -> int:
+        return self._totals.share_decimals
+
+    def share_price(self, share_decimals: int) -> int:
+        assert share_decimals == self._totals.share_decimals
+        return self._totals.share_price
+
+    def spot_market_assets(self) -> int:
+        return self._totals.spot_market
+
+
 def status(
-    held: int, short: str, idle: int = 0, funding: tuple[FundingEntry, ...] = ()
+    held: int,
+    short: str,
+    idle: int = 0,
+    funding: tuple[FundingEntry, ...] = (),
+    totals: VaultTotals = TOTALS,
 ) -> Status:
     return Status(
         idle_usdc=Amount(idle),
@@ -478,6 +522,7 @@ def status(
         short_btc=Decimal(short),
         margin_usd=Decimal("42.96"),
         funding=funding,
+        totals=totals,
         usdc_decimals=hyperevm.USDC_DECIMALS,
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
     )
@@ -498,6 +543,10 @@ def test_the_status_of_a_converged_vault(warsaw: None):
     assert text == (
         "vault\n"
         "  idle:            $43.50\n"
+        "  total assets:    $87.03\n"
+        "  cache drift:     +$0.02\n"
+        "  supply:          86.0000 shares\n"
+        "  share price:     $1.0120\n"
         "\n"
         "spot\n"
         "  held:            0.00051664 UBTC ($43.51)\n"
@@ -548,6 +597,10 @@ def test_the_status_fields_of_a_converged_vault(warsaw: None):
     )
     assert fields == {
         "idle_usdc": "43.501931",
+        "total_assets_usdc": "87.031931",
+        "cache_drift_usd": "0.02",
+        "total_supply_shares": "86.00000000",
+        "share_price_usdc": "1.012003",
         "spot_ubtc": "0.00051664",
         "spot_usd": "43.51",
         "perp_short_btc": "0.00051000",
@@ -568,6 +621,95 @@ def test_status_fields_are_null_where_there_is_nothing():
     assert fields["funding_usdc"] == "0"
     assert fields["funding_payments"] == 0
     assert fields["funding_since"] is None
+    always_present = (
+        "total_assets_usdc",
+        "cache_drift_usd",
+        "total_supply_shares",
+        "share_price_usdc",
+    )
+    assert all(fields[k] is not None for k in always_present)
+
+
+def test_status_reads_the_vault_s_totals():
+    read = read_status(
+        StubSpotLeg(),
+        PerpLeg(StubVenue(mid=MID), tick_config().perp),
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+        since_ms=0,
+        totals=FakeTotals(),
+    )
+    assert read.totals == TOTALS
+
+
+@pytest.mark.usefixtures("restore_chain")  # revert the swap
+def test_the_spot_market_caches_the_ubtc_alone(
+    spot_leg: SpotLeg, funded_sandbox: Sandbox
+):
+    """Its substrates include USDC, the vault's own asset; counting that too
+    would show the idle USDC as cache drift."""
+    target = Amount(int(Fraction(1_000) / spot_leg.usdc_per_ubtc() * 10**8))
+    report = spot_leg.step_towards(target, max_step_usd=None)
+    assert_fits_small_block(report.gas_used)
+
+    totals = read_totals(VaultTotalsReads(funded_sandbox.vault))
+    held = Fraction(int(spot_leg.read_position_ubtc()), 10**hyperevm.UBTC_DECIMALS)
+    spot_units = held * spot_leg.usdc_per_ubtc() * 10**hyperevm.USDC_DECIMALS
+    # Right after the swap refreshed it; the fuse rounds down, at most a unit.
+    assert 0 <= spot_units - totals.spot_market < 1
+    idle = int(spot_leg.read_idle_usdc())
+    assert idle > 90 * totals.spot_market
+    # Idle and the spot market, less the management fee accrued since the
+    # last realization.
+    assert (
+        0
+        <= idle + totals.spot_market - totals.total_assets
+        < totals.total_assets // 10_000
+    )
+    # USDC's 6 decimals plus the vault's offset of 2; a fork answering 0 fails.
+    assert totals.share_decimals == 8
+    assert totals.total_supply == funded_sandbox.vault.total_supply().call() > 0
+    exact_price = Fraction(totals.total_assets * 10**8, totals.total_supply)
+    assert 0 <= exact_price - totals.share_price < 1
+
+
+def test_the_supply_scales_by_the_share_decimals():
+    """Not the UBTC's 8: the vault's shares are 18-decimal here."""
+    shares_18 = replace(TOTALS, share_decimals=18, total_supply=86 * 10**18)
+    read = status(51664, "0.00051", totals=shares_18)
+    assert field(format_status(read), "supply") == "86.0000 shares"
+    assert status_fields(read)["total_supply_shares"] == "86." + "0" * 18
+
+
+@pytest.mark.parametrize(
+    ("units", "json"), [(43_512_386, "-0.00"), (43_512_387, "0.00")]
+)
+def test_a_drift_below_a_cent_keeps_its_sign_in_the_json(units: int, json: str):
+    """Either side of the leg's $43.5123869; the JSON never writes a `+`."""
+    drifted = status(51664, "0.00051", totals=replace(TOTALS, spot_market=units))
+    assert status_fields(drifted)["cache_drift_usd"] == json
+
+
+def test_a_cache_below_the_spot_value_is_a_negative_drift():
+    """$0.53 below the leg's $43.5124 now, as after BTC rose since the cache."""
+    below = status(51664, "0.00051", totals=replace(TOTALS, spot_market=42_982_387))
+    assert field(format_status(below), "cache drift") == "-$0.53"
+    assert status_fields(below)["cache_drift_usd"] == "-0.53"
+
+
+@pytest.mark.parametrize(
+    ("usd", "text"),
+    [
+        (Fraction(53, 100), "+$0.53"),
+        (Fraction(-53, 100), "-$0.53"),
+        (Fraction(0), "$0.00"),
+        (Fraction(-1, 1_000), "-$0.00"),
+        (Fraction(1, 1_000), "+$0.00"),
+        (Fraction(1_234_567, 100), "+$12,345.67"),
+    ],
+)
+def test_format_signed_usd(usd: Fraction, text: str):
+    assert format_signed_usd(usd) == text
 
 
 def test_funding_fields_are_the_exact_sum_since_the_earliest():
@@ -626,6 +768,7 @@ def test_status_reads_what_the_tick_reads():
         usdc_decimals=hyperevm.USDC_DECIMALS,
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
         since_ms=0,
+        totals=FakeTotals(),
     )
     assert read.spot_ahead_usd == report.spot_ahead_usd == Fraction(30)
     assert read.target_ubtc == report.target_ubtc
@@ -651,6 +794,7 @@ def test_status_reads_the_hedge_s_coin_from_since_on():
         usdc_decimals=hyperevm.USDC_DECIMALS,
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
         since_ms=2_000,
+        totals=FakeTotals(),
     )
     assert [(e.time_ms, e.usdc) for e in read.funding] == [
         (2_000, Decimal("0.000091")),
