@@ -131,13 +131,13 @@ deposit into it, show both legs. Once per vault, before the first run;
     `verify`, then deposit the alpha bot signer's USDC. Refuses a vault that
     fails `verify`.
   - `big-blocks-off`: clear the alpha bot signer's big-block flag (below).
-  - `status [--since DATE]`: print one line with both legs of the vault
-    the alpha bot trades, read as a tick reads them: idle USDC, spot UBTC
-    (and its USD value), the short (BTC and USD), the delta ("spot ahead" =
-    net long, "hedge ahead" = net short), the spot target, the Core margin,
-    the BTC feed price. Every USD value is at the vault's feed price, the
-    price the tick measures the delta at. Sends nothing: safe beside a
-    running alpha bot.
+  - `status [--since DATE] [--json | --no-json]`: print one line with both
+    legs of the vault the alpha bot trades, read as a tick reads them: idle
+    USDC, spot UBTC (and its USD value), the short (BTC and USD), the delta
+    ("spot ahead" = net long, "hedge ahead" = net short), the spot target,
+    the Core margin, the BTC feed price. Every USD value is at the vault's
+    feed price, the price the tick measures the delta at. Sends nothing:
+    safe beside a running alpha bot.
     - The line ends with the funding the hedge has received on its coin
       (Hyper Core pays or charges it every hour): the signed total to four
       decimals (an hourly payment on a small hedge is a fraction of a
@@ -146,6 +146,15 @@ deposit into it, show both legs. Once per vault, before the first run;
     - `--since`: count funding from this date or date-time (ISO format,
       e.g. `2026-09-29` or `2026-09-29T13:00`; local time unless it carries
       an offset). Default: the account's whole ledger.
+    - `--json`: one flat JSON object instead of the line, for scripts
+      (`status | jq`). Default: JSON when stdout is not a terminal;
+      `--no-json` forces the line. Same field names as the `tick` log event
+      where the tick has the value ([Logs](#logs)): `idle_usdc`,
+      `spot_ubtc`, `spot_usd`, `perp_short_btc`, `perp_short_usd`,
+      `spot_ahead_usd`, `spot_target_ubtc`, `margin_usd`, `btc_usd`, then
+      `funding_usdc` (the exact signed sum), `funding_payments` and
+      `funding_since` (RFC 3339 UTC, `null` without payments). Every key is
+      always present.
 - `provision`, `verify`, `deposit` and `big-blocks-off` read `PROVIDER_URL`
   and `PRIVATE_KEY` only (environment or `.env`). `status` reads the alpha
   bot's whole configuration ([Configuration](#configuration)), `HL_AGENT_KEY`

@@ -5,7 +5,7 @@ and show where the strategy stands.
     uv run python3 vault_admin.py verify --vault 0x... --price-manager 0x...
     uv run python3 vault_admin.py deposit --vault 0x... --price-manager 0x... --usdc 87
     uv run python3 vault_admin.py big-blocks-off
-    uv run python3 vault_admin.py status [--since 2026-09-29T13:00]
+    uv run python3 vault_admin.py status [--since 2026-09-29T13:00] [--json]
 
 Mainnet only: every command refuses to run unless `PROVIDER_URL` is HyperEVM
 mainnet (see `refuse_unless_mainnet`). The fork is provisioned by the test
@@ -20,13 +20,14 @@ which Core accepts only from the EVM address itself, not from an agent.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import TypeVar
@@ -54,7 +55,7 @@ from alpha_bot import (
 from config import ConfigError, is_local_rpc, load_config, read_secret
 from core_venue import FundingEntry
 from core_venue_hl import CoreVenueHL
-from logging_config import units_to_str
+from logging_config import units_to_str, usd_to_str
 from perp_leg import PerpLeg
 from provisioning import (
     PriceSources,
@@ -502,7 +503,9 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
     signs anything here.
 
     Refuses a non-mainnet `HL_NETWORK`: `main` checks only the EVM side, and a
-    mainnet vault beside a testnet short prints a delta that looks right."""
+    mainnet vault beside a testnet short prints a delta that looks right.
+
+    One text line, or one JSON object (`status_fields`) by `json_output`."""
     config = load_config(env)
     if not config.core_network.is_mainnet:
         raise ConfigError("HL_NETWORK is not mainnet: the vault is on mainnet")
@@ -518,7 +521,8 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
         ubtc_decimals=config.spot.ubtc_decimals,
         since_ms=args.since,
     )
-    print(format_status(status))
+    as_json = json_output(args.json)
+    print(json.dumps(status_fields(status)) if as_json else format_status(status))
     return 0
 
 
@@ -552,6 +556,42 @@ def _exchange(env: Mapping[str, str]) -> Exchange:
         MAINNET_API_URL,
         timeout=CORE_TIMEOUT_S,
     )
+
+
+def utc_time(seconds: int) -> str:
+    """Epoch seconds as RFC 3339 UTC, like the logs' `ts`."""
+    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def status_fields(status: Status) -> dict[str, object]:
+    """`status` as one flat JSON object, under the tick log's field names where
+    the tick has the value. Every key is always there: null when there is
+    nothing to report, and a sum of no funding payments is `"0"`."""
+    funding = status.funding
+    return {
+        "idle_usdc": units_to_str(int(status.idle_usdc), status.usdc_decimals),
+        "spot_ubtc": units_to_str(int(status.held_ubtc), status.ubtc_decimals),
+        "spot_usd": usd_to_str(status.spot_usd),
+        "perp_short_btc": format_btc(status.short_btc),
+        "perp_short_usd": usd_to_str(status.short_usd),
+        # Positive is spot ahead (net long), negative hedge ahead.
+        "spot_ahead_usd": usd_to_str(status.spot_ahead_usd),
+        "spot_target_ubtc": units_to_str(int(status.target_ubtc), status.ubtc_decimals),
+        "margin_usd": usd_to_str(status.margin_usd),
+        "btc_usd": usd_to_str(status.usdc_per_ubtc),
+        # Exact: an hourly payment on a small hedge is a fraction of a cent.
+        "funding_usdc": f"{sum((e.usdc for e in funding), Decimal(0)):f}",
+        "funding_payments": len(funding),
+        "funding_since": (
+            utc_time(min(e.time_ms for e in funding) // 1000) if funding else None
+        ),
+    }
+
+
+def json_output(flag: bool | None) -> bool:
+    """Whether `status` prints JSON: `--json`/`--no-json` if given, else unless
+    stdout is a terminal, so `status | jq` gets JSON."""
+    return not sys.stdout.isatty() if flag is None else flag
 
 
 def parse_since(raw: str) -> int:
@@ -611,6 +651,12 @@ def _parser() -> argparse.ArgumentParser:
         default=0,
         help="count funding from this local time, e.g. 2026-09-29T13:00 "
         "(default: the whole ledger)",
+    )
+    status.add_argument(
+        "--json",
+        action=argparse.BooleanOptionalAction,
+        help="one JSON object rather than a text line "
+        "(default: JSON unless stdout is a terminal)",
     )
     status.set_defaults(run=cmd_status)
     return parser

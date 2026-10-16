@@ -36,10 +36,12 @@ from vault_admin import (
     cmd_status,
     format_funding,
     format_status,
+    json_output,
     _parser,
     parse_since,
     parse_usdc,
     read_status,
+    status_fields,
     refuse_unless_mainnet,
     set_big_blocks,
     with_big_blocks,
@@ -488,6 +490,74 @@ def test_a_flat_vault_has_no_delta_direction():
 
 def test_a_short_bigger_than_the_spot_is_hedge_ahead():
     assert "| delta $0.56 hedge ahead |" in format_status(status(51000, "0.00051664"))
+
+
+def test_the_status_fields_of_a_converged_vault(warsaw: None):
+    """The numbers of `test_the_status_line_of_a_converged_vault`, as JSON
+    carries them; times in UTC whatever the local zone."""
+    fields = status_fields(
+        status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING)
+    )
+    assert fields == {
+        "idle_usdc": "43.501931",
+        "spot_ubtc": "0.00051664",
+        "spot_usd": "43.51",
+        "perp_short_btc": "0.00051000",
+        "perp_short_usd": "42.95",
+        "spot_ahead_usd": "0.56",
+        "spot_target_ubtc": "0.00051657",
+        "margin_usd": "42.96",
+        "btc_usd": "84221.87",
+        "funding_usdc": "0.001029",
+        "funding_payments": 3,
+        "funding_since": "2026-09-29T11:00:00Z",
+    }
+
+
+def test_status_fields_are_null_where_there_is_nothing():
+    """No funding payments: the keys stay, the values are null or zero."""
+    fields = status_fields(status(0, "0"))
+    assert fields["funding_usdc"] == "0"
+    assert fields["funding_payments"] == 0
+    assert fields["funding_since"] is None
+
+
+def test_funding_fields_are_the_exact_sum_since_the_earliest():
+    unordered = (
+        funding_entry(1_790_683_200_051, "0.0000005"),
+        funding_entry(1_790_679_600_030, "-0.0123"),
+    )
+    fields = status_fields(status(0, "0", funding=unordered))
+    assert fields["funding_usdc"] == "-0.0122995"
+    assert fields["funding_payments"] == 2
+    assert fields["funding_since"] == "2026-09-29T11:00:00Z"
+
+
+def test_a_hedge_ahead_is_a_negative_delta():
+    assert status_fields(status(51000, "0.00051664"))["spot_ahead_usd"] == "-0.56"
+
+
+@pytest.mark.parametrize(
+    ("flag", "tty", "expected"),
+    [
+        (True, True, True),
+        (False, False, False),
+        (None, True, False),
+        (None, False, True),
+    ],
+)
+def test_json_output_follows_the_flag_else_stdout(
+    monkeypatch: pytest.MonkeyPatch, flag: bool | None, tty: bool, expected: bool
+):
+    monkeypatch.setattr("sys.stdout.isatty", lambda: tty)
+    assert json_output(flag) is expected
+
+
+@pytest.mark.parametrize(
+    ("argv", "flag"), [([], None), (["--json"], True), (["--no-json"], False)]
+)
+def test_status_takes_json_or_no_json(argv: list[str], flag: bool | None):
+    assert _parser().parse_args(["status", *argv]).json is flag
 
 
 def test_status_reads_what_the_tick_reads():
