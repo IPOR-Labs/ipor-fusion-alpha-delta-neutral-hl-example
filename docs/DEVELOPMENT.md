@@ -50,6 +50,10 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
 
 - Each test session deploys its own sandbox vault on the fork, funded from
   a large holder by impersonation. No mainnet funds or keys involved.
+- The sandbox vault is set up by `provisioning.provision`: clone, roles,
+  fuses, substrates, dependency graph, price sources. The tests check the
+  gas of each of its transactions against mainnet's block limits: only the
+  clone may need a big block.
 - `FORK_CACHE_DIR` (optional): makes repeated runs much faster. Unset,
   every run forks the latest block and fetches all the state it reads from
   `FORK_PROVIDER_URL` again. Set, the first run pins the latest block in

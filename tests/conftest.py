@@ -8,21 +8,19 @@ import pytest
 from ipor_fusion import (
     AccessManager,
     ERC20,
-    IporFusionMarkets,
     PlasmaVault,
     PriceOracleMiddlewareManager,
-    Roles,
     UniversalTokenSwapperAbi,
     UniversalTokenSwapperFuse,
-    UniversalTokenSwapperSubstrates,
 )
 from ipor_fusion.core.context import Web3Context
-from ipor_fusion.core.fusion_factory import FusionFactory, FusionInstance
-from ipor_fusion.types import Amount, MarketId, Period
+from ipor_fusion.core.fusion_factory import FusionInstance
+from ipor_fusion.types import Amount
 from web3.exceptions import ContractLogicError
 
 import hyperevm
 from dex import encode_path, exact_input_calldata, read_executor
+from provisioning import PriceSources, provision
 from spot_leg import (
     DEADLINE_BUFFER_SECONDS,
     OnChainCapOnlyGuard,
@@ -36,10 +34,6 @@ from tests.forked_context import ForkedWeb3Context
 
 FORK_URL_ENV = "FORK_PROVIDER_URL"
 FORK_CACHE_DIR_ENV = "FORK_CACHE_DIR"
-
-SWAPPER_MARKET = MarketId(IporFusionMarkets.UNIVERSAL_TOKEN_SWAPPER_V2)
-ERC20_MARKET = MarketId(IporFusionMarkets.ERC20_VAULT_BALANCE)
-NO_DELAY = Period(0)
 
 DEPOSIT_USDC = Amount(100_000 * 10**hyperevm.USDC_DECIMALS)
 
@@ -61,6 +55,8 @@ SANDBOX_MIN_TRADE_USD = 1.0
 
 # HyperEVM small blocks cap near 2M; margin to react.
 SMALL_BLOCK_GAS_CEILING = 1_600_000
+# Big blocks cap at 30M; only a sender with the big-block flag set gets one.
+BIG_BLOCK_GAS_CEILING = 24_000_000
 
 
 def assert_fits_small_block(gas_used: int | None) -> None:
@@ -69,11 +65,6 @@ def assert_fits_small_block(gas_used: int | None) -> None:
         assert gas_used < SMALL_BLOCK_GAS_CEILING, (
             f"batch used {gas_used} gas, near the ~2M small-block cap"
         )
-
-
-def _plain_substrate(address: str) -> bytes:
-    # Untyped substrate format: the address left-padded to bytes32.
-    return b"\x00" * 12 + bytes.fromhex(address.removeprefix("0x"))
 
 
 def latest_timestamp(ctx: Web3Context) -> int:
@@ -159,82 +150,41 @@ class Sandbox:
     usdc: ERC20
     ubtc: ERC20
     ubtc_feed_answer: int  # what the UBTC stub feed reports, in FEED_DECIMALS
+    provisioning_gas: dict[str, int]
 
 
 @pytest.fixture(scope="session")
 def sandbox(anvil: AnvilForkContainer, alpha_ctx: Web3Context) -> Sandbox:
-    """A vault cloned via the real FusionFactory and fully provisioned for
-    the spot leg: swapper market 1202 + ERC20 balance market 7 + price feeds."""
-    factory = FusionFactory(alpha_ctx, hyperevm.FUSION_FACTORY)
-    clone = factory.clone(
-        asset_name="Delta-Neutral BTC Sandbox",
-        asset_symbol="dnBTCs",
-        underlying_token=hyperevm.USDC,
-        redemption_delay_seconds=NO_DELAY,
-        owner=TEST_WALLET,
-    )
-    instance = clone.call()  # CREATE2 preview; addresses match the send below
-    clone.send()
-
-    access_manager = AccessManager(alpha_ctx, instance.access_manager)
-    for role in (
-        Roles.ATOMIST_ROLE,
-        Roles.FUSE_MANAGER_ROLE,
-        Roles.ALPHA_ROLE,
-        Roles.WHITELIST_ROLE,
-        # Admin of this role is ATOMIST, so it must be granted after it.
-        Roles.PRICE_ORACLE_MIDDLEWARE_MANAGER_ROLE,
-    ):
-        access_manager.grant_role(role, TEST_WALLET, NO_DELAY).send()
-
-    vault = PlasmaVault(alpha_ctx, instance.plasma_vault)
-    vault.add_fuses([hyperevm.SWAPPER_FUSE]).send()
-    vault.add_balance_fuse(SWAPPER_MARKET, hyperevm.SWAPPER_BALANCE_FUSE).send()
-    vault.add_balance_fuse(ERC20_MARKET, hyperevm.ERC20_BALANCE_FUSE).send()
-    vault.grant_market_substrates(
-        SWAPPER_MARKET,
-        [
-            UniversalTokenSwapperSubstrates.token(hyperevm.USDC),
-            UniversalTokenSwapperSubstrates.token(hyperevm.UBTC),
-            UniversalTokenSwapperSubstrates.target(hyperevm.USDC),
-            # UBTC as a target too: the fuse validates every *targets[i]*
-            # entry against Target substrates specifically (not Token), and
-            # a decrease (UBTC -> USDC) batch's first call is
-            # UBTC.approve(router, amount) -- so UBTC must be granted here,
-            # not just as a swap Token.
-            UniversalTokenSwapperSubstrates.target(hyperevm.UBTC),
-            UniversalTokenSwapperSubstrates.target(hyperevm.PROJECTX_ROUTER),
-            UniversalTokenSwapperSubstrates.slippage(hyperevm.SLIPPAGE_WAD),
-        ],
-    ).send()
-    vault.grant_market_substrates(
-        ERC20_MARKET,
-        [_plain_substrate(hyperevm.USDC), _plain_substrate(hyperevm.UBTC)],
-    ).send()
-    vault.update_dependency_balance_graphs([SWAPPER_MARKET], [[ERC20_MARKET]]).send()
-
+    """A vault cloned via the real FusionFactory and provisioned for the spot
+    leg by the same code as the mainnet vault, over stub price feeds."""
     # Price feeds. USDC is pinned at $1 and UBTC derived from the pools the
     # swap trades against — that pair makes USDC the unit of account, which is
-    # what the USDC-margined hedge measures in too.
+    # what the USDC-margined hedge measures in too. Installed before
+    # provisioning, which registers them.
     ubtc_feed_answer = int(usdc_per_ubtc(alpha_ctx) * price_feed.USD_ONE)
     now = latest_timestamp(alpha_ctx)
     price_feed.install_fixed_feed(anvil, price_feed.USDC_FEED, price_feed.USD_ONE, now)
     price_feed.install_fixed_feed(anvil, price_feed.UBTC_FEED, ubtc_feed_answer, now)
 
-    price_manager = PriceOracleMiddlewareManager(alpha_ctx, instance.price_manager)
-    price_manager.set_assets_price_sources(
-        [hyperevm.USDC, hyperevm.UBTC],
-        [price_feed.USDC_FEED, price_feed.UBTC_FEED],
-    ).send()
+    provisioned = provision(
+        alpha_ctx,
+        name="Delta-Neutral BTC Sandbox",
+        symbol="dnBTCs",
+        price_sources=PriceSources(
+            usdc=price_feed.USDC_FEED, ubtc=price_feed.UBTC_FEED
+        ),
+    )
+    instance = provisioned.instance
 
     return Sandbox(
         instance=instance,
-        vault=vault,
-        access_manager=access_manager,
-        price_manager=price_manager,
+        vault=PlasmaVault(alpha_ctx, instance.plasma_vault),
+        access_manager=AccessManager(alpha_ctx, instance.access_manager),
+        price_manager=PriceOracleMiddlewareManager(alpha_ctx, instance.price_manager),
         usdc=ERC20(alpha_ctx, hyperevm.USDC),
         ubtc=ERC20(alpha_ctx, hyperevm.UBTC),
         ubtc_feed_answer=ubtc_feed_answer,
+        provisioning_gas=provisioned.gas_used,
     )
 
 
