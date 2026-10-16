@@ -32,6 +32,10 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   FORK_PROVIDER_URL=https://rpc.hyperliquid.xyz/evm uv run pytest
   ```
 
+- Without Docker or `FORK_PROVIDER_URL`: `uv run pytest -m 'not fork'` runs
+  only the tests that need no fork. `tests/conftest.py` marks every test that
+  uses the fork (fixture `anvil`) as `fork`.
+
 - Each test session deploys its own sandbox vault on the fork, funded from
   a large holder by impersonation. No mainnet funds or keys involved.
 - `FORK_CACHE_DIR` (optional): makes repeated runs much faster. Unset,

@@ -221,3 +221,14 @@ def restore_chain(anvil: AnvilForkContainer):
     snapshot_id = anvil.snapshot()
     yield
     anvil.revert(snapshot_id)
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark every test that forks HyperEVM -- one that requests `anvil`,
+    directly or through another fixture -- as `fork`, so a machine without
+    Docker runs the rest: `pytest -m "not fork"`. Nothing is skipped by this:
+    a plain `pytest` still fails loudly without FORK_PROVIDER_URL, as
+    `fork_url` intends."""
+    for item in items:
+        if "anvil" in getattr(item, "fixturenames", ()):
+            item.add_marker(pytest.mark.fork)
