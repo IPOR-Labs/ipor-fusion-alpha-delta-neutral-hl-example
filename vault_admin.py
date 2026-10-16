@@ -606,11 +606,20 @@ def parse_since(raw: str) -> int:
 
 
 def _address(raw: str) -> ChecksumAddress:
-    """argparse type for an EVM address, checksummed."""
+    """argparse type for an EVM address, checksummed.
+
+    Mixed case claims an EIP-55 checksum, so it must match: a mistyped digit in
+    a pasted mixed-case address is caught here rather than read as another
+    address."""
     try:
-        return Web3.to_checksum_address(raw)
+        address = Web3.to_checksum_address(raw)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"not an EVM address: {raw!r}") from exc
+    digits = raw[2:] if raw[:2].lower() == "0x" else raw
+    mixed = digits != digits.lower() and digits != digits.upper()
+    if mixed and digits != address[2:]:
+        raise argparse.ArgumentTypeError(f"bad EIP-55 checksum: {raw!r}")
+    return address
 
 
 def _parser() -> argparse.ArgumentParser:

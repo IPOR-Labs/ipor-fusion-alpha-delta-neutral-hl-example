@@ -166,6 +166,11 @@ deposit into it, show both legs. Once per vault, before the first run;
 - The signer needs HYPE for gas (the clone alone uses about 9M gas) and,
   for `deposit`, the USDC.
 - `provision` and `deposit` ask you to type `yes` before sending.
+- Addresses (`--vault`, `--price-manager`): with or without `0x`, any case.
+  Mixed case claims an EIP-55 checksum, so a mixed-case address whose
+  checksum does not match is refused (exit status 2): a mistyped character
+  in a pasted mixed-case address. An all-lowercase or all-uppercase address
+  carries no checksum, so a typo in one is not caught.
 - `provision` cannot resume: a run that fails part-way leaves a partly set
   up vault, and running it again clones a new one. Price sources are set
   last, so a vault that `verify` passes is complete.

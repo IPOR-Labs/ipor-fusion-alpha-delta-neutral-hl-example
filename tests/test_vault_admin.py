@@ -30,6 +30,7 @@ from tests.test_tick import config as tick_config
 from provisioning import scrub_urls
 from vault_admin import (
     Status,
+    _address,
     _node_identity,
     big_blocks_flag,
     cmd_deposit,
@@ -402,6 +403,31 @@ def test_deposit_refuses_more_than_the_signer_holds(
     with pytest.raises(ConfigError, match="less than"):
         cmd_deposit(args, alpha_ctx, {})
     assert allowance_to(alpha_ctx, vault) == allowed
+
+
+# --- addresses --------------------------------------------------------------
+
+CHECKSUMMED = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        CHECKSUMMED,
+        CHECKSUMMED.lower(),
+        "0x" + CHECKSUMMED[2:].upper(),
+        CHECKSUMMED[2:],
+        "0X" + CHECKSUMMED[2:].lower(),
+    ],
+)
+def test_an_address_in_any_valid_spelling_is_accepted(raw: str):
+    assert _address(raw) == CHECKSUMMED
+
+
+@pytest.mark.parametrize("raw", [CHECKSUMMED.replace("aA", "Aa"), "0x1234"])
+def test_a_bad_checksum_or_length_is_refused(raw: str):
+    with pytest.raises(ArgumentTypeError):
+        _address(raw)
 
 
 # --- amounts ----------------------------------------------------------------
