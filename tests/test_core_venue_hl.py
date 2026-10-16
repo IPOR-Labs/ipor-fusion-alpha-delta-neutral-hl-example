@@ -442,9 +442,23 @@ def test_set_leverage_rejection_raises() -> None:
 def test_set_leverage_rejects_sub_one(leverage: float) -> None:
     # 0.5 cannot arrive from type-correct code, but it can from a config or .env
     # parse, where no type checker is watching -- and Hyper Core takes integers,
-    # so the venue would reject it anyway. The `< 1` guard covers all three.
+    # so the venue would reject it anyway. The `< 1` guard rejects 0 and -1;
+    # 0.5 never reaches it, as it is not a plain int.
     venue, _, exchange = _venue([])
     with pytest.raises(ValueError):
+        venue.set_leverage("BTC", leverage)  # pyright: ignore[reportArgumentType]
+    assert exchange.leverages == []
+
+
+@pytest.mark.parametrize("leverage", [3.0, True])
+def test_set_leverage_rejects_a_value_that_is_not_a_plain_int(leverage: object) -> None:
+    # A float 3.0 passes `< 1` and then fails in the worst possible way: it is
+    # msgpack-hashed as a float while the venue hashes its own integer parse,
+    # so the signature recovers to the wrong address and the exchange answers
+    # "account does not exist". The config dataclass checks this too; both ends
+    # do, because a caller can reach the wrapper without passing through one.
+    venue, _, exchange = _venue([])
+    with pytest.raises(ValueError, match="plain int"):
         venue.set_leverage("BTC", leverage)  # pyright: ignore[reportArgumentType]
     assert exchange.leverages == []
 

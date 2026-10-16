@@ -25,22 +25,13 @@ from core_venue import (
     CoreVenueUncertainError,
     Fill,
     require_funded,
+    require_plain_int,
 )
 from hl_precision import Number, normalize_px, normalize_sz, to_decimal
 
 # basis points in one whole: the divisor that turns a bps figure back into a
 # fraction, and the exclusive upper bound on any bps-valued fraction
 _BPS_IN_ONE = Decimal(10_000)
-
-
-def _require_plain_int(name: str, value: object) -> None:
-    """Reject a float (or a bool) where the venue wants an integer.
-
-    Not pedantry: a float `3.0` is msgpack-hashed as a float while the venue
-    hashes its own integer parse, so the signature recovers to the wrong address
-    and the exchange answers "account does not exist" -- never "wrong type"."""
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise ValueError(f"{name} must be a plain int; got {value!r}")
 
 
 @dataclass(frozen=True)
@@ -73,10 +64,10 @@ class PerpLegConfig:
             raise ValueError(
                 f"address must be a 0x-prefixed EVM address; got {self.address!r}"
             )
-        _require_plain_int("leverage", self.leverage)
+        require_plain_int("leverage", self.leverage)
         if self.leverage < 1:
             raise ValueError(f"leverage must be >= 1; got {self.leverage}")
-        _require_plain_int("perp_slippage_bps", self.perp_slippage_bps)
+        require_plain_int("perp_slippage_bps", self.perp_slippage_bps)
         if not 0 < self.perp_slippage_bps < _BPS_IN_ONE:
             # 0 would place the limit exactly at mid (an IOC that mostly finds
             # nothing to cross); >= 10000 drives the sell-side limit to or below

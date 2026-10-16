@@ -74,6 +74,18 @@ def require_positive(name: str, value: Decimal) -> None:
         raise ValueError(f"{name} must be > 0; got {value}")
 
 
+def require_plain_int(name: str, value: object) -> None:
+    """Reject a float (or a bool) where the venue wants an integer.
+
+    Not pedantry: a float `3.0` is msgpack-hashed as a float while the venue
+    hashes its own integer parse, so the signature recovers to the wrong
+    address and the exchange answers "account does not exist" -- never "wrong
+    type". Both ends of the config-to-wire path check it, since a caller that
+    skips the config dataclass reaches the wrapper directly."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"{name} must be a plain int; got {value!r}")
+
+
 @dataclass(frozen=True)
 class VenuePerpPosition:
     """The venue-merged perp position (one per account+coin, owns the liquidation

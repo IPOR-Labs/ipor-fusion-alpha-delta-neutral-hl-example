@@ -36,6 +36,7 @@ from core_venue import (
     Fill,
     NetworkConfig,
     VenuePerpPosition,
+    require_plain_int,
     require_positive,
 )
 from hl_precision import normalize_px, normalize_sz, to_decimal
@@ -371,6 +372,7 @@ class CoreVenueHL:
 
     def set_leverage(self, coin: str, leverage: int, is_cross: bool = True) -> None:
         """Set `coin`'s leverage and margin mode on the signing account."""
+        require_plain_int("leverage", leverage)
         if leverage < 1:
             raise ValueError(f"leverage must be >= 1; got {leverage}")
         self._require_ok(

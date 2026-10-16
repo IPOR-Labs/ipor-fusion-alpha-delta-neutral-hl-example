@@ -185,7 +185,9 @@ perp leg asks of it.
 - Errors: a venue failure raises `CoreVenueError`; a write whose outcome is
   unknown (5xx, timeout, transport) raises its subclass
   `CoreVenueUncertainError`. Caller bugs (non-positive size, off-grid
-  price, leverage below 1) raise `ValueError` before anything is sent.
+  price, leverage below 1 or not a plain `int`) raise `ValueError` before
+  anything is sent. A float leverage would sign for the wrong address
+  (`core_venue.require_plain_int`; `PerpLegConfig` checks it too).
 - Orders are immediate-or-cancel only: nothing rests on the book.
 - Every SDK call times out after `HTTP_TIMEOUT_S` (10 s).
 - Not called by the alpha bot yet.
