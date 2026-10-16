@@ -552,8 +552,7 @@ def test_the_status_of_a_converged_vault(warsaw: None):
     text = format_status(status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING))
     assert text == (
         "vault\n"
-        "  idle:            $43.50\n"
-        "  total assets:    $87.03\n"
+        "  total assets:    $87.03 (idle $43.50, spot $43.53)\n"
         "  cache drift:     +$0.02\n"
         "  supply:          86.0000 shares\n"
         "  share price:     $1.0120\n"
@@ -624,6 +623,7 @@ def test_the_status_fields_of_a_converged_vault(warsaw: None):
     assert fields == {
         "idle_usdc": "43.501931",
         "total_assets_usdc": "87.031931",
+        "spot_market_usdc": "43.530000",
         "cache_drift_usd": "0.02",
         "total_supply_shares": "86.00000000",
         "share_price_usdc": "1.012003",
@@ -644,8 +644,10 @@ def test_the_status_fields_of_a_converged_vault(warsaw: None):
 # Every `status_fields` key and the text line that shows it. A key added to
 # one side only fails `test_the_text_and_the_json_carry_the_same_fields`.
 FIELD_LABELS: dict[str, str] = {
-    "idle_usdc": "idle",
+    # The parts of total assets are shown inside its line.
+    "idle_usdc": "total assets",
     "total_assets_usdc": "total assets",
+    "spot_market_usdc": "total assets",
     "cache_drift_usd": "cache drift",
     "total_supply_shares": "supply",
     "share_price_usdc": "share price",
@@ -712,6 +714,7 @@ def test_status_fields_are_null_where_there_is_nothing():
     assert fields["funding_since"] is None
     always_present = (
         "total_assets_usdc",
+        "spot_market_usdc",
         "cache_drift_usd",
         "total_supply_shares",
         "share_price_usdc",
@@ -777,6 +780,33 @@ def test_a_drift_below_a_cent_keeps_its_sign_in_the_json(units: int, json: str):
     """Either side of the leg's $43.5123869; the JSON never writes a `+`."""
     drifted = status(51664, "0.00051", totals=replace(TOTALS, spot_market=units))
     assert status_fields(drifted)["cache_drift_usd"] == json
+
+
+@pytest.mark.parametrize(
+    ("total_assets", "shown"),
+    [
+        # $0.41 beyond the parts, as a market not listed here would add.
+        (87_441_931, "$87.44 (idle $43.50, spot $43.53, other +$0.41)"),
+        # $0.02 short of the parts, as a read landing mid-trade can be.
+        (87_011_931, "$87.01 (idle $43.50, spot $43.53, other -$0.02)"),
+        # The parts exactly: no `other`.
+        (87_031_931, "$87.03 (idle $43.50, spot $43.53)"),
+        # Below a cent, signed; the parts then may miss the total by a cent.
+        (87_031_932, "$87.03 (idle $43.50, spot $43.53, other +$0.00)"),
+        (87_035_931, "$87.04 (idle $43.50, spot $43.53, other +$0.00)"),
+        (87_027_000, "$87.03 (idle $43.50, spot $43.53, other -$0.00)"),
+    ],
+)
+def test_total_assets_beyond_idle_and_the_markets_is_other(
+    total_assets: int, shown: str
+):
+    read = status(
+        51664,
+        "0.00051",
+        idle=43501931,
+        totals=replace(TOTALS, total_assets=total_assets),
+    )
+    assert field(format_status(read), "total assets") == shown
 
 
 def test_a_cache_below_the_spot_value_is_a_negative_drift():

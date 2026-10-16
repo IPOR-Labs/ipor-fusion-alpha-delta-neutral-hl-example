@@ -585,10 +585,7 @@ def format_vault(status: Status) -> str:
     return format_section(
         "vault",
         [
-            format_field("idle", format_usd(status.usdc_to_usd(int(status.idle_usdc)))),
-            format_field(
-                "total assets", format_usd(status.usdc_to_usd(totals.total_assets))
-            ),
+            format_field("total assets", format_total_assets(status)),
             format_field("cache drift", format_signed_usd(status.cache_drift_usd)),
             format_field("supply", f"{supply:,.4f} shares"),
             format_field(
@@ -597,6 +594,22 @@ def format_vault(status: Status) -> str:
             ),
         ],
     )
+
+
+def format_total_assets(status: Status) -> str:
+    """`totalAssets` as the vault sums it: idle USDC plus the markets' cached
+    balances -- the spot leg. `totalAssets` is gross of the accrued management
+    fee, so the parts sum to it exactly; any remainder (a market read
+    mid-trade, a market not listed here) shows as `other`, signed even below a
+    cent. Each part is rounded on its own, so the parts can miss the total by
+    a cent."""
+    totals = status.totals
+    parts = [("idle", int(status.idle_usdc)), ("spot", totals.spot_market)]
+    other = status.usdc_to_usd(totals.total_assets - sum(units for _, units in parts))
+    terms = [f"{name} {format_usd(status.usdc_to_usd(units))}" for name, units in parts]
+    if other:
+        terms.append(f"other {format_signed_usd(other)}")
+    return f"{format_usd(status.usdc_to_usd(totals.total_assets))} ({', '.join(terms)})"
 
 
 def format_spot(status: Status) -> str:
@@ -727,6 +740,7 @@ def status_fields(status: Status) -> dict[str, object]:
     return {
         "idle_usdc": units_to_str(int(status.idle_usdc), status.usdc_decimals),
         "total_assets_usdc": units_to_str(totals.total_assets, status.usdc_decimals),
+        "spot_market_usdc": units_to_str(totals.spot_market, status.usdc_decimals),
         # Positive is `totalAssets` overstating the spot leg.
         "cache_drift_usd": usd_to_str(status.cache_drift_usd),
         "total_supply_shares": units_to_str(totals.total_supply, totals.share_decimals),
