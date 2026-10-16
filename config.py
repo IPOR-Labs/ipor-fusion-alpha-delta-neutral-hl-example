@@ -120,9 +120,9 @@ class AppConfig:
         if self.core_network.is_mainnet and is_local_rpc(self.provider_url):
             raise ConfigError(
                 f"HL_NETWORK=mainnet with a local PROVIDER_URL "
-                f"({self.provider_url}): orders would be signed against real "
-                f"Hyper Core while the vault side runs on a fork. Use "
-                f"HL_NETWORK=testnet against a local node."
+                f"(host {_host(self.provider_url)}): orders would be signed "
+                f"against real Hyper Core while the vault side runs on a fork. "
+                f"Use HL_NETWORK=testnet against a local node."
             )
         # A cap permanently below a leg's dust floor is a livelock: every tick
         # clamps the step to dust, reports direction="none" with
@@ -208,6 +208,11 @@ def is_local_rpc(url: str) -> bool:
         )
     except ValueError:
         return False
+
+
+def _host(url: str) -> str | None:
+    # An RPC URL may carry an API key in its path or query; the host does not.
+    return urlparse(url).hostname
 
 
 def _parse_core_network(env: Mapping[str, str]) -> NetworkConfig:

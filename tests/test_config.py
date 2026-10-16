@@ -182,6 +182,15 @@ def test_mainnet_core_against_a_local_node_is_refused(url: str) -> None:
         load_config(env(HL_NETWORK="mainnet", PROVIDER_URL=url))
 
 
+def test_the_refusal_names_the_host_and_not_a_keyed_url() -> None:
+    # An RPC URL may carry an API key, and this message goes to the log.
+    url = "http://192.168.1.50:8545/v2/s3cr3t"
+    with pytest.raises(ConfigError) as caught:
+        load_config(env(HL_NETWORK="mainnet", PROVIDER_URL=url))
+    assert "192.168.1.50" in str(caught.value)
+    assert "s3cr3t" not in str(caught.value)
+
+
 @pytest.mark.parametrize("url", ["http://127.0.0.1:8545", "http://localhost:8545"])
 def test_testnet_core_against_a_local_node_is_fine(url: str) -> None:
     assert not load_config(
