@@ -59,13 +59,14 @@ DECREASE_PATH = encode_path(
 # three other constants in this repo are also a min_trade_usd.
 SANDBOX_MIN_TRADE_USD = 1.0
 
-GAS_CEILING = 1_600_000  # HyperEVM small blocks cap near 2M; margin to react
+# HyperEVM small blocks cap near 2M; margin to react.
+SMALL_BLOCK_GAS_CEILING = 1_600_000
 
 
-def assert_gas_ok(gas_used: int | None) -> None:
+def assert_fits_small_block(gas_used: int | None) -> None:
     """A sent batch (gas_used not None) must stay under the small-block ceiling."""
     if gas_used is not None:
-        assert gas_used < GAS_CEILING, (
+        assert gas_used < SMALL_BLOCK_GAS_CEILING, (
             f"batch used {gas_used} gas, near the ~2M small-block cap"
         )
 

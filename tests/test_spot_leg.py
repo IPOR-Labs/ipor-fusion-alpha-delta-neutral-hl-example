@@ -16,7 +16,7 @@ from tests.conftest import (
     INCREASE_PATH,
     SANDBOX_MIN_TRADE_USD,
     Sandbox,
-    assert_gas_ok,
+    assert_fits_small_block,
     latest_timestamp,
     usdc_per_ubtc,
 )
@@ -58,7 +58,7 @@ def test_step_increase_from_zero(
     assert report.direction == "increase"
     assert report.clamped_by is None  # full gap taken; ample USDC, nothing binds
     assert report.gas_used is not None
-    assert_gas_ok(report.gas_used)
+    assert_fits_small_block(report.gas_used)
 
     usdc_after = funded_sandbox.usdc.balance_of(vault_address).call()
     ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call()
@@ -100,7 +100,7 @@ def test_max_step_clamps(
     assert report.direction == "increase"
     assert report.clamped_by == "max_step"
     assert report.gas_used is not None
-    assert_gas_ok(report.gas_used)
+    assert_fits_small_block(report.gas_used)
 
     # Against OUR controlled feed (test convention), not a fork-frozen real
     # one -- this is also the exact value step_towards derives max_step_ubtc
@@ -124,7 +124,7 @@ def test_converges_to_target(
     seed_report = spot_leg.step_towards(_target_ubtc(alpha_ctx), max_step_usd=None)
     assert seed_report.direction == "increase"
     assert seed_report.gas_used is not None
-    assert_gas_ok(seed_report.gas_used)
+    assert_fits_small_block(seed_report.gas_used)
 
     position = funded_sandbox.ubtc.balance_of(vault_address).call()
     assert position > 0
@@ -148,7 +148,7 @@ def test_converges_to_target(
         report = spot_leg.step_towards(Amount(0), max_step_usd=max_step_usd)
         reports.append(report)
         gaps.append(abs(report.gap_ubtc_before))
-        assert_gas_ok(report.gas_used)
+        assert_fits_small_block(report.gas_used)
 
     assert gaps[0] > gaps[1] > gaps[2]  # strictly decreasing (decrease is exact)
     assert reports[0].direction == "decrease"
@@ -182,7 +182,7 @@ def test_increase_converges(
     for _ in range(6):  # generous bound; convergence is ~2-3 steps in practice
         report = spot_leg.step_towards(target, max_step_usd=None)
         reports.append(report)
-        assert_gas_ok(report.gas_used)
+        assert_fits_small_block(report.gas_used)
         if report.direction == "none":
             break
 
@@ -214,7 +214,7 @@ def test_step_decrease_price_band(
     seed_report = spot_leg.step_towards(_target_ubtc(alpha_ctx), max_step_usd=None)
     assert seed_report.direction == "increase"
     assert seed_report.gas_used is not None
-    assert_gas_ok(seed_report.gas_used)
+    assert_fits_small_block(seed_report.gas_used)
 
     usdc_before = funded_sandbox.usdc.balance_of(vault_address).call()
     ubtc_before = funded_sandbox.ubtc.balance_of(vault_address).call()
@@ -226,7 +226,7 @@ def test_step_decrease_price_band(
     assert report.direction == "decrease"
     assert report.clamped_by is None  # unclamped: full gap taken
     assert report.gas_used is not None
-    assert_gas_ok(report.gas_used)
+    assert_fits_small_block(report.gas_used)
 
     usdc_after = funded_sandbox.usdc.balance_of(vault_address).call()
     ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call()
@@ -272,7 +272,7 @@ def test_usdc_available_clamps(spot_leg: SpotLeg, funded_sandbox: Sandbox):
     assert report.direction == "increase"
     assert report.clamped_by == "usdc_available"
     assert report.gas_used is not None
-    assert_gas_ok(report.gas_used)
+    assert_fits_small_block(report.gas_used)
     assert report.amount_in == usdc_before  # spent every USDC the vault held
 
     usdc_after = funded_sandbox.usdc.balance_of(vault_address).call()

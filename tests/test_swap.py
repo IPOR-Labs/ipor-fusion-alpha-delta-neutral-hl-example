@@ -18,7 +18,7 @@ from tests import univ3
 from tests.conftest import (
     INCREASE_PATH,
     Sandbox,
-    assert_gas_ok,
+    assert_fits_small_block,
     latest_timestamp,
     usdc_per_ubtc,
 )
@@ -80,7 +80,7 @@ def test_swap_usdc_to_ubtc(funded_sandbox: Sandbox, alpha_ctx: Web3Context):
     # session-scoped sandbox stays pristine for order-independent reuse.
     receipt = vault.execute([action]).send()
 
-    assert_gas_ok(receipt["gasUsed"])
+    assert_fits_small_block(receipt["gasUsed"])
 
     usdc_after = funded_sandbox.usdc.balance_of(vault_address).call()
     ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call()
