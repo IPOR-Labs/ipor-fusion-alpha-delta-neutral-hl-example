@@ -100,6 +100,9 @@ changing how the bot trades spot.
   legs (the perp leg's is `Decimal`).
 - Position: the vault's UBTC balance (`SpotLeg.read_position_ubtc`). UBTC is
   held unlent.
+- Other reads: `SpotLeg.read_idle_usdc` (the vault's undeployed USDC) and
+  `SpotLeg.usdc_per_ubtc` (from the vault's price oracle). Size a target
+  with this price, not another feed: the leg trades on it.
 - Increase: USDC → UBTC. Decrease: UBTC → USDC. Both through the vault's
   universal swapper fuse, routed via WHYPE (`SpotLegConfig.increase_path`,
   `decrease_path`; built with `dex.encode_path`).
@@ -135,6 +138,9 @@ When changing how the bot hedges.
   `uncertain` true when the outcome is unknown. The caller must log them.
 - At startup, once: `PerpLeg.apply_leverage` checks the account is funded,
   then sets `PerpLegConfig.leverage`.
+- `PerpLeg.require_funded`: the account's USD value, or `CoreVenueError`
+  when it is not funded. Meant for every tick: it also catches an account
+  drained mid-run.
 - `PerpLegConfig.address` must be the account the venue writes on (the
   master, not the agent wallet); the constructor checks it.
 - Integer settings must be `int`: a float leverage signs for the wrong

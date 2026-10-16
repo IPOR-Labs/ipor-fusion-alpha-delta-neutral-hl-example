@@ -211,6 +211,28 @@ class SpotLeg:
         unlent, so the token balance IS the position)."""
         return self._ubtc.balance_of(self._vault.address).call()
 
+    def read_idle_usdc(self) -> Amount:
+        """The vault's undeployed USDC -- what an increase has to spend."""
+        return self._usdc.balance_of(self._vault.address).call()
+
+    def usdc_per_ubtc(self) -> Fraction:
+        """USDC per whole UBTC, from the vault's own price oracle.
+
+        Public because the strategy loop sizes its target in USD and must do so
+        against the same feed this leg trades on: a second oracle wired
+        separately would let the target and the step disagree about the price,
+        which reads as a leg that never converges."""
+        price_ubtc = self._price_manager.get_asset_price(self._config.ubtc).call()
+        price_usdc = self._price_manager.get_asset_price(self._config.usdc).call()
+        ratio = _price_ratio(price_ubtc, price_usdc)
+        if ratio <= 0:
+            # The on-chain oracle reverts on a non-positive price, so this is
+            # unreachable; keep it as a fail-closed guard, since a zero here
+            # divides in the caller's target arithmetic rather than raising
+            # anywhere near the feed that caused it.
+            raise ValueError(f"usdc_per_ubtc is {ratio}; the price feed is broken")
+        return ratio
+
     def _executor_address(self) -> ChecksumAddress:
         if self._executor is None:
             self._executor = dex.read_executor(self._ctx, self._config.swapper_fuse)
@@ -318,7 +340,7 @@ class SpotLeg:
                 * 10**self._config.usdc_decimals
                 // 10**self._config.ubtc_decimals
             )
-            usdc_available = self._usdc.balance_of(self._vault.address).call()
+            usdc_available = self.read_idle_usdc()
             if amount_in > usdc_available:
                 amount_in = usdc_available
                 clamped_by = "usdc_available"

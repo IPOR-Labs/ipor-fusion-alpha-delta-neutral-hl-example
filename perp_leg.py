@@ -170,15 +170,25 @@ class PerpLeg:
         self._venue = venue
         self._config = config
 
+    def require_funded(self) -> Decimal:
+        """Assert the hedge account is funded, returning its USD value.
+
+        The tick loop calls this at the top of *every* tick, not only at
+        startup: the same read that catches a never-funded or wrong account
+        before anything is signed also catches the account being drained
+        mid-run, which would otherwise surface as a rejected order and read as
+        a bug in the leg."""
+        return require_funded(self._venue, self._config.address)
+
     def apply_leverage(self) -> None:
         """Assert the account is funded, then set the configured leverage.
 
-        Both are startup concerns, so the tick loop calls this once rather than
-        per tick: the leverage only changes when the config does, and every
-        signed action spends rate limit. `require_funded` runs first because an
+        Leverage is a startup concern, so the tick loop calls this once rather
+        than per tick: it only changes when the config does, and every signed
+        action spends rate limit. The funded check runs first because an
         unfunded or wrong account answers a leverage write with "does not
         exist", which reads as a signing bug and is debugged as one."""
-        require_funded(self._venue, self._config.address)
+        self.require_funded()
         self._venue.set_leverage(self._config.coin, self._config.leverage)
 
     def read_short_btc(self) -> Decimal:
