@@ -8,6 +8,8 @@ How to change and extend the alpha bot. To set it up and run it, read
 - [Checks](#checks) – formatter, linter, type checker. Before every commit.
 - [Running the tests](#running-the-tests) – the HyperEVM fork, Docker,
   `FORK_PROVIDER_URL`. Before every commit.
+- [Configuration parsing](#configuration-parsing) – `config.py`: the
+  environment to typed settings. When adding or changing a setting.
 - [The spot leg](#the-spot-leg) – `spot_leg.py`: how the vault's UBTC
   holding moves towards a target. When changing how the bot trades spot.
 - [The perp leg](#the-perp-leg) – `perp_leg.py`: how the short BTC perp on
@@ -85,6 +87,30 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   `HL_MAINNET_AGENT_ADDRESS`). Use a burner master account: the test refuses
   a funded one or one holding a position. Its order cannot fill (a bid 10%
   under mid), so it costs nothing.
+
+## Configuration parsing
+
+`config.py`: the environment to typed settings. When adding or changing a
+setting.
+
+- `load_config(env)` parses and checks every variable once, before the first
+  tick, into an `AppConfig`. A bad value raises `ConfigError` naming the
+  variable. It takes a mapping, not `os.environ`, so tests pass their own.
+- An empty variable counts as unset.
+- Secrets (`PRIVATE_KEY`, `HL_AGENT_KEY`) are not on `AppConfig`: a frozen
+  dataclass prints every field, in any traceback. `read_secret` hands each
+  one straight to its consumer.
+- Chain facts (tokens, decimals, router, fee tiers) come from `hyperevm.py`,
+  never from the environment.
+- Fixed in code, not settings: `PERP_COIN` ("BTC"), `SPOT_MIN_TRADE_USD`
+  ($5), `PERP_MIN_TRADE_USD` ($10).
+- Checks across settings (`AppConfig.__post_init__`):
+  - `HL_NETWORK=mainnet` with a loopback or private-address `PROVIDER_URL`
+    is refused: Hyper Core has no forks, so that pairing hedges a forked
+    vault with real orders;
+  - `MAX_STEP_USD` below the larger of the two legs' `min_trade_usd` is
+    refused: every step would clamp to dust.
+- Not called by the alpha bot yet.
 
 ## The spot leg
 

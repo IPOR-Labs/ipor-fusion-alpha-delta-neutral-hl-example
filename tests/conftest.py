@@ -52,11 +52,12 @@ DECREASE_PATH = encode_path(
     [hyperevm.FEE_WHYPE_UBTC, hyperevm.FEE_USDC_WHYPE],
 )
 
-# Small so the dust-floor tests still exercise real swaps; production
-# (main.py) sets SpotLegConfig.min_trade_usd from env instead.
-# TODO: when main.py builds SpotLegConfig, add min_trade_usd (and the other
-# config fields) to .env.example -- none of them exist there yet.
-MIN_TRADE_USD = 1.0
+# The sandbox's own spot dust floor, kept small so the fork tests still
+# exercise real swaps; production uses config.SPOT_MIN_TRADE_USD, a constant
+# there rather than an env value, so that a floor sized against real route
+# fees cannot be mistyped into a deployment. Named for the sandbox because
+# three other constants in this repo are also a min_trade_usd.
+SANDBOX_MIN_TRADE_USD = 1.0
 
 GAS_CEILING = 1_600_000  # HyperEVM small blocks cap near 2M; margin to react
 
@@ -296,8 +297,7 @@ def spot_leg(
     alpha_ctx: Web3Context, funded_sandbox: Sandbox, warm_swap_route: None
 ) -> SpotLeg:
     """SpotLeg wired over the funded sandbox vault. Config sourced from
-    tests/hyperevm.py; production (main.py) populates the same fields from
-    env instead."""
+    hyperevm.py, the same module config.py builds the production one from."""
     config = SpotLegConfig(
         usdc=hyperevm.USDC,
         ubtc=hyperevm.UBTC,
@@ -307,7 +307,7 @@ def spot_leg(
         router=hyperevm.PROJECTX_ROUTER,
         increase_path=INCREASE_PATH,
         decrease_path=DECREASE_PATH,
-        min_trade_usd=MIN_TRADE_USD,
+        min_trade_usd=SANDBOX_MIN_TRADE_USD,
     )
     return SpotLeg(
         vault=funded_sandbox.vault,

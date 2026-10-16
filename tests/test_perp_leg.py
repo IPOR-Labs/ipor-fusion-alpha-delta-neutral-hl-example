@@ -23,11 +23,11 @@ from tests.core_stubs import (
 MID = Decimal("100000")
 SLIPPAGE_BPS = 50
 # one lot is 0.00001 BTC = $1 at MID, so the floor is ten lots
-MIN_TRADE_USD = Decimal(10)
+DEFAULT_MIN_TRADE_USD = Decimal(10)
 
 
 def _config(
-    min_trade_usd: Decimal = MIN_TRADE_USD,
+    min_trade_usd: Decimal = DEFAULT_MIN_TRADE_USD,
     leverage: int = 3,
     coin: str = "BTC",
     address: str = MASTER_ADDRESS,

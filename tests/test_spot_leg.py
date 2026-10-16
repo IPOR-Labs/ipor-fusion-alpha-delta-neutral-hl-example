@@ -14,7 +14,7 @@ from tests.anvil import AnvilForkContainer
 from tests.conftest import (
     DECREASE_PATH,
     INCREASE_PATH,
-    MIN_TRADE_USD,
+    SANDBOX_MIN_TRADE_USD,
     Sandbox,
     assert_gas_ok,
     latest_timestamp,
@@ -163,7 +163,7 @@ def test_converges_to_target(
     residual_usd = float(
         Fraction(residual, 10**hyperevm.UBTC_DECIMALS) * usdc_per_ubtc(alpha_ctx)
     )
-    assert residual_usd < MIN_TRADE_USD
+    assert residual_usd < SANDBOX_MIN_TRADE_USD
 
 
 @pytest.mark.usefixtures("restore_chain")
@@ -201,7 +201,7 @@ def test_increase_converges(
         Fraction(abs(int(target) - int(position)), 10**hyperevm.UBTC_DECIMALS)
         * usdc_per_ubtc(alpha_ctx)
     )
-    assert residual_gap_usd < MIN_TRADE_USD
+    assert residual_gap_usd < SANDBOX_MIN_TRADE_USD
 
 
 @pytest.mark.usefixtures("restore_chain")
@@ -392,7 +392,7 @@ def test_step_clamped_below_dust_floor_no_trade(
     # NONZERO UBTC amount whose USD notional is still sub-floor, so the
     # post-clamp dust re-check (not the step==0 guard) returns a no-trade.
     target = _target_ubtc(alpha_ctx)  # ~$10k gap, far above the dust floor
-    report = spot_leg.step_towards(target, max_step_usd=MIN_TRADE_USD / 2)
+    report = spot_leg.step_towards(target, max_step_usd=SANDBOX_MIN_TRADE_USD / 2)
     assert report.direction == "none"
     assert report.clamped_by == "max_step"
     assert report.gas_used is None
