@@ -53,6 +53,10 @@ DECREASE_PATH = encode_path(
 # three other constants in this repo are also a min_trade_usd.
 SANDBOX_MIN_TRADE_USD = 1.0
 
+SANDBOX_PRICE_SOURCES = PriceSources(
+    usdc=price_feed.USDC_FEED, ubtc=price_feed.UBTC_FEED
+)
+
 # HyperEVM small blocks cap near 2M; margin to react.
 SMALL_BLOCK_GAS_CEILING = 1_600_000
 # Big blocks cap at 30M; only a sender with the big-block flag set gets one.
@@ -170,9 +174,7 @@ def sandbox(anvil: AnvilForkContainer, alpha_ctx: Web3Context) -> Sandbox:
         alpha_ctx,
         name="Delta-Neutral BTC Sandbox",
         symbol="dnBTCs",
-        price_sources=PriceSources(
-            usdc=price_feed.USDC_FEED, ubtc=price_feed.UBTC_FEED
-        ),
+        price_sources=SANDBOX_PRICE_SOURCES,
     )
     instance = provisioned.instance
 

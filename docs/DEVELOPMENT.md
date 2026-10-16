@@ -54,6 +54,11 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   fuses, substrates, dependency graph, price sources. The tests check the
   gas of each of its transactions against mainnet's block limits: only the
   clone may need a big block.
+- `provisioning.verify` reads a vault back and lists every difference from
+  what `provision` sets up (a failed read included); the sandbox tests
+  assert it finds none. Not checked: balance fuses (their only SDK read
+  replays events from block 0) and price feed freshness (the USDC feed
+  reports `updatedAt` 0).
 - `FORK_CACHE_DIR` (optional): makes repeated runs much faster. Unset,
   every run forks the latest block and fetches all the state it reads from
   `FORK_PROVIDER_URL` again. Set, the first run pins the latest block in
