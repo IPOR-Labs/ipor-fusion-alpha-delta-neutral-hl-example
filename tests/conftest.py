@@ -1,4 +1,5 @@
 import os
+import warnings
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -11,14 +12,22 @@ from ipor_fusion import (
     PlasmaVault,
     PriceOracleMiddlewareManager,
     Roles,
+    UniversalTokenSwapperAbi,
+    UniversalTokenSwapperFuse,
     UniversalTokenSwapperSubstrates,
 )
 from ipor_fusion.core.context import Web3Context
 from ipor_fusion.core.fusion_factory import FusionFactory, FusionInstance
 from ipor_fusion.types import Amount, MarketId, Period
+from web3.exceptions import ContractLogicError
 
-from dex import encode_path
-from spot_leg import OnChainCapOnlyGuard, SpotLeg, SpotLegConfig
+from dex import encode_path, exact_input_calldata, read_executor
+from spot_leg import (
+    DEADLINE_BUFFER_SECONDS,
+    OnChainCapOnlyGuard,
+    SpotLeg,
+    SpotLegConfig,
+)
 from tests import hyperevm, price_feed, univ3
 from tests.anvil import AnvilForkContainer, pinned_fork_block
 from tests.constants import TEST_PRIVATE_KEY, TEST_WALLET
@@ -32,6 +41,15 @@ ERC20_MARKET = MarketId(IporFusionMarkets.ERC20_VAULT_BALANCE)
 NO_DELAY = Period(0)
 
 DEPOSIT_USDC = Amount(100_000 * 10**hyperevm.USDC_DECIMALS)
+
+INCREASE_PATH = encode_path(
+    [hyperevm.USDC, hyperevm.WHYPE, hyperevm.UBTC],
+    [hyperevm.FEE_USDC_WHYPE, hyperevm.FEE_WHYPE_UBTC],
+)
+DECREASE_PATH = encode_path(
+    [hyperevm.UBTC, hyperevm.WHYPE, hyperevm.USDC],
+    [hyperevm.FEE_WHYPE_UBTC, hyperevm.FEE_USDC_WHYPE],
+)
 
 # Small so the dust-floor tests still exercise real swaps; production
 # (main.py) sets SpotLegConfig.min_trade_usd from env instead.
@@ -231,8 +249,53 @@ def funded_sandbox(anvil: AnvilForkContainer, sandbox: Sandbox) -> Sandbox:
     return sandbox
 
 
+@pytest.fixture(scope="session")
+def warm_swap_route(alpha_ctx: Web3Context, funded_sandbox: Sandbox) -> None:
+    """Make anvil fetch the swap route's state once, outside any snapshot.
+
+    anvil keeps forked state fetched before `evm_snapshot`, but discards what
+    it first fetched inside one on `evm_revert`; warming here spares every
+    `restore_chain` test re-fetching the pools' storage from the forked RPC,
+    ~35 sequential round trips. Swapping the whole deposit crosses at least
+    the ticks any smaller increase does. Estimating sends nothing, so the
+    sandbox stays pristine. The decrease direction cannot be warmed: the vault
+    holds no UBTC outside a test.
+
+    Best-effort: a route that cannot take the whole deposit only slows the
+    tests down, and the swapping tests then fail on their own."""
+    swap_calldata = exact_input_calldata(
+        path=INCREASE_PATH,
+        recipient=read_executor(alpha_ctx, hyperevm.SWAPPER_FUSE),
+        deadline=latest_timestamp(alpha_ctx) + DEADLINE_BUFFER_SECONDS,
+        amount_in=DEPOSIT_USDC,
+        amount_out_minimum=0,
+    )
+    fuse = UniversalTokenSwapperFuse(
+        hyperevm.SWAPPER_FUSE, abi=UniversalTokenSwapperAbi.MIN_AMOUNT_OUT
+    )
+    action = fuse.swap(
+        token_in=hyperevm.USDC,
+        token_out=hyperevm.UBTC,
+        amount_in=DEPOSIT_USDC,
+        targets=[hyperevm.USDC, hyperevm.PROJECTX_ROUTER],
+        data=[
+            funded_sandbox.usdc.approve(
+                hyperevm.PROJECTX_ROUTER, DEPOSIT_USDC
+            ).calldata,
+            swap_calldata,
+        ],
+        min_amount_out=Amount(0),
+    )
+    try:
+        funded_sandbox.vault.execute([action]).estimate_gas()
+    except ContractLogicError as e:
+        warnings.warn(f"swap route not warmed, the estimate reverted: {e}")
+
+
 @pytest.fixture
-def spot_leg(alpha_ctx: Web3Context, funded_sandbox: Sandbox) -> SpotLeg:
+def spot_leg(
+    alpha_ctx: Web3Context, funded_sandbox: Sandbox, warm_swap_route: None
+) -> SpotLeg:
     """SpotLeg wired over the funded sandbox vault. Config sourced from
     tests/hyperevm.py; production (main.py) populates the same fields from
     env instead."""
@@ -243,14 +306,8 @@ def spot_leg(alpha_ctx: Web3Context, funded_sandbox: Sandbox) -> SpotLeg:
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
         swapper_fuse=hyperevm.SWAPPER_FUSE,
         router=hyperevm.PROJECTX_ROUTER,
-        increase_path=encode_path(
-            [hyperevm.USDC, hyperevm.WHYPE, hyperevm.UBTC],
-            [hyperevm.FEE_USDC_WHYPE, hyperevm.FEE_WHYPE_UBTC],
-        ),
-        decrease_path=encode_path(
-            [hyperevm.UBTC, hyperevm.WHYPE, hyperevm.USDC],
-            [hyperevm.FEE_WHYPE_UBTC, hyperevm.FEE_USDC_WHYPE],
-        ),
+        increase_path=INCREASE_PATH,
+        decrease_path=DECREASE_PATH,
         min_trade_usd=MIN_TRADE_USD,
     )
     return SpotLeg(

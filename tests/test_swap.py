@@ -11,12 +11,18 @@ from ipor_fusion import (
     Web3Context,
 )
 
-from dex import encode_path, read_executor
+from dex import read_executor
+from spot_leg import DEADLINE_BUFFER_SECONDS
 from tests import hyperevm, univ3
-from tests.conftest import Sandbox, assert_gas_ok, latest_timestamp, usdc_per_ubtc
+from tests.conftest import (
+    INCREASE_PATH,
+    Sandbox,
+    assert_gas_ok,
+    latest_timestamp,
+    usdc_per_ubtc,
+)
 
 AMOUNT_IN = Amount(10_000 * 10**hyperevm.USDC_DECIMALS)
-DEADLINE_BUFFER_SECONDS = 1200
 
 # No real quote yet (needs Project X's QuoterV2, address not scouted), so the
 # off-chain floor is 0 here. The vault's on-chain USD value cap
@@ -32,19 +38,16 @@ MIN_AMOUNT_OUT = Amount(0)
 MID_PRICE_BAND = Fraction(5, 100)
 
 
-@pytest.mark.usefixtures("restore_chain")  # revert the swap; keep the sandbox pristine
+# restore_chain: revert the swap, keep the sandbox pristine
+@pytest.mark.usefixtures("warm_swap_route", "restore_chain")
 def test_swap_usdc_to_ubtc(funded_sandbox: Sandbox, alpha_ctx: Web3Context):
     vault = funded_sandbox.vault
     vault_address = funded_sandbox.instance.plasma_vault
 
     executor = read_executor(alpha_ctx, hyperevm.SWAPPER_FUSE)
-    path = encode_path(
-        [hyperevm.USDC, hyperevm.WHYPE, hyperevm.UBTC],
-        [hyperevm.FEE_USDC_WHYPE, hyperevm.FEE_WHYPE_UBTC],
-    )
     router = univ3.UniswapV3Router(alpha_ctx, hyperevm.PROJECTX_ROUTER)
     swap_calldata = router.exact_input(
-        path=path,
+        path=INCREASE_PATH,
         recipient=executor,  # the executor sweeps proceeds back to the vault
         deadline=latest_timestamp(alpha_ctx) + DEADLINE_BUFFER_SECONDS,
         amount_in=AMOUNT_IN,

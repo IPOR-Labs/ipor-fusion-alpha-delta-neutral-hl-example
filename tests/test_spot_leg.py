@@ -7,11 +7,12 @@ import pytest
 from ipor_fusion import Amount, Web3Context
 from web3.exceptions import ContractCustomError
 
-from dex import encode_path
 from spot_leg import SpotLeg, SpotLegConfig
 from tests import hyperevm, price_feed
 from tests.anvil import AnvilForkContainer
 from tests.conftest import (
+    DECREASE_PATH,
+    INCREASE_PATH,
     MIN_TRADE_USD,
     Sandbox,
     assert_gas_ok,
@@ -319,19 +320,11 @@ def test_no_usdc_no_trade(spot_leg: SpotLeg, funded_sandbox: Sandbox):
 def test_config_validation():
     """SpotLegConfig fails loud at construction on a mis-wired route (swapped
     or truncated path) or a dust floor that would disable the livelock guard."""
-    good_increase = encode_path(
-        [hyperevm.USDC, hyperevm.WHYPE, hyperevm.UBTC],
-        [hyperevm.FEE_USDC_WHYPE, hyperevm.FEE_WHYPE_UBTC],
-    )
-    good_decrease = encode_path(
-        [hyperevm.UBTC, hyperevm.WHYPE, hyperevm.USDC],
-        [hyperevm.FEE_WHYPE_UBTC, hyperevm.FEE_USDC_WHYPE],
-    )
 
     def make(
         *,
-        increase: bytes = good_increase,
-        decrease: bytes = good_decrease,
+        increase: bytes = INCREASE_PATH,
+        decrease: bytes = DECREASE_PATH,
         min_trade: float = 1.0,
     ) -> SpotLegConfig:
         return SpotLegConfig(
@@ -348,11 +341,11 @@ def test_config_validation():
 
     make()  # valid -- no raise
     with pytest.raises(ValueError, match="increase_path endpoints"):
-        make(increase=good_decrease)
+        make(increase=DECREASE_PATH)
     with pytest.raises(ValueError, match="decrease_path endpoints"):
-        make(decrease=good_increase)
+        make(decrease=INCREASE_PATH)
     with pytest.raises(ValueError, match="not a valid V3 path"):
-        make(increase=good_increase[:-5])  # truncated -> wrong length
+        make(increase=INCREASE_PATH[:-5])  # truncated -> wrong length
     for bad in (0.0, -1.0, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="min_trade_usd"):
             make(min_trade=bad)
