@@ -37,7 +37,14 @@ from eth_account import Account
 from eth_typing import ChecksumAddress
 from hyperliquid.exchange import Exchange
 from hyperliquid.utils.constants import MAINNET_API_URL
-from ipor_fusion import ERC20, PlasmaVault, Shares, Web3Context
+from ipor_fusion import (
+    ERC20,
+    PlasmaVault,
+    Shares,
+    Web3Context,
+    WithdrawManager,
+    WithdrawRequestInfo,
+)
 from ipor_fusion.core.fusion_factory import FusionInstance
 from ipor_fusion.types import Amount
 from web3 import Web3
@@ -439,9 +446,77 @@ class VaultTotals:
     spot_market: int
 
 
+class WithdrawReads(Protocol):
+    """What `status` reads of the WithdrawManager, without sending; like
+    `TotalsReads`, with `VaultWithdrawReads` the real one. Only per-account
+    reads, never event replay: the depositor's request is all `status`
+    shows."""
+
+    def request(self, account: ChecksumAddress) -> WithdrawRequestInfo: ...
+
+    def shares_to_release(self) -> int: ...
+
+    def assets_of(self, shares: int) -> int:
+        """What redeeming `shares` pays now (`convertToAssets`)."""
+        ...
+
+
+class VaultWithdrawReads:
+    """The real `WithdrawReads`, over the SDK's `WithdrawManager` and the
+    vault it serves."""
+
+    def __init__(self, vault: PlasmaVault, manager: WithdrawManager):
+        self._vault = vault
+        self._manager = manager
+
+    def request(self, account: ChecksumAddress) -> WithdrawRequestInfo:
+        return self._manager.request_info(account).call()
+
+    def shares_to_release(self) -> int:
+        return self._manager.get_shares_to_release().call()
+
+    def assets_of(self, shares: int) -> int:
+        return self._vault.convert_to_assets(Shares(shares)).call()
+
+
+def withdraw_manager(ctx: Web3Context, vault: PlasmaVault) -> WithdrawManager | None:
+    """`vault`'s WithdrawManager, `None` if it has none. The SDK reads it from
+    the vault's storage, so it is the one the vault itself calls."""
+    address = vault.withdraw_manager_address()
+    return None if address is None else WithdrawManager(ctx, address)
+
+
+def withdraw_reads(ctx: Web3Context, vault: PlasmaVault) -> WithdrawReads | None:
+    """`None` if the vault has no WithdrawManager: a state to show, not an
+    error."""
+    manager = withdraw_manager(ctx, vault)
+    return None if manager is None else VaultWithdrawReads(vault, manager)
+
+
+@dataclass(frozen=True)
+class WithdrawalStatus:
+    """The depositor's withdrawal request, and the shares released for
+    redemption. Shares in share units, assets in USDC units."""
+
+    # 0 if there is no request; a redeem decreases it by the shares redeemed
+    request_shares: int
+    # what redeeming the request pays now, at today's share price
+    request_usdc: int
+    # block timestamp, seconds
+    window_ends_at: int
+    # released, within its window, and covered by `shares_to_release`
+    can_redeem: bool
+    shares_to_release: int
+
+    @property
+    def has_request(self) -> bool:
+        return self.request_shares != 0
+
+
 @dataclass(frozen=True)
 class Status:
-    """Both legs as the tick reads them, plus what the tick derives from that.
+    """Both legs as the tick reads them, plus what the tick derives from that,
+    and the depositor's withdrawal.
 
     Every value, the short's included, is taken at the vault's feed price
     `usdc_per_ubtc`: that is the price the tick measures the delta at, and the
@@ -455,6 +530,8 @@ class Status:
     # the hedge's funding payments on its coin, in time order
     funding: tuple[FundingEntry, ...]
     totals: VaultTotals
+    # `None` if the vault has no WithdrawManager
+    withdrawal: WithdrawalStatus | None
     usdc_decimals: int
     ubtc_decimals: int
 
@@ -503,10 +580,12 @@ def read_status(
     ubtc_decimals: int,
     since_ms: int,
     totals: TotalsReads,
+    withdrawal: WithdrawReads | None,
+    depositor: ChecksumAddress,
 ) -> Status:
     """The reads of `AlphaBot.tick`'s steps 1-3, in its order, then the
-    vault's totals and the funding paid to the hedge from `since_ms` on;
-    nothing is sent.
+    vault's totals, the funding paid to the hedge from `since_ms` on, then
+    `depositor`'s withdrawal unless `withdrawal` is `None`; nothing is sent.
 
     The reads are not pinned to one block: a tick trading between the spot
     leg's reads and the totals shows part of its trade as cache drift."""
@@ -517,6 +596,9 @@ def read_status(
     usdc_per_ubtc = spot.usdc_per_ubtc()
     vault_totals = read_totals(totals)
     funding = tuple(perp.funding_received(since_ms))
+    withdrawal_status = (
+        None if withdrawal is None else read_withdrawal(withdrawal, depositor)
+    )
     return Status(
         idle_usdc=idle_usdc,
         held_ubtc=held_ubtc,
@@ -525,6 +607,7 @@ def read_status(
         margin_usd=margin_usd,
         funding=funding,
         totals=vault_totals,
+        withdrawal=withdrawal_status,
         usdc_decimals=usdc_decimals,
         ubtc_decimals=ubtc_decimals,
     )
@@ -538,6 +621,23 @@ def read_totals(totals: TotalsReads) -> VaultTotals:
         share_decimals=share_decimals,
         share_price=totals.share_price(share_decimals),
         spot_market=totals.spot_market_assets(),
+    )
+
+
+def read_withdrawal(
+    withdrawal: WithdrawReads, depositor: ChecksumAddress
+) -> WithdrawalStatus:
+    """`canWithdraw` checks the request's window and release time only; a
+    redeem also takes its shares off `sharesToRelease` and reverts when that
+    is short, so both must hold for the request to be redeemable."""
+    request = withdrawal.request(depositor)
+    shares_to_release = withdrawal.shares_to_release()
+    return WithdrawalStatus(
+        request_shares=request.shares,
+        request_usdc=withdrawal.assets_of(request.shares),
+        window_ends_at=request.end_withdraw_window_timestamp,
+        can_redeem=request.can_withdraw and shares_to_release >= request.shares,
+        shares_to_release=shares_to_release,
     )
 
 
@@ -560,12 +660,14 @@ LABEL_WIDTH = 17
 
 def format_status(status: Status) -> str:
     """For a person: one `name: value` line per field, in sections. A field
-    with nothing to show reads `none`, so the layout stays the same."""
+    with nothing to show reads `none`, so the layout stays the same; a vault
+    without a WithdrawManager is the one line `not configured`."""
     return "\n\n".join(
         [
             format_vault(status),
             format_spot(status),
             format_hedge(status),
+            format_withdrawal(status),
         ]
     )
 
@@ -662,8 +764,39 @@ def format_funding(funding: Sequence[FundingEntry]) -> str | None:
     return f"{format_signed_usd(total, places=4)}, {count} since {first:%Y-%m-%d %H:%M}"
 
 
+def format_withdrawal(status: Status) -> str:
+    """The depositor's request, and the shares released for redemption, which
+    a release sets for all requests at once."""
+    withdrawal = status.withdrawal
+    if withdrawal is None:
+        return format_section("withdrawal", ["not configured"])
+    decimals = status.totals.share_decimals
+    requested = window_ends = redeemable = None
+    if withdrawal.has_request:
+        usd = format_usd(status.usdc_to_usd(withdrawal.request_usdc))
+        requested = (
+            f"{units_to_str(withdrawal.request_shares, decimals)} shares ({usd})"
+        )
+        window_ends = (
+            f"{datetime.fromtimestamp(withdrawal.window_ends_at):%Y-%m-%d %H:%M}"
+        )
+        redeemable = "yes" if withdrawal.can_redeem else "no"
+    released = units_to_str(withdrawal.shares_to_release, decimals)
+    return format_section(
+        "withdrawal",
+        [
+            format_field("requested", requested),
+            format_field("window ends", window_ends),
+            format_field("redeemable", redeemable),
+            format_field("released", f"{released} shares"),
+        ],
+    )
+
+
 def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
-    """Print both legs of the vault the bot trades, from the bot's own config.
+    """Print both legs of the vault the bot trades, from the bot's own config,
+    and the signer's withdrawal if the vault has a WithdrawManager: the signer
+    is the depositor.
 
     Read-only, so it is safe to run beside a live bot. Requires `HL_AGENT_KEY`
     because `CoreVenueHL` is only built from an agent account; neither key
@@ -682,13 +815,16 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
         Account.from_key(read_secret("HL_AGENT_KEY", env)),
         account_address=config.perp.address,
     )
+    vault = PlasmaVault(ctx, config.plasma_vault)
     status = read_status(
         spot_leg_from_config(ctx, config),
         PerpLeg(venue, config.perp),
         usdc_decimals=config.spot.usdc_decimals,
         ubtc_decimals=config.spot.ubtc_decimals,
         since_ms=args.since,
-        totals=VaultTotalsReads(PlasmaVault(ctx, config.plasma_vault)),
+        totals=VaultTotalsReads(vault),
+        withdrawal=withdraw_reads(ctx, vault),
+        depositor=_signer(ctx),
     )
     as_json = json_output(args.json)
     print(json.dumps(status_fields(status)) if as_json else format_status(status))
@@ -737,6 +873,10 @@ def status_fields(status: Status) -> dict[str, object]:
     the tick has the value. Every key is always there: null when there is
     nothing to report, and a sum of no funding payments is `"0"`."""
     funding, totals = status.funding, status.totals
+    withdrawal = status.withdrawal
+    requested = (
+        withdrawal if withdrawal is not None and withdrawal.has_request else None
+    )
     return {
         "idle_usdc": units_to_str(int(status.idle_usdc), status.usdc_decimals),
         "total_assets_usdc": units_to_str(totals.total_assets, status.usdc_decimals),
@@ -759,6 +899,26 @@ def status_fields(status: Status) -> dict[str, object]:
         "funding_payments": len(funding),
         "funding_since": (
             utc_time(min(e.time_ms for e in funding) // 1000) if funding else None
+        ),
+        "withdraw_manager_configured": withdrawal is not None,
+        "withdraw_request_shares": (
+            None
+            if requested is None
+            else units_to_str(requested.request_shares, totals.share_decimals)
+        ),
+        "withdraw_request_usdc": (
+            None
+            if requested is None
+            else units_to_str(requested.request_usdc, status.usdc_decimals)
+        ),
+        "withdraw_window_ends_at": (
+            None if requested is None else utc_time(requested.window_ends_at)
+        ),
+        "withdraw_can_redeem": None if requested is None else requested.can_redeem,
+        "withdraw_shares_to_release": (
+            None
+            if withdrawal is None
+            else units_to_str(withdrawal.shares_to_release, totals.share_decimals)
         ),
     }
 

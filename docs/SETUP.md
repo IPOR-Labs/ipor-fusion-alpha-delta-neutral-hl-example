@@ -133,13 +133,13 @@ deposit into it, show both legs. Once per vault, before the first run;
   - `big-blocks-off`: clear the alpha bot signer's big-block flag (below).
   - `status [--since DATE] [--json | --no-json]`: print both legs of the
     vault the alpha bot trades, read as a tick reads them, one `name: value`
-    line per field in three sections: `vault` (the vault's totals,
+    line per field in four sections: `vault` (the vault's totals,
     below), `spot` (UBTC held and its USD value, the spot target,
     the BTC feed price), `hedge` (the short in BTC and USD, the delta:
     "spot ahead" = net long, "hedge ahead" = net short; the Core margin;
-    the funding). Every USD value is at the vault's feed price, the price
-    the tick measures the delta at. A field with nothing to show reads
-    `none`, so the layout stays the same.
+    the funding), `withdrawal` (below). Every USD value is at the vault's
+    feed price, the price the tick measures the delta at. A field with
+    nothing to show reads `none`, so the layout stays the same.
     Sends nothing: safe beside a running alpha bot.
     - `funding`: what the hedge has received on its coin (Hyper Core pays
       or charges it every hour): the signed total to four decimals (an
@@ -158,6 +158,12 @@ deposit into it, show both legs. Once per vault, before the first run;
       now: positive when `totalAssets` overstates the spot leg. The reads
       are not pinned to one block, so a tick trading while `status` reads
       can show as drift.
+    - `withdrawal`: the alpha bot signer's withdrawal request at the vault's
+      WithdrawManager (shares, what they would receive now, when its window
+      ends in local time, whether it is redeemable) and the shares released
+      for redemption, which a release sets for all requests at once. The
+      WithdrawManager is the one the vault names (read from its storage);
+      a vault without one shows the single line `not configured`.
     - `--since`: count funding from this date or date-time (ISO format,
       e.g. `2026-09-29` or `2026-09-29T13:00`; local time unless it carries
       an offset). Default: the account's whole ledger.
@@ -171,8 +177,12 @@ deposit into it, show both legs. Once per vault, before the first run;
       `perp_short_usd`, `spot_ahead_usd`, `spot_target_ubtc`, `margin_usd`,
       `btc_usd`, then
       `funding_usdc` (the exact signed sum), `funding_payments` and
-      `funding_since` (RFC 3339 UTC, `null` without payments). Every key is
-      always present.
+      `funding_since` (RFC 3339 UTC, `null` without payments), then
+      `withdraw_manager_configured`, `withdraw_request_shares`,
+      `withdraw_request_usdc`, `withdraw_window_ends_at` (RFC 3339 UTC),
+      `withdraw_can_redeem` (`null` without a request) and
+      `withdraw_shares_to_release` (`null` without a WithdrawManager).
+      Every key is always present.
 - `provision`, `verify`, `deposit` and `big-blocks-off` read `PROVIDER_URL`
   and `PRIVATE_KEY` only (environment or `.env`). `status` reads the alpha
   bot's whole configuration ([Configuration](#configuration)), `HL_AGENT_KEY`

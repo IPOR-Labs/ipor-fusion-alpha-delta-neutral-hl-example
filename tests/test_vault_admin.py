@@ -15,9 +15,18 @@ from typing import Any, cast
 
 import pytest
 from eth_typing import ChecksumAddress
-from ipor_fusion import ERC20, Amount, Web3Context
+from ipor_fusion import (
+    ERC20,
+    Amount,
+    Period,
+    PlasmaVault,
+    Shares,
+    Web3Context,
+    WithdrawRequestInfo,
+)
 from web3 import Web3
 from web3.exceptions import TimeExhausted
+from web3.types import Timestamp
 
 import hyperevm
 from config import ConfigError
@@ -37,6 +46,8 @@ from vault_admin import (
     Status,
     VaultTotals,
     VaultTotalsReads,
+    VaultWithdrawReads,
+    WithdrawalStatus,
     _address,
     _node_identity,
     big_blocks_flag,
@@ -46,16 +57,20 @@ from vault_admin import (
     format_signed_usd,
     format_status,
     format_usd,
+    format_withdrawal,
     json_output,
     _parser,
     parse_since,
     parse_usdc,
     read_status,
     read_totals,
+    read_withdrawal,
     status_fields,
     refuse_unless_mainnet,
     set_big_blocks,
     with_big_blocks,
+    withdraw_manager,
+    withdraw_reads,
 )
 
 MAINNET_RPC = "https://rpc.hyperliquid.xyz/evm"
@@ -512,12 +527,66 @@ class FakeTotals:
         return self._totals.spot_market
 
 
+DEPOSITOR = Web3.to_checksum_address("0x" + "de" * 20)
+# 2026-09-29 13:00 in Warsaw, `DEMO_FUNDING`'s first hour.
+DEMO_START = 1_790_679_600
+# The mainnet WithdrawManager's window.
+WITHDRAW_WINDOW_S = 24 * 3600
+
+# A request for 10 of TOTALS' 86 shares, released, its window ending a day
+# after `DEMO_START`. 10 x totalAssets / totalSupply = 10.1199 USDC, which
+# `convertToAssets` rounds down.
+RELEASED = WithdrawalStatus(
+    request_shares=10 * 10**8,
+    request_usdc=10_119_991,
+    window_ends_at=DEMO_START + WITHDRAW_WINDOW_S,
+    can_redeem=True,
+    shares_to_release=10 * 10**8,
+)
+NO_REQUEST = WithdrawalStatus(
+    request_shares=0,
+    request_usdc=0,
+    window_ends_at=0,
+    can_redeem=False,
+    shares_to_release=0,
+)
+
+
+class FakeWithdraws:
+    """`WithdrawReads` with one account's request; any other account has
+    none, as the contract answers."""
+
+    def __init__(self, account: ChecksumAddress, request: WithdrawalStatus = RELEASED):
+        self._account = account
+        self._request = request
+
+    def request(self, account: ChecksumAddress) -> WithdrawRequestInfo:
+        request = self._request if account == self._account else NO_REQUEST
+        return WithdrawRequestInfo(
+            shares=Shares(request.request_shares),
+            end_withdraw_window_timestamp=Timestamp(request.window_ends_at),
+            can_withdraw=request.can_redeem,
+            withdraw_window_in_seconds=Period(WITHDRAW_WINDOW_S),
+        )
+
+    def shares_to_release(self) -> int:
+        return self._request.shares_to_release
+
+    def assets_of(self, shares: int) -> int:
+        """The request's payout; an account with no request asks for 0."""
+        if shares == 0:
+            return 0
+        assert shares == self._request.request_shares
+        return self._request.request_usdc
+
+
 def status(
     held: int,
     short: str,
     idle: int = 0,
     funding: tuple[FundingEntry, ...] = (),
     totals: VaultTotals = TOTALS,
+    withdrawal: WithdrawalStatus | None = None,
 ) -> Status:
     return Status(
         idle_usdc=Amount(idle),
@@ -527,6 +596,7 @@ def status(
         margin_usd=Decimal("42.96"),
         funding=funding,
         totals=totals,
+        withdrawal=withdrawal,
         usdc_decimals=hyperevm.USDC_DECIMALS,
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
     )
@@ -566,7 +636,10 @@ def test_the_status_of_a_converged_vault(warsaw: None):
         "  short:           0.00051000 BTC ($42.95)\n"
         "  delta:           $0.56 spot ahead\n"
         "  margin:          $42.96\n"
-        "  funding:         +$0.0010, 3 payments since 2026-09-29 13:00"
+        "  funding:         +$0.0010, 3 payments since 2026-09-29 13:00\n"
+        "\n"
+        "withdrawal\n"
+        "  not configured"
     )
 
 
@@ -638,12 +711,18 @@ def test_the_status_fields_of_a_converged_vault(warsaw: None):
         "funding_usdc": "0.001029",
         "funding_payments": 3,
         "funding_since": "2026-09-29T11:00:00Z",
+        "withdraw_manager_configured": False,
+        "withdraw_request_shares": None,
+        "withdraw_request_usdc": None,
+        "withdraw_window_ends_at": None,
+        "withdraw_can_redeem": None,
+        "withdraw_shares_to_release": None,
     }
 
 
 # Every `status_fields` key and the text line that shows it. A key added to
 # one side only fails `test_the_text_and_the_json_carry_the_same_fields`.
-FIELD_LABELS: dict[str, str] = {
+FIELD_LABELS: dict[str, str | None] = {
     # The parts of total assets are shown inside its line.
     "idle_usdc": "total assets",
     "total_assets_usdc": "total assets",
@@ -662,13 +741,22 @@ FIELD_LABELS: dict[str, str] = {
     "funding_usdc": "funding",
     "funding_payments": "funding",
     "funding_since": "funding",
+    # Implicit: the text's `withdrawal` section reads `not configured` instead.
+    "withdraw_manager_configured": None,
+    "withdraw_request_shares": "requested",
+    "withdraw_request_usdc": "requested",
+    "withdraw_window_ends_at": "window ends",
+    "withdraw_can_redeem": "redeemable",
+    "withdraw_shares_to_release": "released",
 }
 
 
 def shown_as(value: object) -> list[str]:
     """How the text may show a JSON value: an amount to 2, 4 or 8 places
-    (unsigned: the text puts the sign before `$`), a UTC time in local time
-    or a count as is."""
+    (unsigned: the text puts the sign before `$`), a UTC time in local time,
+    a count as is, a flag as yes or no."""
+    if isinstance(value, bool):
+        return ["yes" if value else "no"]
     if isinstance(value, int):
         return [str(value)]
     assert isinstance(value, str)
@@ -685,17 +773,20 @@ def shown_as(value: object) -> list[str]:
 def test_the_text_and_the_json_carry_the_same_fields(warsaw: None):
     """Over a status with no null field: the text's lines are the table's,
     and each JSON key's value is on its line."""
-    read = status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING)
+    read = status(
+        51664, "0.00051", idle=43501931, funding=DEMO_FUNDING, withdrawal=RELEASED
+    )
     fields = status_fields(read)
     assert set(fields) == set(FIELD_LABELS)
     assert None not in fields.values()
     pairs = status_lines(format_status(read))
     lines = dict(pairs)
     assert len(lines) == len(pairs), "a label on two lines"
-    assert set(lines) == set(FIELD_LABELS.values())
+    assert set(lines) == {label for label in FIELD_LABELS.values() if label}
     for key, label in FIELD_LABELS.items():
-        shown = shown_as(fields[key])
-        assert any(on_its_own(form, lines[label]) for form in shown), (key, shown)
+        if label is not None:
+            shown = shown_as(fields[key])
+            assert any(on_its_own(form, lines[label]) for form in shown), (key, shown)
 
 
 def on_its_own(form: str, line: str) -> bool:
@@ -712,6 +803,15 @@ def test_status_fields_are_null_where_there_is_nothing():
     assert fields["funding_usdc"] == "0"
     assert fields["funding_payments"] == 0
     assert fields["funding_since"] is None
+    absent = (
+        "withdraw_request_shares",
+        "withdraw_request_usdc",
+        "withdraw_window_ends_at",
+        "withdraw_can_redeem",
+        "withdraw_shares_to_release",
+    )
+    assert fields["withdraw_manager_configured"] is False
+    assert all(fields[k] is None for k in absent)
     always_present = (
         "total_assets_usdc",
         "spot_market_usdc",
@@ -722,6 +822,117 @@ def test_status_fields_are_null_where_there_is_nothing():
     assert all(fields[k] is not None for k in always_present)
 
 
+def test_a_released_request(warsaw: None):
+    assert format_withdrawal(status(0, "0", withdrawal=RELEASED)) == (
+        "withdrawal\n"
+        "  requested:       10.00000000 shares ($10.12)\n"
+        "  window ends:     2026-09-30 13:00\n"
+        "  redeemable:      yes\n"
+        "  released:        10.00000000 shares"
+    )
+    fields = status_fields(status(0, "0", withdrawal=RELEASED))
+    assert fields["withdraw_manager_configured"] is True
+    assert fields["withdraw_request_shares"] == "10.00000000"
+    assert fields["withdraw_request_usdc"] == "10.119991"
+    assert fields["withdraw_window_ends_at"] == "2026-09-30T11:00:00Z"
+    assert fields["withdraw_can_redeem"] is True
+    assert fields["withdraw_shares_to_release"] == "10.00000000"
+
+
+def test_a_request_not_yet_released():
+    pending = replace(RELEASED, can_redeem=False, shares_to_release=0)
+    text = format_status(status(0, "0", withdrawal=pending))
+    assert field(text, "redeemable") == "no"
+    assert field(text, "released") == "0.00000000 shares"
+    fields = status_fields(status(0, "0", withdrawal=pending))
+    assert fields["withdraw_can_redeem"] is False
+    assert fields["withdraw_shares_to_release"] == "0.00000000"
+
+
+def test_a_request_past_its_window_is_still_shown(warsaw: None):
+    """Released, but not redeemed in time: the contract keeps the request,
+    no longer redeemable."""
+    expired = replace(RELEASED, window_ends_at=DEMO_START, can_redeem=False)
+    text = format_status(status(0, "0", withdrawal=expired))
+    assert field(text, "requested") == "10.00000000 shares ($10.12)"
+    assert field(text, "window ends") == "2026-09-29 13:00"
+    assert field(text, "redeemable") == "no"
+    fields = status_fields(status(0, "0", withdrawal=expired))
+    assert fields["withdraw_request_shares"] == "10.00000000"
+    assert fields["withdraw_window_ends_at"] == "2026-09-29T11:00:00Z"
+    assert fields["withdraw_can_redeem"] is False
+
+
+def test_no_request_reads_none_but_the_released_shares():
+    """The released shares are the vault's, not the depositor's: here another
+    account's request was released, and ours was never made."""
+    leftover = replace(NO_REQUEST, shares_to_release=5 * 10**8)
+    text = format_status(status(0, "0", withdrawal=leftover))
+    for label in ("requested", "window ends", "redeemable"):
+        assert field(text, label) == "none"
+    assert field(text, "released") == "5.00000000 shares"
+    fields = status_fields(status(0, "0", withdrawal=leftover))
+    assert fields["withdraw_manager_configured"] is True
+    for key in (
+        "withdraw_request_shares",
+        "withdraw_request_usdc",
+        "withdraw_window_ends_at",
+        "withdraw_can_redeem",
+    ):
+        assert fields[key] is None
+    assert fields["withdraw_shares_to_release"] == "5.00000000"
+
+
+@pytest.mark.parametrize(
+    ("account", "read"), [(DEPOSITOR, RELEASED), (SIGNER, NO_REQUEST)]
+)
+def test_status_reads_the_depositor_s_request(
+    account: ChecksumAddress, read: WithdrawalStatus
+):
+    """Only the depositor's own request: another account's is not shown, but
+    the released shares are the vault's, whoever requested them."""
+    status_read = read_status(
+        StubSpotLeg(),
+        PerpLeg(StubVenue(mid=MID), tick_config().perp),
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+        since_ms=0,
+        totals=FakeTotals(),
+        withdrawal=FakeWithdraws(account),
+        depositor=DEPOSITOR,
+    )
+    expected = replace(read, shares_to_release=RELEASED.shares_to_release)
+    assert status_read.withdrawal == expected
+
+
+def test_a_release_short_of_the_request_is_not_redeemable():
+    """The window and the release time allow it, but the redeem would revert
+    taking the request's shares off a smaller `sharesToRelease`."""
+    short = replace(RELEASED, shares_to_release=RELEASED.request_shares - 1)
+    read = read_withdrawal(FakeWithdraws(DEPOSITOR, short), DEPOSITOR)
+    assert read == replace(short, can_redeem=False)
+
+
+class NoWithdrawManager:
+    """A `PlasmaVault` as the SDK reads a vault without a WithdrawManager."""
+
+    def withdraw_manager_address(self) -> None:
+        return None
+
+
+def test_no_withdraw_manager_is_not_configured():
+    vault = cast(PlasmaVault, NoWithdrawManager())
+    assert withdraw_reads(cast(Web3Context, None), vault) is None
+
+
+def test_the_vault_s_withdraw_manager_is_read(alpha_ctx: Web3Context, sandbox: Sandbox):
+    manager = withdraw_manager(alpha_ctx, sandbox.vault)
+    assert manager is not None
+    assert manager.address == sandbox.instance.withdraw_manager
+    read = read_withdrawal(VaultWithdrawReads(sandbox.vault, manager), TEST_WALLET)
+    assert read == NO_REQUEST
+
+
 def test_status_reads_the_vault_s_totals():
     read = read_status(
         StubSpotLeg(),
@@ -730,6 +941,8 @@ def test_status_reads_the_vault_s_totals():
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
         since_ms=0,
         totals=FakeTotals(),
+        withdrawal=None,
+        depositor=DEPOSITOR,
     )
     assert read.totals == TOTALS
 
@@ -888,6 +1101,8 @@ def test_status_reads_what_the_tick_reads():
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
         since_ms=0,
         totals=FakeTotals(),
+        withdrawal=None,
+        depositor=DEPOSITOR,
     )
     assert read.spot_ahead_usd == report.spot_ahead_usd == Fraction(30)
     assert read.target_ubtc == report.target_ubtc
@@ -914,6 +1129,8 @@ def test_status_reads_the_hedge_s_coin_from_since_on():
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
         since_ms=2_000,
         totals=FakeTotals(),
+        withdrawal=None,
+        depositor=DEPOSITOR,
     )
     assert [(e.time_ms, e.usdc) for e in read.funding] == [
         (2_000, Decimal("0.000091")),
