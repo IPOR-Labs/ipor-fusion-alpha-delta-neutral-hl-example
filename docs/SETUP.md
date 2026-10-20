@@ -129,7 +129,10 @@ deposit into it, show both legs. Once per vault, before the first run;
     `PASS`.
   - `deposit --vault ADDRESS --price-manager ADDRESS --usdc AMOUNT`:
     `verify`, then deposit the alpha bot signer's USDC. Refuses a vault that
-    fails `verify`.
+    fails `verify`. The shares are priced at the vault's total assets, so
+    the prompt shows the cache drift (`status`, below); nothing refuses on
+    it. `--vault` must be `PLASMA_VAULT_ADDRESS`: the drift is read through
+    the alpha bot's spot leg.
   - `big-blocks-off`: clear the alpha bot signer's big-block flag (below).
   - `status [--since DATE] [--json | --no-json]`: print both legs of the
     vault the alpha bot trades, read as a tick reads them, one `name: value`
@@ -183,11 +186,12 @@ deposit into it, show both legs. Once per vault, before the first run;
       `withdraw_can_redeem` (`null` without a request) and
       `withdraw_shares_to_release` (`null` without a WithdrawManager).
       Every key is always present.
-- `provision`, `verify`, `deposit` and `big-blocks-off` read `PROVIDER_URL`
-  and `PRIVATE_KEY` only (environment or `.env`). `status` reads the alpha
-  bot's whole configuration ([Configuration](#configuration)), `HL_AGENT_KEY`
-  included: the Hyper Core client is built from the agent wallet, though
-  nothing is signed. It refuses an `HL_NETWORK` other than mainnet: a
+- `provision`, `verify` and `big-blocks-off` read `PROVIDER_URL` and
+  `PRIVATE_KEY` only (environment or `.env`). `deposit` and `status` read
+  the alpha bot's whole configuration ([Configuration](#configuration)),
+  `HL_AGENT_KEY` included: the configuration requires it, and `status`
+  builds the Hyper Core client from the agent wallet, though nothing is
+  signed with it. `status` refuses an `HL_NETWORK` other than mainnet: a
   mainnet vault beside a testnet short would print a plausible delta.
 - The alpha bot signer becomes the vault's owner and holds every role
   `provision` grants: one key creates the vault and runs the alpha bot.

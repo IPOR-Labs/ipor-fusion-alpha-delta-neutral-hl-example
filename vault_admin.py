@@ -59,7 +59,13 @@ from alpha_bot import (
     spot_leg_from_config,
     target_ubtc,
 )
-from config import ConfigError, is_local_rpc, load_config, read_secret
+from config import (
+    AppConfig,
+    ConfigError,
+    is_local_rpc,
+    load_config,
+    read_secret,
+)
 from core_venue import FundingEntry
 from core_venue_hl import CoreVenueHL
 from logging_config import units_to_str, usd_to_str
@@ -353,9 +359,41 @@ def cmd_verify(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
     return report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES))
 
 
+def read_vault_drift(
+    ctx: Web3Context, config: AppConfig, vault: ChecksumAddress
+) -> Fraction:
+    """`read_cache_drift` over the bot's spot leg; `ConfigError` unless
+    `vault` is `PLASMA_VAULT_ADDRESS`, the vault that leg is built on."""
+    if config.plasma_vault != vault:
+        raise ConfigError(
+            f"{vault} is not PLASMA_VAULT_ADDRESS ({config.plasma_vault}),"
+            f" whose spot leg the cache drift is read from"
+        )
+    spot, totals = vault_reads(ctx, config)
+    return read_cache_drift(
+        spot,
+        totals,
+        usdc_decimals=config.spot.usdc_decimals,
+        ubtc_decimals=config.spot.ubtc_decimals,
+    )
+
+
+def vault_reads(
+    ctx: Web3Context, config: AppConfig
+) -> tuple[SpotLegProtocol, TotalsReads]:
+    """The configured vault's spot leg and its totals, as `status` and
+    `read_vault_drift` read them."""
+    vault = PlasmaVault(ctx, config.plasma_vault)
+    return spot_leg_from_config(ctx, config), VaultTotalsReads(vault)
+
+
 def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
     """Verify the vault first: the approval goes to whatever `--vault` says,
-    and a mistyped address would get the allowance."""
+    and a mistyped address would get the allowance.
+
+    The shares are priced at the cached `totalAssets`, so the prompt shows the
+    spot market's cache drift; nothing refuses on it. The drift is read
+    through the bot's config, so `--vault` must be `PLASMA_VAULT_ADDRESS`."""
     signer = _signer(ctx)
     amount = parse_usdc(args.usdc)
     if report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES)):
@@ -365,9 +403,11 @@ def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
     held = usdc.balance_of(signer).call()
     if held < amount:
         raise ConfigError(f"{signer} holds {held} USDC units, less than {amount}")
+    drift = read_vault_drift(ctx, load_config(env), args.vault)
     usdc_amount = Decimal(int(amount)).scaleb(-hyperevm.USDC_DECIMALS)
     if not confirm(
-        f"Deposit {usdc_amount} USDC ({amount} units) from {signer} into {args.vault}."
+        f"Deposit {usdc_amount} USDC ({amount} units) from {signer} into"
+        f" {args.vault} (cache drift {format_signed_usd(drift)})."
     ):
         return 1
     vault = PlasmaVault(ctx, args.vault)
@@ -559,7 +599,13 @@ class Status:
     def cache_drift_usd(self) -> Fraction:
         """The spot market's cached balance minus the spot leg's value now:
         positive when `totalAssets` overstates it."""
-        return self.usdc_to_usd(self.totals.spot_market) - self.spot_usd
+        return cache_drift_usd(
+            self.totals.spot_market,
+            self.held_ubtc,
+            self.usdc_per_ubtc,
+            usdc_decimals=self.usdc_decimals,
+            ubtc_decimals=self.ubtc_decimals,
+        )
 
     @property
     def target_ubtc(self) -> Amount:
@@ -621,6 +667,40 @@ def read_totals(totals: TotalsReads) -> VaultTotals:
         share_decimals=share_decimals,
         share_price=totals.share_price(share_decimals),
         spot_market=totals.spot_market_assets(),
+    )
+
+
+def cache_drift_usd(
+    spot_market: int,
+    held_ubtc: int,
+    usdc_per_ubtc: Fraction,
+    *,
+    usdc_decimals: int,
+    ubtc_decimals: int,
+) -> Fraction:
+    """The spot market's cached balance (USDC units) minus the spot leg's
+    value now: positive when `totalAssets` overstates it."""
+    held_btc = Fraction(held_ubtc, 10**ubtc_decimals)
+    return Fraction(spot_market, 10**usdc_decimals) - held_btc * usdc_per_ubtc
+
+
+def read_cache_drift(
+    spot: SpotLegProtocol,
+    totals: TotalsReads,
+    *,
+    usdc_decimals: int,
+    ubtc_decimals: int,
+) -> Fraction:
+    """`cache_drift_usd` read afresh, the spot leg first, as `read_status`
+    reads it."""
+    held_ubtc = spot.read_position_ubtc()
+    usdc_per_ubtc = spot.usdc_per_ubtc()
+    return cache_drift_usd(
+        totals.spot_market_assets(),
+        held_ubtc,
+        usdc_per_ubtc,
+        usdc_decimals=usdc_decimals,
+        ubtc_decimals=ubtc_decimals,
     )
 
 
@@ -815,15 +895,15 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
         Account.from_key(read_secret("HL_AGENT_KEY", env)),
         account_address=config.perp.address,
     )
-    vault = PlasmaVault(ctx, config.plasma_vault)
+    spot, totals = vault_reads(ctx, config)
     status = read_status(
-        spot_leg_from_config(ctx, config),
+        spot,
         PerpLeg(venue, config.perp),
         usdc_decimals=config.spot.usdc_decimals,
         ubtc_decimals=config.spot.ubtc_decimals,
         since_ms=args.since,
-        totals=VaultTotalsReads(vault),
-        withdrawal=withdraw_reads(ctx, vault),
+        totals=totals,
+        withdrawal=withdraw_reads(ctx, PlasmaVault(ctx, config.plasma_vault)),
         depositor=_signer(ctx),
     )
     as_json = json_output(args.json)

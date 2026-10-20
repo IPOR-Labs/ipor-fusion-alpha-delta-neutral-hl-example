@@ -29,13 +29,14 @@ from web3.exceptions import TimeExhausted
 from web3.types import Timestamp
 
 import hyperevm
-from config import ConfigError
+from config import ConfigError, load_config
 from core_venue import FundingEntry
 from perp_leg import PerpLeg
 from tests.anvil import AnvilForkContainer
 from tests.conftest import SANDBOX_PRICE_SOURCES, Sandbox, assert_fits_small_block
-from tests.constants import TEST_WALLET
+from tests.constants import TEST_WALLET, WHALE
 from tests.core_stubs import StubVenue, funding_entry, short_position
+from tests.forked_context import ForkedWeb3Context
 from tests.test_config import env
 from tests.test_tick import _UBTC, _USDC, MID, StubSpotLeg, bot
 from tests.test_tick import config as tick_config
@@ -62,8 +63,10 @@ from vault_admin import (
     _parser,
     parse_since,
     parse_usdc,
+    read_cache_drift,
     read_status,
     read_totals,
+    read_vault_drift,
     read_withdrawal,
     status_fields,
     refuse_unless_mainnet,
@@ -430,6 +433,64 @@ def test_deposit_refuses_more_than_the_signer_holds(
     assert allowance_to(alpha_ctx, vault) == allowed
 
 
+def fund_test_wallet(anvil: AnvilForkContainer, usdc_units: int) -> None:
+    anvil.set_balance(WHALE, 10**19)  # gas for the impersonated whale
+    whale_ctx = ForkedWeb3Context.from_url(url=anvil.http_url, impersonate=WHALE)
+    ERC20(whale_ctx, hyperevm.USDC).transfer(TEST_WALLET, Amount(usdc_units)).send()
+
+
+@pytest.mark.usefixtures("restore_chain")  # the whale's USDC
+def test_deposit_shows_the_cache_drift_in_the_prompt(
+    anvil: AnvilForkContainer,
+    alpha_ctx: Web3Context,
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Declined at the prompt, so nothing is sent."""
+    monkeypatch.setattr("vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES)
+    prompts: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "")
+    fund_test_wallet(anvil, 10**6)
+    vault = sandbox.instance.plasma_vault
+    allowed = allowance_to(alpha_ctx, vault)
+    args = deposit_args(vault, sandbox.instance.price_manager)
+    assert cmd_deposit(args, alpha_ctx, env(PLASMA_VAULT_ADDRESS=vault)) == 1
+    # The sandbox holds no UBTC and has cached none.
+    assert "(cache drift $0.00)" in prompts[0]
+    assert allowance_to(alpha_ctx, vault) == allowed
+
+
+@pytest.mark.usefixtures("restore_chain")  # the whale's USDC and the deposit
+def test_deposit_deposits(
+    anvil: AnvilForkContainer,
+    alpha_ctx: Web3Context,
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`yes`: both transactions sent."""
+    monkeypatch.setattr("vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES)
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    fund_test_wallet(anvil, 10**6)
+    vault = sandbox.instance.plasma_vault
+    shares_before = sandbox.vault.balance_of(TEST_WALLET).call()
+    usdc_before = sandbox.usdc.balance_of(TEST_WALLET).call()
+    head = alpha_ctx.web3.eth.block_number
+    args = deposit_args(vault, sandbox.instance.price_manager)
+    assert cmd_deposit(args, alpha_ctx, env(PLASMA_VAULT_ADDRESS=vault)) == 0
+    assert sandbox.usdc.balance_of(TEST_WALLET).call() == usdc_before - 10**6
+    assert sandbox.vault.balance_of(TEST_WALLET).call() > shares_before
+    # anvil mines each transaction in a block of its own.
+    blocks = [
+        alpha_ctx.web3.eth.get_block(number)
+        for number in range(head + 1, alpha_ctx.web3.eth.block_number + 1)
+    ]
+    assert [len(block.get("transactions", [])) for block in blocks] == [1, 1]
+    for block in blocks:  # approve, deposit
+        gas_used = block.get("gasUsed")
+        assert gas_used is not None  # `None` would skip the check
+        assert_fits_small_block(gas_used)
+
+
 # --- addresses --------------------------------------------------------------
 
 CHECKSUMMED = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
@@ -528,6 +589,7 @@ class FakeTotals:
 
 
 DEPOSITOR = Web3.to_checksum_address("0x" + "de" * 20)
+VAULT = Web3.to_checksum_address("0x" + "fa" * 20)
 # 2026-09-29 13:00 in Warsaw, `DEMO_FUNDING`'s first hour.
 DEMO_START = 1_790_679_600
 # The mainnet WithdrawManager's window.
@@ -1167,3 +1229,27 @@ def test_since_rejects_what_is_not_a_date(warsaw: None, raw: str):
 
 def test_since_defaults_to_the_whole_ledger():
     assert _parser().parse_args(["status"]).since == 0
+
+
+# --- the deposit's cache drift ---------------------------------------------
+
+
+def test_the_drift_is_read_only_for_the_configured_vault():
+    """Refused before any read: the context answers nothing."""
+    with pytest.raises(ConfigError, match="is not PLASMA_VAULT_ADDRESS"):
+        read_vault_drift(cast(Web3Context, None), load_config(env()), VAULT)
+
+
+def test_deposit_reads_the_same_drift_as_status():
+    """`status`'s converged vault: its leg, its price, its cached $43.53."""
+    drift = read_cache_drift(
+        StubSpotLeg(position=51664, price=Fraction("84221.87")),
+        FakeTotals(),
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+    )
+    assert (
+        drift
+        == status(51664, "0.00051").cache_drift_usd
+        == Fraction(43_530_000, 10**6) - Fraction(51664, 10**8) * Fraction("84221.87")
+    )
