@@ -130,9 +130,17 @@ the first run; `verify`, `status` and the rest at any time.
   - `deposit --vault ADDRESS --price-manager ADDRESS --usdc AMOUNT`:
     `verify`, then deposit the alpha bot signer's USDC. Refuses a vault that
     fails `verify`. The shares are priced at the vault's total assets, so
-    the prompt shows the cache drift (`status`, below); nothing refuses on
-    it. `--vault` must be `PLASMA_VAULT_ADDRESS`: the drift is read through
-    the alpha bot's spot leg.
+    the prompt shows how far that price may be off; neither value refuses,
+    however large (a UBTC price source that cannot be read does):
+    - the cache drift (`status`, below);
+    - the UBTC price's age: the time since the UBTC price source the price
+      manager names last updated, against the latest block. The source is
+      a push feed, which publishes a new price only when the price moves
+      far enough or a heartbeat passes, so an age of hours is normal; the
+      vault values UBTC at that price, however old.
+
+    `--vault` must be `PLASMA_VAULT_ADDRESS`: the drift is read through the
+    alpha bot's spot leg.
   - `request-withdraw --vault ADDRESS --price-manager ADDRESS --shares N`:
     request `N` of the alpha bot signer's shares for withdrawal
     ([Withdrawing](#withdrawing)).
@@ -198,8 +206,9 @@ the first run; `verify`, `status` and the rest at any time.
   `deposit`, `redeem` and `status` read the alpha bot's whole
   configuration ([Configuration](#configuration)), `HL_AGENT_KEY` included:
   the configuration requires it, and `status` builds the Hyper Core client
-  from the agent wallet, though nothing is signed with it. `status` refuses an `HL_NETWORK` other than mainnet: a
-  mainnet vault beside a testnet short would print a plausible delta.
+  from the agent wallet, though nothing is signed with it. `status`
+  refuses an `HL_NETWORK` other than mainnet: a mainnet vault beside a
+  testnet short would print a plausible delta.
 - The alpha bot signer becomes the vault's owner and holds every role
   `provision` grants: one key creates the vault and runs the alpha bot.
 - The signer needs HYPE for gas (the clone alone uses about 9M gas) and,
@@ -248,9 +257,10 @@ against the WithdrawManager the vault names. Each runs `verify` first, as
   - idle USDC short of the payout.
 - `redeem` pays the whole released request out of idle USDC at the share
   price now, to the signer. Like `deposit`, it is priced at the vault's
-  cached total assets, so its prompt shows the cache drift, and
-  `--vault` must be `PLASMA_VAULT_ADDRESS`. Refused unless the request is
-  redeemable, the signer still holds its shares and idle USDC pays it.
+  cached total assets, so its prompt shows the cache drift and the UBTC
+  price's age, and `--vault` must be `PLASMA_VAULT_ADDRESS`. Refused unless
+  the request is redeemable, the signer still holds its shares and idle
+  USDC pays it.
 - `release` and `redeem` read everything again after their prompt and
   refuse when it changed; `redeem` also refuses when the payout moved by
   more than `PAYOUT_TOLERANCE_BPS` (10 bps, 0.1 %) meanwhile.

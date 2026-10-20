@@ -34,6 +34,7 @@ import hyperevm
 from config import ConfigError, load_config
 from core_venue import FundingEntry
 from perp_leg import PerpLeg
+from tests import price_feed
 from tests.anvil import AnvilForkContainer
 from tests.conftest import (
     SANDBOX_PRICE_SOURCES,
@@ -78,6 +79,7 @@ from vault_admin import (
     read_cache_drift,
     read_status,
     read_totals,
+    read_ubtc_price_age,
     read_vault_drift,
     read_withdrawal,
     release_time,
@@ -453,8 +455,8 @@ def fund_test_wallet(anvil: AnvilForkContainer, usdc_units: int) -> None:
     ERC20(whale_ctx, hyperevm.USDC).transfer(TEST_WALLET, Amount(usdc_units)).send()
 
 
-@pytest.mark.usefixtures("restore_chain")  # the whale's USDC
-def test_deposit_shows_the_cache_drift_in_the_prompt(
+@pytest.mark.usefixtures("restore_chain")  # the whale's USDC and the feed
+def test_deposit_shows_the_cache_drift_and_the_price_age_in_the_prompt(
     anvil: AnvilForkContainer,
     alpha_ctx: Web3Context,
     sandbox: Sandbox,
@@ -465,13 +467,51 @@ def test_deposit_shows_the_cache_drift_in_the_prompt(
     prompts: list[str] = []
     monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "")
     fund_test_wallet(anvil, 10**6)
+    hour_ago = latest_timestamp(alpha_ctx) - 3600
+    price_feed.install_fixed_feed(
+        anvil, price_feed.UBTC_FEED, sandbox.ubtc_feed_answer, hour_ago
+    )
     vault = sandbox.instance.plasma_vault
     allowed = allowance_to(alpha_ctx, vault)
     args = deposit_args(vault, sandbox.instance.price_manager)
     assert cmd_deposit(args, alpha_ctx, env(PLASMA_VAULT_ADDRESS=vault)) == 1
     # The sandbox holds no UBTC and has cached none.
-    assert "(cache drift $0.00)" in prompts[0]
+    assert "(cache drift $0.00, UBTC price 1h00m old)" in prompts[0]
     assert allowance_to(alpha_ctx, vault) == allowed
+
+
+@pytest.mark.usefixtures("restore_chain")  # the feed
+def test_the_ubtc_price_age_is_read_from_the_vault_s_source(
+    anvil: AnvilForkContainer, alpha_ctx: Web3Context, sandbox: Sandbox
+):
+    """The source the price manager names, against the latest block: the
+    `updatedAt` set on the stub feed, 754 s back, so an age of 0 (a read
+    that found nothing) cannot pass."""
+    now = latest_timestamp(alpha_ctx)
+    price_feed.install_fixed_feed(
+        anvil, price_feed.UBTC_FEED, sandbox.ubtc_feed_answer, now - 754
+    )
+    assert read_ubtc_price_age(alpha_ctx, sandbox.instance.price_manager) == 754
+
+
+@pytest.mark.usefixtures("restore_chain")  # the feed
+def test_a_ubtc_source_without_round_data_is_refused(
+    anvil: AnvilForkContainer, alpha_ctx: Web3Context, sandbox: Sandbox
+):
+    anvil.set_code(price_feed.UBTC_FEED, b"")
+    with pytest.raises(ConfigError, match="did not answer latestRoundData"):
+        read_ubtc_price_age(alpha_ctx, sandbox.instance.price_manager)
+
+
+@pytest.mark.usefixtures("restore_chain")  # the price source
+def test_a_price_manager_without_a_ubtc_source_is_refused(
+    alpha_ctx: Web3Context, sandbox: Sandbox
+):
+    """The zero source falls back to the global middleware, whose source the
+    age read does not resolve: said so, not reported as a broken feed."""
+    sandbox.price_manager.remove_assets_price_sources([hyperevm.UBTC]).send()
+    with pytest.raises(ConfigError, match="names no UBTC price source"):
+        read_ubtc_price_age(alpha_ctx, sandbox.instance.price_manager)
 
 
 @pytest.mark.usefixtures("restore_chain")  # the whale's USDC and the deposit
@@ -1474,7 +1514,10 @@ def test_request_release_and_redeem(
     ALPHA."""
     sandbox = funded_sandbox
     monkeypatch.setattr("vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES)
-    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    prompts: list[str] = []
+    monkeypatch.setattr(
+        "builtins.input", lambda prompt: prompts.append(prompt) or "yes"
+    )
     manager = WithdrawManager(alpha_ctx, sandbox.instance.withdraw_manager)
     if manager.get_withdraw_window().call() == 0:
         manager.update_withdraw_window(Period(WITHDRAW_WINDOW_S)).send()
@@ -1511,6 +1554,10 @@ def test_request_release_and_redeem(
     args = withdraw_args(sandbox)
     assert cmd_redeem(args, alpha_ctx, env(PLASMA_VAULT_ADDRESS=vault)) == 0
     assert_one_small_batch_since(alpha_ctx, head)
+    # The feed's age depends on the earlier tests' time travel: its shape only.
+    assert re.search(
+        r"\(cache drift [+-]?\$\d+\.\d\d, UBTC price \w+ old\)\.", prompts[-1]
+    )
     # Paid at redeem time, a block after `payout` was quoted: rounding or the
     # management fee accrued since costs a unit (0.999999 for 1.000000).
     received = sandbox.usdc.balance_of(TEST_WALLET).call() - usdc_before

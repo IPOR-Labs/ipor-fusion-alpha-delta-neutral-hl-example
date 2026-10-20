@@ -45,14 +45,17 @@ from hyperliquid.utils.constants import MAINNET_API_URL
 from ipor_fusion import (
     ERC20,
     PlasmaVault,
+    PriceOracleMiddlewareManager,
     Shares,
     Web3Context,
     WithdrawManager,
     WithdrawRequestInfo,
 )
 from ipor_fusion.core.fusion_factory import FusionInstance
+from ipor_fusion.readers.oracle_mapping import OracleMappingReader
 from ipor_fusion.types import Amount
 from web3 import Web3
+from web3.constants import ADDRESS_ZERO
 from web3.exceptions import TimeExhausted
 from web3.types import RPCEndpoint, Timestamp
 
@@ -425,6 +428,7 @@ def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
         ctx,
         env,
         args.vault,
+        args.price_manager,
         f"Deposit {usdc_amount} USDC ({amount} units) from {signer} into {args.vault}",
     ):
         return 1
@@ -437,15 +441,51 @@ def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
 
 
 def confirm_at_cached_nav(
-    ctx: Web3Context, env: Mapping[str, str], vault: ChecksumAddress, prompt: str
+    ctx: Web3Context,
+    env: Mapping[str, str],
+    vault: ChecksumAddress,
+    price_manager: ChecksumAddress,
+    prompt: str,
 ) -> bool:
     """`confirm(prompt)` for a command priced at the vault's cached
-    `totalAssets`: the prompt ends with the spot market's cache drift, which
-    nothing refuses. The drift is read through the bot's config, so `vault`
-    must be `PLASMA_VAULT_ADDRESS` and the bot's whole environment must be set,
-    `HL_AGENT_KEY` included."""
+    `totalAssets`: the prompt ends with the spot market's cache drift and the
+    age of the UBTC price. Neither value refuses, however large; a UBTC
+    source that cannot be read does (`read_ubtc_price_age`). The drift is
+    read through the bot's config, so `vault` must be `PLASMA_VAULT_ADDRESS`
+    and the bot's whole environment must be set, `HL_AGENT_KEY` included."""
     drift = read_vault_drift(ctx, load_config(env), vault)
-    return confirm(f"{prompt} (cache drift {format_signed_usd(drift)}).")
+    age = read_ubtc_price_age(ctx, price_manager)
+    return confirm(
+        f"{prompt} (cache drift {format_signed_usd(drift)},"
+        f" UBTC price {format_age(age)} old)."
+    )
+
+
+def read_ubtc_price_age(ctx: Web3Context, price_manager: ChecksumAddress) -> int:
+    """Seconds since the UBTC price source `price_manager` names last updated,
+    against the latest block; negative for an update the node has not seen a
+    block for yet (`format_age` shows it as 0s). The source is a push feed:
+    its price is as old as its last update, however recent the block.
+
+    `ConfigError` without a UBTC source of its own (the price manager falls
+    back to its global middleware, whose source this does not resolve) and
+    for a source whose `latestRoundData()` read fails: the SDK's read gives no
+    cause, so a revert and an RPC error look the same."""
+    source = (
+        PriceOracleMiddlewareManager(ctx, price_manager)
+        .get_source_of_asset_price(hyperevm.UBTC)
+        .call()
+    )
+    if source == ADDRESS_ZERO:
+        raise ConfigError(f"{price_manager} names no UBTC price source of its own")
+    round_data = OracleMappingReader(ctx, price_manager).feed_latest_round_data(source)
+    if round_data is None:
+        raise ConfigError(
+            f"UBTC price source {source} did not answer latestRoundData()"
+            f" (it reverted, or the read failed)"
+        )
+    _, _, _, updated_at, _ = round_data
+    return latest_block_timestamp(ctx) - updated_at
 
 
 def withdraw_stack(
@@ -722,6 +762,7 @@ def cmd_redeem(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
         ctx,
         env,
         args.vault,
+        args.price_manager,
         f"Redeem {shares} shares of {signer} from {args.vault} for"
         f" {usdc_str(prompted.request_usdc)} USDC at today's price",
     ):
