@@ -10,8 +10,8 @@ How to set up and run the alpha bot. To change or extend it, read
   Hyper Core accounts, where the keys belong. Before the first run.
 - [Creating and funding the vault](#creating-and-funding-the-vault) –
   `vault_admin.py`: create the Plasma Vault on HyperEVM mainnet, check it,
-  deposit, show both legs; small vs big blocks. Once per vault, before the
-  first run; `verify` and `status` at any time.
+  deposit, withdraw, show both legs; small vs big blocks. Once per vault,
+  before the first run; `verify`, `status` and the rest at any time.
 - [Running](#running) – start the alpha bot; what startup checks; what a
   tick does and logs; the log format and what is masked in it.
 
@@ -114,8 +114,8 @@ Refused at startup:
 ## Creating and funding the vault
 
 `vault_admin.py`: create the Plasma Vault on HyperEVM mainnet, check it,
-deposit into it, show both legs. Once per vault, before the first run;
-`verify` and `status` at any time.
+deposit into it, withdraw from it, show both legs. Once per vault, before
+the first run; `verify`, `status` and the rest at any time.
 
 - `uv run python vault_admin.py <command>`:
   - `provision [--name NAME] [--symbol SYMBOL]`: clone a vault from the
@@ -133,6 +133,13 @@ deposit into it, show both legs. Once per vault, before the first run;
     the prompt shows the cache drift (`status`, below); nothing refuses on
     it. `--vault` must be `PLASMA_VAULT_ADDRESS`: the drift is read through
     the alpha bot's spot leg.
+  - `request-withdraw --vault ADDRESS --price-manager ADDRESS --shares N`:
+    request `N` of the alpha bot signer's shares for withdrawal
+    ([Withdrawing](#withdrawing)).
+  - `release --vault ADDRESS --price-manager ADDRESS [--drop-released]`:
+    release the signer's request for redemption, as ALPHA.
+  - `redeem --vault ADDRESS --price-manager ADDRESS`: redeem the released
+    request, paid to the signer in USDC.
   - `big-blocks-off`: clear the alpha bot signer's big-block flag (below).
   - `status [--since DATE] [--json | --no-json]`: print both legs of the
     vault the alpha bot trades, read as a tick reads them, one `name: value`
@@ -186,18 +193,19 @@ deposit into it, show both legs. Once per vault, before the first run;
       `withdraw_can_redeem` (`null` without a request) and
       `withdraw_shares_to_release` (`null` without a WithdrawManager).
       Every key is always present.
-- `provision`, `verify` and `big-blocks-off` read `PROVIDER_URL` and
-  `PRIVATE_KEY` only (environment or `.env`). `deposit` and `status` read
-  the alpha bot's whole configuration ([Configuration](#configuration)),
-  `HL_AGENT_KEY` included: the configuration requires it, and `status`
-  builds the Hyper Core client from the agent wallet, though nothing is
-  signed with it. `status` refuses an `HL_NETWORK` other than mainnet: a
+- `provision`, `verify`, `request-withdraw`, `release` and `big-blocks-off`
+  read `PROVIDER_URL` and `PRIVATE_KEY` only (environment or `.env`).
+  `deposit`, `redeem` and `status` read the alpha bot's whole
+  configuration ([Configuration](#configuration)), `HL_AGENT_KEY` included:
+  the configuration requires it, and `status` builds the Hyper Core client
+  from the agent wallet, though nothing is signed with it. `status` refuses an `HL_NETWORK` other than mainnet: a
   mainnet vault beside a testnet short would print a plausible delta.
 - The alpha bot signer becomes the vault's owner and holds every role
   `provision` grants: one key creates the vault and runs the alpha bot.
 - The signer needs HYPE for gas (the clone alone uses about 9M gas) and,
   for `deposit`, the USDC.
-- `provision` and `deposit` ask you to type `yes` before sending.
+- `provision`, `deposit` and the withdrawal commands ask you to type `yes`
+  before sending.
 - Addresses (`--vault`, `--price-manager`): with or without `0x`, any case.
   Mixed case claims an EIP-55 checksum, so a mixed-case address whose
   checksum does not match is refused (exit status 2): a mistyped character
@@ -212,6 +220,45 @@ deposit into it, show both legs. Once per vault, before the first run;
   "hyperliquid evm"). Third-party RPC providers identify differently, so use
   `https://rpc.hyperliquid.xyz/evm` for this tool.
 - Exit status: 0 done, 1 failed or declined, 2 refused.
+
+### Withdrawing
+
+Three commands, in this order, all for the alpha bot signer's own shares,
+against the WithdrawManager the vault names. Each runs `verify` first, as
+`deposit` does.
+
+- `request-withdraw` asks for `--shares` (at the vault's share decimals),
+  replacing any earlier request of the signer and opening its window
+  (`getWithdrawWindow` on the WithdrawManager; `status` shows when it
+  ends). A request does not lock the shares. Refused while the earlier
+  request is released and redeemable: redeem it first.
+- `release` marks the request redeemable (`releaseFunds`, an ALPHA call;
+  the signer holds ALPHA). It names the latest block's timestamp minus 1 s,
+  the latest time `releaseFunds` takes. Refused, rather than sending a
+  transaction that would revert or achieve nothing:
+  - no request, or its window ended;
+  - under `REDEEM_MARGIN_S` (60 s) of the window left, too little for the
+    redeem after it;
+  - the request under 2 s old (it must predate the release time), or made
+    before a change of the withdraw window;
+  - a later release already made;
+  - another request's shares released: a release replaces them.
+    `--drop-released` releases anyway, for a release whose redeem never
+    came;
+  - idle USDC short of the payout.
+- `redeem` pays the whole released request out of idle USDC at the share
+  price now, to the signer. Like `deposit`, it is priced at the vault's
+  cached total assets, so its prompt shows the cache drift, and
+  `--vault` must be `PLASMA_VAULT_ADDRESS`. Refused unless the request is
+  redeemable, the signer still holds its shares and idle USDC pays it.
+- `release` and `redeem` read everything again after their prompt and
+  refuse when it changed; `redeem` also refuses when the payout moved by
+  more than `PAYOUT_TOLERANCE_BPS` (10 bps, 0.1 %) meanwhile.
+- Run `redeem` right after `release`: nothing reserves the released USDC,
+  and the alpha bot may deploy it in the meantime.
+- Limit of the current code: a withdrawal is paid from idle USDC only.
+  Nothing unwinds the legs for it, so a withdrawal can take at most the
+  vault's idle USDC.
 
 ### Small and big blocks
 

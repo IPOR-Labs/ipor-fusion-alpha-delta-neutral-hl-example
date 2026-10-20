@@ -1,9 +1,14 @@
 """Operator commands for the mainnet vault: provision it, verify it, deposit,
-and show where the strategy stands.
+withdraw, and show where the strategy stands.
 
     uv run python3 vault_admin.py provision [--name ...] [--symbol ...]
     uv run python3 vault_admin.py verify --vault 0x... --price-manager 0x...
     uv run python3 vault_admin.py deposit --vault 0x... --price-manager 0x... --usdc 87
+    uv run python3 vault_admin.py request-withdraw --vault 0x... --price-manager 0x... \
+        --shares 10
+    uv run python3 vault_admin.py release --vault 0x... --price-manager 0x... \
+        [--drop-released]
+    uv run python3 vault_admin.py redeem --vault 0x... --price-manager 0x...
     uv run python3 vault_admin.py big-blocks-off
     uv run python3 vault_admin.py status [--since 2026-09-29T13:00] [--json]
 
@@ -49,7 +54,7 @@ from ipor_fusion.core.fusion_factory import FusionInstance
 from ipor_fusion.types import Amount
 from web3 import Web3
 from web3.exceptions import TimeExhausted
-from web3.types import RPCEndpoint
+from web3.types import RPCEndpoint, Timestamp
 
 import hyperevm
 from alpha_bot import (
@@ -95,6 +100,14 @@ BIG_BLOCK_TIMEOUT_S = 120.0
 LANDING_TIMEOUT_S = 600.0
 POLL_S = 2.0
 CORE_TIMEOUT_S = 10.0
+# Of the request's window, what a release must leave for the redeem after it:
+# a redeem lands a block or more later and must land within the window.
+REDEEM_MARGIN_S = 60
+# How far the payout may move between `redeem`'s prompt and its send: a
+# rebalance in between refreshes the cached `totalAssets` and reprices it,
+# while the fee accrual between blocks moves it a few units only.
+PAYOUT_TOLERANCE_BPS = 10
+BPS_IN_ONE = 10_000
 # What HyperEVM's own node answers to web3_clientVersion ("hyperliquid evm
 # Mainnet"); anvil answers "anvil/v...".
 HYPEREVM_CLIENT_PREFIX = "hyperliquid evm"
@@ -289,19 +302,24 @@ def _clear_big_blocks(
         )
 
 
-def parse_usdc(raw: str) -> Amount:
-    """A positive USDC amount, e.g. "87.5", in token units."""
+def parse_units(raw: str, flag: str, decimals: int) -> int:
+    """A positive amount given as `flag`, e.g. "87.5", scaled by
+    10**`decimals` to integer units."""
     try:
         value = Decimal(raw)
     except InvalidOperation as exc:
-        raise ConfigError(f"--usdc must be a number; got {raw!r}") from exc
-    units = value.scaleb(hyperevm.USDC_DECIMALS)
+        raise ConfigError(f"{flag} must be a number; got {raw!r}") from exc
+    units = value.scaleb(decimals)
     if not value.is_finite() or value <= 0 or units != units.to_integral_value():
         raise ConfigError(
-            f"--usdc must be positive with at most {hyperevm.USDC_DECIMALS}"
-            f" decimals; got {raw!r}"
+            f"{flag} must be positive with at most {decimals} decimals; got {raw!r}"
         )
-    return Amount(int(units))
+    return int(units)
+
+
+def parse_usdc(raw: str) -> Amount:
+    """A positive USDC amount, e.g. "87.5", in token units."""
+    return Amount(parse_units(raw, "--usdc", hyperevm.USDC_DECIMALS))
 
 
 def confirm(prompt: str) -> bool:
@@ -391,9 +409,8 @@ def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
     """Verify the vault first: the approval goes to whatever `--vault` says,
     and a mistyped address would get the allowance.
 
-    The shares are priced at the cached `totalAssets`, so the prompt shows the
-    spot market's cache drift; nothing refuses on it. The drift is read
-    through the bot's config, so `--vault` must be `PLASMA_VAULT_ADDRESS`."""
+    The shares are priced at the cached `totalAssets`, so the prompt is
+    `confirm_at_cached_nav`'s."""
     signer = _signer(ctx)
     amount = parse_usdc(args.usdc)
     if report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES)):
@@ -403,11 +420,12 @@ def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
     held = usdc.balance_of(signer).call()
     if held < amount:
         raise ConfigError(f"{signer} holds {held} USDC units, less than {amount}")
-    drift = read_vault_drift(ctx, load_config(env), args.vault)
     usdc_amount = Decimal(int(amount)).scaleb(-hyperevm.USDC_DECIMALS)
-    if not confirm(
-        f"Deposit {usdc_amount} USDC ({amount} units) from {signer} into"
-        f" {args.vault} (cache drift {format_signed_usd(drift)})."
+    if not confirm_at_cached_nav(
+        ctx,
+        env,
+        args.vault,
+        f"Deposit {usdc_amount} USDC ({amount} units) from {signer} into {args.vault}",
     ):
         return 1
     vault = PlasmaVault(ctx, args.vault)
@@ -415,6 +433,314 @@ def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
     vault.deposit(amount, signer).send()
     print(f"shares held by {signer}: {vault.balance_of(signer).call()}")
     print(f"vault total assets: {vault.total_assets().call()} USDC units")
+    return 0
+
+
+def confirm_at_cached_nav(
+    ctx: Web3Context, env: Mapping[str, str], vault: ChecksumAddress, prompt: str
+) -> bool:
+    """`confirm(prompt)` for a command priced at the vault's cached
+    `totalAssets`: the prompt ends with the spot market's cache drift, which
+    nothing refuses. The drift is read through the bot's config, so `vault`
+    must be `PLASMA_VAULT_ADDRESS` and the bot's whole environment must be set,
+    `HL_AGENT_KEY` included."""
+    drift = read_vault_drift(ctx, load_config(env), vault)
+    return confirm(f"{prompt} (cache drift {format_signed_usd(drift)}).")
+
+
+def withdraw_stack(
+    ctx: Web3Context, args: argparse.Namespace
+) -> tuple[PlasmaVault, WithdrawManager] | None:
+    """`--vault`, verified as `deposit` verifies it, and its WithdrawManager
+    (`withdraw_manager`); `None` if `verify` fails, `ConfigError` if the vault
+    has no WithdrawManager."""
+    if report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES)):
+        print(f"refusing to withdraw from {args.vault}", file=sys.stderr)
+        return None
+    vault = PlasmaVault(ctx, args.vault)
+    manager = withdraw_manager(ctx, vault)
+    if manager is None:
+        raise ConfigError(f"{args.vault} has no WithdrawManager")
+    return vault, manager
+
+
+def cmd_request_withdraw(
+    args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]
+):
+    """Request `--shares` of the signer's shares for withdrawal. The request
+    replaces the signer's earlier one and restarts its window; refused while
+    that one is released and redeemable."""
+    signer = _signer(ctx)
+    stack = withdraw_stack(ctx, args)
+    if stack is None:
+        return 1
+    vault, manager = stack
+    decimals = vault.decimals().call()
+    shares = parse_units(args.shares, "--shares", decimals)
+    held = vault.balance_of(signer).call()
+    if held < shares:
+        raise ConfigError(
+            f"{signer} holds {units_to_str(held, decimals)} shares, fewer than"
+            f" {args.shares}"
+        )
+    current = read_withdrawal(VaultWithdrawReads(vault, manager), signer)
+    if current.can_redeem:
+        # Replaced, it could never be redeemed, and its release would make
+        # `release` refuse the new request.
+        raise ConfigError(
+            f"the current request ({units_to_str(current.request_shares, decimals)}"
+            f" shares) is released: redeem it first"
+        )
+    earlier = current.request_shares
+    replaces = (
+        f"; replaces the request for {units_to_str(earlier, decimals)} shares"
+        if earlier
+        else ""
+    )
+    if not confirm(
+        f"Request {args.shares} shares of {signer} for withdrawal from"
+        f" {args.vault}{replaces}."
+    ):
+        return 1
+    manager.request_shares(Shares(shares)).send()
+    request = manager.request_info(signer).call()
+    window_ends = datetime.fromtimestamp(request.end_withdraw_window_timestamp)
+    print(
+        f"requested: {units_to_str(request.shares, decimals)} shares, window ends"
+        f" {window_ends:%Y-%m-%d %H:%M}"
+    )
+    return 0
+
+
+def release_time(
+    request: WithdrawRequestInfo,
+    *,
+    now: int,
+    last_release: int,
+    shares_to_release: int,
+    idle_usdc: int,
+    payout_usdc: int,
+    drop_released: bool = False,
+) -> int:
+    """The timestamp to release `request` at: `now - 1`, the latest
+    `releaseFunds` takes, since it must be in the past.
+
+    `ConfigError` where the release would revert or achieve nothing: no
+    request; under `REDEEM_MARGIN_S` of its window left; the request not
+    older than that timestamp (a request is redeemable only if made before
+    it); a later release already made; another request's shares released,
+    unless `drop_released`; idle USDC short of the payout.
+    The idle check holds only now: nothing reserves the USDC, and the bot
+    may deploy it before the redeem, which therefore follows at once."""
+    if request.shares == 0:
+        raise ConfigError("no withdrawal request to release; run request-withdraw")
+    left = request.end_withdraw_window_timestamp - now
+    if left < 0:
+        raise ConfigError(
+            f"the request's window ended {format_age(-left)} ago; request again"
+        )
+    if left < REDEEM_MARGIN_S:
+        raise ConfigError(
+            f"the request's window ends in {format_age(left)}, too soon to redeem"
+            f" after the release; request again"
+        )
+    release_at = now - 1
+    requested_at = request_time(request)
+    # A window longer than the window end puts it before 0, which the
+    # contract takes as "never requested".
+    if requested_at < 0:
+        raise ConfigError(
+            "the request predates a change of the withdraw window; request again"
+        )
+    if release_at <= requested_at:
+        raise ConfigError(
+            "the request is under 2 s old (it must predate now - 1); release"
+            " a block or two later"
+        )
+    if release_at < last_release:
+        raise ConfigError(
+            f"the last release is at {last_release}, after {release_at}; wait"
+        )
+    if not drop_released and releases_other_shares(
+        request, shares_to_release=shares_to_release, last_release=last_release
+    ):
+        raise ConfigError(
+            f"{shares_to_release} share units are released for another request,"
+            f" which releasing this one would drop (or pass --drop-released, if"
+            f" that request was abandoned)"
+        )
+    refuse_unless_idle_pays(idle_usdc, payout_usdc)
+    return release_at
+
+
+def refuse_if_request_changed(prompted_shares: int, shares: int) -> None:
+    """`release` and `redeem` read the request again after their prompt."""
+    if shares != prompted_shares:
+        raise ConfigError("the request changed while the prompt waited; run again")
+
+
+def request_time(request: WithdrawRequestInfo) -> int:
+    """When `request` was made, as the contract derives it: the window's end
+    minus the window as it is now (the request stores only the end)."""
+    return request.end_withdraw_window_timestamp - request.withdraw_window_in_seconds
+
+
+def releases_other_shares(
+    request: WithdrawRequestInfo, *, shares_to_release: int, last_release: int
+) -> bool:
+    """Whether released shares are someone else's, which `releaseFunds` would
+    replace. They are this request's own earlier release only if they match
+    it and that release came after it; another request of the same size
+    released before can't be told apart."""
+    own_release = (
+        shares_to_release == request.shares and request_time(request) < last_release
+    )
+    return shares_to_release != 0 and not own_release
+
+
+def refuse_unless_idle_pays(idle_usdc: int, payout_usdc: int) -> None:
+    """Without instant-withdrawal fuses, a redeem short of idle USDC reverts
+    in the transfer."""
+    if idle_usdc < payout_usdc:
+        raise ConfigError(
+            f"the vault holds {usdc_str(idle_usdc)} USDC idle, less than the"
+            f" {usdc_str(payout_usdc)} USDC the request pays"
+        )
+
+
+def cmd_release(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    """Release the signer's own request for redemption, as ALPHA.
+    `releaseFunds` sets the released shares rather than adding to them, so it
+    refuses while another request's shares are released, unless
+    `--drop-released` (for a release whose redeem never came). Checked before
+    the prompt and again after it, with the timestamp taken then."""
+    signer = _signer(ctx)
+    stack = withdraw_stack(ctx, args)
+    if stack is None:
+        return 1
+    vault, manager = stack
+    withdrawals = VaultWithdrawReads(vault, manager)
+    usdc = ERC20(ctx, hyperevm.USDC)
+
+    def read_releasable() -> tuple[WithdrawRequestInfo, int, int, int]:
+        """The signer's request, what it pays now, the timestamp to release it
+        at and the released shares it would drop, read afresh; `ConfigError`
+        from `release_time`."""
+        request = withdrawals.request(signer)
+        payout = withdrawals.assets_of(request.shares)
+        last_release = manager.get_last_release_funds_timestamp().call()
+        shares_to_release = withdrawals.shares_to_release()
+        release_at = release_time(
+            request,
+            now=latest_block_timestamp(ctx),
+            last_release=last_release,
+            shares_to_release=shares_to_release,
+            idle_usdc=usdc.balance_of(args.vault).call(),
+            payout_usdc=payout,
+            drop_released=args.drop_released,
+        )
+        dropped = releases_other_shares(
+            request, shares_to_release=shares_to_release, last_release=last_release
+        )
+        return request, payout, release_at, shares_to_release if dropped else 0
+
+    prompted, payout, _, dropped = read_releasable()
+    decimals = vault.decimals().call()
+    shares = units_to_str(prompted.shares, decimals)
+    drops = (
+        f"; drops {units_to_str(dropped, decimals)} shares released for another request"
+        if dropped
+        else ""
+    )
+    if not confirm(
+        f"Release {shares} shares of {signer} (worth {usdc_str(payout)} USDC now)"
+        f" for redemption from {args.vault}{drops}."
+    ):
+        return 1
+    # Again, as `redeem` does: the prompt waits as long as the operator does.
+    request, _, release_at, now_dropped = read_releasable()
+    refuse_if_request_changed(prompted.shares, request.shares)
+    if now_dropped != dropped:
+        raise ConfigError(
+            "the released shares it would drop changed while the prompt waited;"
+            " run again"
+        )
+    manager.release_funds(Timestamp(release_at), request.shares).send()
+    released = manager.get_shares_to_release().call()
+    print(f"released: {units_to_str(released, decimals)} shares")
+    return 0
+
+
+def refuse_unless_redeemable(
+    withdrawal: WithdrawalStatus, *, held_shares: int, idle_usdc: int
+) -> None:
+    """`ConfigError` unless the request is redeemable (`can_redeem`), the
+    signer still holds its shares (a request does not lock them), and the
+    vault's idle USDC pays it (`refuse_unless_idle_pays`)."""
+    if not withdrawal.has_request:
+        raise ConfigError("no withdrawal request to redeem; run request-withdraw")
+    if not withdrawal.can_redeem:
+        raise ConfigError(
+            "the request is not redeemable: run release (or its window has ended)"
+        )
+    if held_shares < withdrawal.request_shares:
+        raise ConfigError(
+            f"the signer holds {held_shares} share units, fewer than the"
+            f" {withdrawal.request_shares} requested; request again"
+        )
+    refuse_unless_idle_pays(idle_usdc, withdrawal.request_usdc)
+
+
+def cmd_redeem(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    """Redeem the signer's whole released request, to the signer.
+
+    Paid at the cached `totalAssets`, as `deposit` is priced, so the prompt
+    is `confirm_at_cached_nav`'s; the request is read and checked again after
+    it."""
+    signer = _signer(ctx)
+    stack = withdraw_stack(ctx, args)
+    if stack is None:
+        return 1
+    vault, manager = stack
+    withdrawals = VaultWithdrawReads(vault, manager)
+    usdc = ERC20(ctx, hyperevm.USDC)
+
+    def read_redeemable() -> WithdrawalStatus:
+        """The signer's request, read afresh; `ConfigError` unless it can be
+        redeemed now."""
+        withdrawal = read_withdrawal(withdrawals, signer)
+        refuse_unless_redeemable(
+            withdrawal,
+            held_shares=vault.balance_of(signer).call(),
+            idle_usdc=usdc.balance_of(args.vault).call(),
+        )
+        return withdrawal
+
+    prompted = read_redeemable()
+    shares = units_to_str(prompted.request_shares, vault.decimals().call())
+    if not confirm_at_cached_nav(
+        ctx,
+        env,
+        args.vault,
+        f"Redeem {shares} shares of {signer} from {args.vault} for"
+        f" {usdc_str(prompted.request_usdc)} USDC at today's price",
+    ):
+        return 1
+    # Again: the window, the released shares and idle USDC (a tick may spend
+    # it) can all change while the prompt waits.
+    withdrawal = read_redeemable()
+    refuse_if_request_changed(prompted.request_shares, withdrawal.request_shares)
+    moved = abs(withdrawal.request_usdc - prompted.request_usdc)
+    if moved * BPS_IN_ONE > prompted.request_usdc * PAYOUT_TOLERANCE_BPS:
+        raise ConfigError(
+            f"the payout moved from {usdc_str(prompted.request_usdc)} to"
+            f" {usdc_str(withdrawal.request_usdc)} USDC while the prompt waited;"
+            f" run again"
+        )
+    usdc_ante = usdc.balance_of(signer).call()
+    vault.redeem_from_request(Shares(withdrawal.request_shares), signer, signer).send()
+    received = usdc.balance_of(signer).call() - usdc_ante
+    print(f"received: {usdc_str(received)} USDC")
     return 0
 
 
@@ -487,10 +813,10 @@ class VaultTotals:
 
 
 class WithdrawReads(Protocol):
-    """What `status` reads of the WithdrawManager, without sending; like
-    `TotalsReads`, with `VaultWithdrawReads` the real one. Only per-account
-    reads, never event replay: the depositor's request is all `status`
-    shows."""
+    """What `status`, `release` and `redeem` read of the WithdrawManager,
+    without sending; like `TotalsReads`, with `VaultWithdrawReads` the real
+    one. Only per-account reads, never event replay: the signer's own request
+    is all they need."""
 
     def request(self, account: ChecksumAddress) -> WithdrawRequestInfo: ...
 
@@ -709,14 +1035,19 @@ def read_withdrawal(
 ) -> WithdrawalStatus:
     """`canWithdraw` checks the request's window and release time only; a
     redeem also takes its shares off `sharesToRelease` and reverts when that
-    is short, so both must hold for the request to be redeemable."""
+    is short, so both must hold for the request to be redeemable. A redeemed
+    request keeps its window with 0 shares: nothing to redeem."""
     request = withdrawal.request(depositor)
     shares_to_release = withdrawal.shares_to_release()
     return WithdrawalStatus(
         request_shares=request.shares,
         request_usdc=withdrawal.assets_of(request.shares),
         window_ends_at=request.end_withdraw_window_timestamp,
-        can_redeem=request.can_withdraw and shares_to_release >= request.shares,
+        can_redeem=(
+            request.shares > 0
+            and request.can_withdraw
+            and shares_to_release >= request.shares
+        ),
         shares_to_release=shares_to_release,
     )
 
@@ -943,6 +1274,29 @@ def _exchange(env: Mapping[str, str]) -> Exchange:
     )
 
 
+def format_age(seconds: int) -> str:
+    """`45s`, `12m`, `1h05m`. Negative counts as 0: behind a load balancer, the
+    node answering for the latest block may lag another one."""
+    seconds = max(seconds, 0)
+    if seconds < 60:
+        return f"{seconds}s"
+    hours, minutes = divmod(seconds // 60, 60)
+    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m"
+
+
+def usdc_str(units: int) -> str:
+    """Full precision, no symbol: for amounts a message must not round."""
+    return units_to_str(units, hyperevm.USDC_DECIMALS)
+
+
+def latest_block_timestamp(ctx: Web3Context) -> int:
+    """`ValueError` if the node leaves the timestamp out."""
+    block = ctx.get_block("latest")
+    if "timestamp" not in block:
+        raise ValueError("the latest block came without a timestamp")
+    return block["timestamp"]
+
+
 def utc_time(seconds: int) -> str:
     """Epoch seconds as RFC 3339 UTC, like the logs' `ts`."""
     return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1059,6 +1413,27 @@ def _parser() -> argparse.ArgumentParser:
     deposit.add_argument("--price-manager", type=_address, required=True)
     deposit.add_argument("--usdc", required=True, help="amount, e.g. 87.5")
     deposit.set_defaults(run=cmd_deposit)
+
+    request = commands.add_parser(
+        "request-withdraw", help="request the signer's shares for withdrawal"
+    )
+    release = commands.add_parser(
+        "release", help="release the signer's request for redemption (ALPHA)"
+    )
+    redeem = commands.add_parser("redeem", help="redeem the signer's released request")
+    for command in (request, release, redeem):
+        command.add_argument("--vault", type=_address, required=True)
+        command.add_argument("--price-manager", type=_address, required=True)
+    request.add_argument("--shares", required=True, help="amount, e.g. 10.5")
+    release.add_argument(
+        "--drop-released",
+        action="store_true",
+        help="release even if another request's shares are released, dropping"
+        " them (for an abandoned release)",
+    )
+    request.set_defaults(run=cmd_request_withdraw)
+    release.set_defaults(run=cmd_release)
+    redeem.set_defaults(run=cmd_redeem)
 
     off = commands.add_parser(
         "big-blocks-off",

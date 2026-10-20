@@ -1,6 +1,7 @@
-"""The mainnet operator CLI's guards and its status output. Offline, except the
-tests that need a node: what the fork calls itself, and `deposit` refusing an
-unverified vault.
+"""The mainnet operator CLI's guards, its commands and its status output.
+Offline, except the tests that need a node: what the fork calls itself, the
+commands that send (`deposit` and the withdrawal commands, refusing and going
+through), and the WithdrawManager read.
 Provisioning and `verify` themselves run against the fork in test_sandbox.py."""
 
 import re
@@ -22,18 +23,24 @@ from ipor_fusion import (
     PlasmaVault,
     Shares,
     Web3Context,
+    WithdrawManager,
     WithdrawRequestInfo,
 )
 from web3 import Web3
 from web3.exceptions import TimeExhausted
-from web3.types import Timestamp
+from web3.types import RPCEndpoint, Timestamp
 
 import hyperevm
 from config import ConfigError, load_config
 from core_venue import FundingEntry
 from perp_leg import PerpLeg
 from tests.anvil import AnvilForkContainer
-from tests.conftest import SANDBOX_PRICE_SOURCES, Sandbox, assert_fits_small_block
+from tests.conftest import (
+    SANDBOX_PRICE_SOURCES,
+    Sandbox,
+    assert_fits_small_block,
+    latest_timestamp,
+)
 from tests.constants import TEST_WALLET, WHALE
 from tests.core_stubs import StubVenue, funding_entry, short_position
 from tests.forked_context import ForkedWeb3Context
@@ -53,7 +60,11 @@ from vault_admin import (
     _node_identity,
     big_blocks_flag,
     cmd_deposit,
+    cmd_redeem,
+    cmd_release,
+    cmd_request_withdraw,
     cmd_status,
+    format_age,
     format_funding,
     format_signed_usd,
     format_status,
@@ -62,14 +73,17 @@ from vault_admin import (
     json_output,
     _parser,
     parse_since,
+    parse_units,
     parse_usdc,
     read_cache_drift,
     read_status,
     read_totals,
     read_vault_drift,
     read_withdrawal,
+    release_time,
     status_fields,
     refuse_unless_mainnet,
+    refuse_unless_redeemable,
     set_big_blocks,
     with_big_blocks,
     withdraw_manager,
@@ -925,6 +939,14 @@ def test_a_request_past_its_window_is_still_shown(warsaw: None):
     assert fields["withdraw_can_redeem"] is False
 
 
+def test_a_redeemed_request_is_not_redeemable():
+    """The contract keeps the redeemed request's window with 0 shares, and
+    `canWithdraw` stays true for it: still nothing to redeem."""
+    redeemed = replace(NO_REQUEST, can_redeem=True, window_ends_at=DEMO_START)
+    read = read_withdrawal(FakeWithdraws(DEPOSITOR, redeemed), DEPOSITOR)
+    assert (read.request_shares, read.can_redeem) == (0, False)
+
+
 def test_no_request_reads_none_but_the_released_shares():
     """The released shares are the vault's, not the depositor's: here another
     account's request was released, and ours was never made."""
@@ -1253,3 +1275,251 @@ def test_deposit_reads_the_same_drift_as_status():
         == status(51664, "0.00051").cache_drift_usd
         == Fraction(43_530_000, 10**6) - Fraction(51664, 10**8) * Fraction("84221.87")
     )
+
+
+# --- withdrawal commands -----------------------------------------------------
+
+REQUESTED_AT = 1_790_600_000
+REQUEST = WithdrawRequestInfo(
+    shares=Shares(10**8),
+    end_withdraw_window_timestamp=Timestamp(REQUESTED_AT + WITHDRAW_WINDOW_S),
+    can_withdraw=False,
+    withdraw_window_in_seconds=Period(WITHDRAW_WINDOW_S),
+)
+
+
+def release_at(
+    request: WithdrawRequestInfo = REQUEST,
+    now: int = REQUESTED_AT + 60,
+    last_release: int = 0,
+    shares_to_release: int = 0,
+    idle_usdc: int = 2 * 10**6,
+    drop_released: bool = False,
+) -> int:
+    return release_time(
+        request,
+        now=now,
+        last_release=last_release,
+        shares_to_release=shares_to_release,
+        idle_usdc=idle_usdc,
+        drop_released=drop_released,
+        payout_usdc=10**6,
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "released_at"),
+    [
+        ({}, REQUESTED_AT + 59),
+        (
+            {"shares_to_release": REQUEST.shares, "last_release": REQUESTED_AT + 1},
+            REQUESTED_AT + 59,
+        ),
+        # The accepting side of each boundary the refusals below test.
+        (
+            {"now": REQUESTED_AT + WITHDRAW_WINDOW_S - 60},
+            REQUESTED_AT + WITHDRAW_WINDOW_S - 61,
+        ),
+        ({"now": REQUESTED_AT + 2}, REQUESTED_AT + 1),
+        ({"last_release": REQUESTED_AT + 59}, REQUESTED_AT + 59),
+        ({"idle_usdc": 10**6}, REQUESTED_AT + 59),
+        ({"shares_to_release": 7, "drop_released": True}, REQUESTED_AT + 59),
+    ],
+    ids=[
+        "a second before now",
+        "already released",
+        "60 s of the window left",
+        "2 s old",
+        "at the last release",
+        "idle exactly the payout",
+        "another released, dropped on purpose",
+    ],
+)
+def test_a_release_the_contract_takes_is_a_second_before_now(
+    overrides: dict[str, Any], released_at: int
+):
+    assert release_at(**overrides) == released_at
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"request": replace(REQUEST, shares=Shares(0))}, "no withdrawal request"),
+        ({"now": REQUESTED_AT + WITHDRAW_WINDOW_S}, "window ends in 0s"),
+        ({"now": REQUESTED_AT + WITHDRAW_WINDOW_S + 3600}, "window ended 1h00m ago"),
+        (
+            {"request": replace(REQUEST, withdraw_window_in_seconds=Period(2 * 10**9))},
+            "predates a change of the withdraw window",
+        ),
+        ({"now": REQUESTED_AT + WITHDRAW_WINDOW_S - 59}, "window ends in 59s"),
+        ({"now": REQUESTED_AT + 1}, "under 2 s old"),
+        ({"last_release": REQUESTED_AT + 60}, "the last release is at"),
+        ({"shares_to_release": 7}, "released for another request"),
+        # The same size, but released before this request was made.
+        (
+            {"shares_to_release": REQUEST.shares, "last_release": REQUESTED_AT - 1},
+            "released for another request",
+        ),
+        (
+            {"shares_to_release": REQUEST.shares, "last_release": REQUESTED_AT},
+            "released for another request",
+        ),
+        ({"idle_usdc": 10**6 - 1}, "less than the 1.000000 USDC"),
+    ],
+    ids=[
+        "no request",
+        "at the end",
+        "ended",
+        "window changed",
+        "too near the end",
+        "same block",
+        "earlier than the last",
+        "another released",
+        "another of the same size released",
+        "another of the same size released with it",
+        "idle short",
+    ],
+)
+def test_a_release_the_contract_would_refuse_is_refused(
+    overrides: dict[str, Any], reason: str
+):
+    with pytest.raises(ConfigError, match=reason):
+        release_at(**overrides)
+
+
+def redeemable(
+    withdrawal: WithdrawalStatus = RELEASED,
+    held_shares: int = RELEASED.request_shares,
+    idle_usdc: int = RELEASED.request_usdc,
+) -> None:
+    refuse_unless_redeemable(withdrawal, held_shares=held_shares, idle_usdc=idle_usdc)
+
+
+@pytest.mark.parametrize(
+    ("withdrawal", "overrides", "reason"),
+    [
+        (NO_REQUEST, {}, "no withdrawal request"),
+        (replace(RELEASED, can_redeem=False), {}, "not redeemable"),
+        (RELEASED, {"held_shares": RELEASED.request_shares - 1}, "fewer than the"),
+        (
+            RELEASED,
+            {"idle_usdc": RELEASED.request_usdc - 1},
+            "less than the 10.119991 USDC",
+        ),
+    ],
+    ids=["no request", "not released", "shares short", "idle short"],
+)
+def test_a_redeem_that_would_revert_is_refused(
+    withdrawal: WithdrawalStatus, overrides: dict[str, int], reason: str
+):
+    with pytest.raises(ConfigError, match=reason):
+        redeemable(withdrawal, **overrides)
+
+
+def test_a_released_request_held_and_covered_by_idle_is_redeemable():
+    redeemable()
+
+
+def test_shares_parse_at_the_vault_s_decimals():
+    assert parse_units("1.5", "--shares", 8) == 150_000_000
+    with pytest.raises(ConfigError, match="--shares must be positive"):
+        parse_units("0.000000001", "--shares", 8)
+
+
+@pytest.mark.parametrize(
+    ("seconds", "age"),
+    [
+        (0, "0s"),
+        (59, "59s"),
+        (60, "1m"),
+        (3_599, "59m"),
+        (3_600, "1h00m"),
+        (3_900, "1h05m"),
+        (86_400, "24h00m"),
+        (-5, "0s"),
+    ],
+)
+def test_format_age(seconds: int, age: str):
+    assert format_age(seconds) == age
+
+
+def withdraw_args(sandbox: Sandbox, **extra: Any) -> Namespace:
+    return Namespace(
+        vault=sandbox.instance.plasma_vault,
+        price_manager=sandbox.instance.price_manager,
+        **extra,
+    )
+
+
+def assert_one_small_batch_since(ctx: Web3Context, head: int) -> None:
+    """One transaction sent after block `head`, under the small-block ceiling;
+    anvil mines each transaction in a block of its own."""
+    blocks = [
+        ctx.web3.eth.get_block(number)
+        for number in range(head + 1, ctx.web3.eth.block_number + 1)
+    ]
+    assert [len(block.get("transactions", [])) for block in blocks] == [1]
+    gas_used = blocks[0].get("gasUsed")
+    assert gas_used is not None  # `None` would skip the check
+    assert_fits_small_block(gas_used)
+
+
+@pytest.mark.usefixtures("restore_chain")  # the request, release and redeem
+def test_request_release_and_redeem(
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The sandbox's own WithdrawManager, the test wallet as depositor and
+    ALPHA."""
+    sandbox = funded_sandbox
+    monkeypatch.setattr("vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES)
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    manager = WithdrawManager(alpha_ctx, sandbox.instance.withdraw_manager)
+    if manager.get_withdraw_window().call() == 0:
+        manager.update_withdraw_window(Period(WITHDRAW_WINDOW_S)).send()
+    window = manager.get_withdraw_window().call()
+    reads = VaultWithdrawReads(sandbox.vault, manager)
+    one_share = 10 ** sandbox.vault.decimals().call()
+    web3 = alpha_ctx.web3
+
+    head = web3.eth.block_number
+    assert cmd_request_withdraw(withdraw_args(sandbox, shares="1"), alpha_ctx, {}) == 0
+    assert_one_small_batch_since(alpha_ctx, head)
+    requested = read_withdrawal(reads, TEST_WALLET)
+    assert requested.request_shares == one_share
+    assert requested.window_ends_at == latest_timestamp(alpha_ctx) + window
+    assert (requested.can_redeem, requested.shares_to_release) == (False, 0)
+    assert 0 < requested.request_usdc == reads.assets_of(one_share)
+
+    # The release names now - 1, which must postdate the request: advance 2 s.
+    web3.provider.make_request(RPCEndpoint("evm_increaseTime"), [2])
+    web3.provider.make_request(RPCEndpoint("evm_mine"), [])
+    head = web3.eth.block_number
+    assert cmd_release(withdraw_args(sandbox, drop_released=False), alpha_ctx, {}) == 0
+    assert_one_small_batch_since(alpha_ctx, head)
+    released = read_withdrawal(reads, TEST_WALLET)
+    assert (released.can_redeem, released.shares_to_release) == (True, one_share)
+    # Replaced now, the released request could never be redeemed.
+    with pytest.raises(ConfigError, match="is released: redeem it first"):
+        cmd_request_withdraw(withdraw_args(sandbox, shares="1"), alpha_ctx, {})
+
+    usdc_before = sandbox.usdc.balance_of(TEST_WALLET).call()
+    payout = reads.assets_of(one_share)
+    head = web3.eth.block_number
+    vault = sandbox.instance.plasma_vault
+    args = withdraw_args(sandbox)
+    assert cmd_redeem(args, alpha_ctx, env(PLASMA_VAULT_ADDRESS=vault)) == 0
+    assert_one_small_batch_since(alpha_ctx, head)
+    # Paid at redeem time, a block after `payout` was quoted: rounding or the
+    # management fee accrued since costs a unit (0.999999 for 1.000000).
+    received = sandbox.usdc.balance_of(TEST_WALLET).call() - usdc_before
+    assert payout - 1 <= received <= payout
+    redeemed = read_withdrawal(reads, TEST_WALLET)
+    assert (redeemed.request_shares, redeemed.shares_to_release) == (0, 0)
+    assert not redeemed.can_redeem
+
+    # A new cycle starts after a completed one.
+    head = web3.eth.block_number
+    assert cmd_request_withdraw(withdraw_args(sandbox, shares="1"), alpha_ctx, {}) == 0
+    assert_one_small_batch_since(alpha_ctx, head)
