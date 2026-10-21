@@ -2,8 +2,8 @@ import time
 
 import schedule
 
-from alpha_bot import AlphaBot
-from logging_config import get_logger
+from delta_neutral_alpha.alpha_bot import AlphaBot
+from delta_neutral_alpha.logging_config import get_logger
 
 
 class Scheduler:

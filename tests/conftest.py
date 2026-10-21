@@ -18,10 +18,10 @@ from ipor_fusion.core.fusion_factory import FusionInstance
 from ipor_fusion.types import Amount
 from web3.exceptions import ContractLogicError
 
-import hyperevm
-from dex import encode_path, exact_input_calldata, read_executor
-from provisioning import PriceSources, provision
-from spot_leg import (
+from delta_neutral_alpha import hyperevm
+from delta_neutral_alpha.dex import encode_path, exact_input_calldata, read_executor
+from delta_neutral_alpha.provisioning import PriceSources, provision
+from delta_neutral_alpha.spot_leg import (
     DEADLINE_BUFFER_SECONDS,
     OnChainCapOnlyGuard,
     SpotLeg,

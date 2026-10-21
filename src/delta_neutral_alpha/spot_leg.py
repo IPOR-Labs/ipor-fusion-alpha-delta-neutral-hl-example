@@ -31,7 +31,7 @@ from ipor_fusion import (
 from ipor_fusion.core.erc20 import ERC20
 from ipor_fusion.types import Price
 
-import dex
+from delta_neutral_alpha import dex
 
 # Router deadline buffer: generous enough for a batch to land, not derived from
 # any tick cadence. Revisit once the strategy loop defines its tick period --

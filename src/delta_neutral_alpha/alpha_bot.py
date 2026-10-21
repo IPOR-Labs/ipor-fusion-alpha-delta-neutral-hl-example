@@ -27,10 +27,10 @@ from typing import Protocol
 from ipor_fusion import Amount, PlasmaVault, PriceOracleMiddlewareManager, Web3Context
 from structlog.typing import FilteringBoundLogger
 
-from config import AppConfig
-from logging_config import get_logger, units_to_str, usd_to_str
-from perp_leg import PerpLeg, PerpStepReport
-from spot_leg import OnChainCapOnlyGuard, SpotLeg, StepReport
+from delta_neutral_alpha.config import AppConfig
+from delta_neutral_alpha.logging_config import get_logger, units_to_str, usd_to_str
+from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
+from delta_neutral_alpha.spot_leg import OnChainCapOnlyGuard, SpotLeg, StepReport
 
 # Share of deployable capital held as spot UBTC. The rest stays idle as the
 # accounting counterpart of the perp margin pre-funded on Hyper Core.

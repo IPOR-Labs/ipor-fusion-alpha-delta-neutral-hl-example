@@ -3,7 +3,7 @@
 import pytest
 from web3 import Web3
 
-from dex import encode_path
+from delta_neutral_alpha.dex import encode_path
 
 _A = Web3.to_checksum_address("0x" + "11" * 20)
 _B = Web3.to_checksum_address("0x" + "22" * 20)

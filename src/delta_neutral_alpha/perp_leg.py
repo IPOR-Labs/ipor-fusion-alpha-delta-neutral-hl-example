@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
-from core_venue import (
+from delta_neutral_alpha.core_venue import (
     CoreVenue,
     CoreVenueError,
     CoreVenueUncertainError,
@@ -28,7 +28,12 @@ from core_venue import (
     require_funded,
     require_plain_int,
 )
-from hl_precision import Number, normalize_px, normalize_sz, to_decimal
+from delta_neutral_alpha.hl_precision import (
+    Number,
+    normalize_px,
+    normalize_sz,
+    to_decimal,
+)
 
 # basis points in one whole: the divisor that turns a bps figure back into a
 # fraction, and the exclusive upper bound on any bps-valued fraction

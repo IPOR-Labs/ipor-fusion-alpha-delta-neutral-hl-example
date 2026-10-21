@@ -7,8 +7,8 @@ import pytest
 from ipor_fusion import Amount, Web3Context
 from web3.exceptions import ContractCustomError
 
-import hyperevm
-from spot_leg import SpotLeg, SpotLegConfig
+from delta_neutral_alpha import hyperevm
+from delta_neutral_alpha.spot_leg import SpotLeg, SpotLegConfig
 from tests import price_feed
 from tests.anvil import AnvilForkContainer
 from tests.conftest import (

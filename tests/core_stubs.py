@@ -11,8 +11,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
-from core_venue import Fill, FundingEntry, VenuePerpPosition, require_positive
-from hl_precision import normalize_px, normalize_sz
+from delta_neutral_alpha.core_venue import (
+    Fill,
+    FundingEntry,
+    VenuePerpPosition,
+    require_positive,
+)
+from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
 
 BTC_SZ_DECIMALS = 5
 

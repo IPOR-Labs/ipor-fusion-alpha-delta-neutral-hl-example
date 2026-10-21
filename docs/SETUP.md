@@ -9,7 +9,7 @@ How to set up and run the alpha bot. To change or extend it, read
 - [Configuration](#configuration) – the `.env` file, every variable, the
   Hyper Core accounts, where the keys belong. Before the first run.
 - [Creating and funding the vault](#creating-and-funding-the-vault) –
-  `vault_admin.py`: create the Plasma Vault on HyperEVM mainnet, check it,
+  `vault-admin`: create the Plasma Vault on HyperEVM mainnet, check it,
   deposit, withdraw, show both legs; small vs big blocks. Once per vault,
   before the first run; `verify`, `status` and the rest at any time.
 - [Running](#running) – start the alpha bot; what startup checks; what a
@@ -22,7 +22,16 @@ Software and dependencies. For a new checkout.
 - Needs [uv](https://docs.astral.sh/uv/). uv fetches the Python pinned in
   `.python-version` if it is not installed; `requires-python` in
   `pyproject.toml` is the oldest version supported.
-- `uv sync` installs the dependencies into `.venv/`.
+- `uv sync` installs the dependencies into `.venv/`, and the alpha bot
+  itself as the package `delta_neutral_alpha` (editable: changes under
+  `src/` apply without reinstalling), with two commands:
+  - `alpha-bot`: the alpha bot (see [Running](#running));
+  - `vault-admin`: the vault operations (see
+    [Creating and funding the vault](#creating-and-funding-the-vault)).
+- `uv run <command>` runs either from the checkout; from another
+  directory, `uv run --project <checkout> <command>`.
+  `uv run python3 -m delta_neutral_alpha.main` and
+  `uv run python3 -m delta_neutral_alpha.vault_admin` work too.
 - Optional, with [direnv](https://direnv.net/): `direnv allow` puts
   `.venv/bin` on `PATH` in this directory (`.envrc`), for editors and tools
   that do not go through `uv run`.
@@ -34,6 +43,10 @@ Software and dependencies. For a new checkout.
 The `.env` file and every variable the alpha bot reads. Before the first run.
 
 - `cp .env.example .env`, then edit `.env`.
+- `.env` is found from the package's directory upwards, not from the
+  current directory: both commands read the checkout's `.env`, wherever
+  they are started. With no `.env` in the checkout, the search goes on
+  into the directories above it.
 - A variable already set in the environment wins over `.env`.
 - An empty variable counts as unset.
 - Every variable is checked at startup, before anything is signed. A
@@ -113,11 +126,11 @@ Refused at startup:
 
 ## Creating and funding the vault
 
-`vault_admin.py`: create the Plasma Vault on HyperEVM mainnet, check it,
+`vault-admin`: create the Plasma Vault on HyperEVM mainnet, check it,
 deposit into it, withdraw from it, show both legs. Once per vault, before
 the first run; `verify`, `status` and the rest at any time.
 
-- `uv run python vault_admin.py <command>`:
+- `uv run vault-admin <command>`:
   - `provision [--name NAME] [--symbol SYMBOL]`: clone a vault from the
     Fusion factory and set it up for the alpha bot (roles, swapper fuse,
     balance fuses, market substrates, dependency graph, price sources),
@@ -291,7 +304,7 @@ against the WithdrawManager the vault names. Each runs `verify` first, as
 
 Start the alpha bot; what startup checks; what a tick does and logs.
 
-- `uv run python main.py`
+- `uv run alpha-bot`
 - Startup, in order:
   1. parse the configuration (see [Configuration](#configuration));
   2. connect to Hyper Core; check the agent wallet is approved;
@@ -303,7 +316,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
   4. check the margin account is funded; set `PERP_LEVERAGE`; log
      `bot started`.
 - One tick at start, then one every `SCHEDULE_INTERVAL_SECONDS`.
-- A tick, in `alpha_bot.py` (`AlphaBot.tick`):
+- A tick, in `src/delta_neutral_alpha/alpha_bot.py` (`AlphaBot.tick`):
   1. check the margin account is funded;
   2. read the short;
   3. read the vault: idle USDC, UBTC held, the BTC price from the vault's

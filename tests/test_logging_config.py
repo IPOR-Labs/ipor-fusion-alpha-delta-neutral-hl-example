@@ -17,15 +17,15 @@ from typing import Any
 import pytest
 import structlog
 
-import logging_config
-from config import (
+from delta_neutral_alpha import logging_config
+from delta_neutral_alpha.config import (
     LOG_QUIET_LOGGERS,
     LOG_SERVICE_NAME,
     SECRET_VARS,
     apply_log_settings,
     load_log_settings,
 )
-from logging_config import redact, redact_value
+from delta_neutral_alpha.logging_config import redact, redact_value
 
 # Shaped like the real ones, so only the value layer can catch them: a key in
 # a 0x+64-hex shape that the shape layer keeps (it is a tx hash's shape too),

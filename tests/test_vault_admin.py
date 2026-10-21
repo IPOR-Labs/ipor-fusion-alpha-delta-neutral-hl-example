@@ -30,10 +30,10 @@ from web3 import Web3
 from web3.exceptions import TimeExhausted
 from web3.types import RPCEndpoint, Timestamp
 
-import hyperevm
-from config import ConfigError, load_config
-from core_venue import FundingEntry
-from perp_leg import PerpLeg
+from delta_neutral_alpha import hyperevm
+from delta_neutral_alpha.config import ConfigError, load_config
+from delta_neutral_alpha.core_venue import FundingEntry
+from delta_neutral_alpha.perp_leg import PerpLeg
 from tests import price_feed
 from tests.anvil import AnvilForkContainer
 from tests.conftest import (
@@ -48,10 +48,10 @@ from tests.forked_context import ForkedWeb3Context
 from tests.test_config import env
 from tests.test_tick import _UBTC, _USDC, MID, StubSpotLeg, bot
 from tests.test_tick import config as tick_config
-from logging_config import usd_to_str
-from provisioning import scrub_urls
-from spot_leg import SpotLeg
-from vault_admin import (
+from delta_neutral_alpha.logging_config import usd_to_str
+from delta_neutral_alpha.provisioning import scrub_urls
+from delta_neutral_alpha.spot_leg import SpotLeg
+from delta_neutral_alpha.vault_admin import (
     Status,
     VaultTotals,
     VaultTotalsReads,
@@ -440,7 +440,9 @@ def test_deposit_refuses_a_vault_that_fails_verify(
 def test_deposit_refuses_more_than_the_signer_holds(
     alpha_ctx: Web3Context, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setattr("vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES)
+    monkeypatch.setattr(
+        "delta_neutral_alpha.vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES
+    )
     vault = sandbox.instance.plasma_vault
     allowed = allowance_to(alpha_ctx, vault)
     args = deposit_args(vault, sandbox.instance.price_manager, usdc="1000000000")
@@ -463,7 +465,9 @@ def test_deposit_shows_the_cache_drift_and_the_price_age_in_the_prompt(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Declined at the prompt, so nothing is sent."""
-    monkeypatch.setattr("vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES)
+    monkeypatch.setattr(
+        "delta_neutral_alpha.vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES
+    )
     prompts: list[str] = []
     monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "")
     fund_test_wallet(anvil, 10**6)
@@ -522,7 +526,9 @@ def test_deposit_deposits(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """`yes`: both transactions sent."""
-    monkeypatch.setattr("vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES)
+    monkeypatch.setattr(
+        "delta_neutral_alpha.vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES
+    )
     monkeypatch.setattr("builtins.input", lambda prompt: "yes")
     fund_test_wallet(anvil, 10**6)
     vault = sandbox.instance.plasma_vault
@@ -1513,7 +1519,9 @@ def test_request_release_and_redeem(
     """The sandbox's own WithdrawManager, the test wallet as depositor and
     ALPHA."""
     sandbox = funded_sandbox
-    monkeypatch.setattr("vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES)
+    monkeypatch.setattr(
+        "delta_neutral_alpha.vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES
+    )
     prompts: list[str] = []
     monkeypatch.setattr(
         "builtins.input", lambda prompt: prompts.append(prompt) or "yes"

@@ -11,7 +11,7 @@ from decimal import Decimal
 
 import pytest
 
-from config import (
+from delta_neutral_alpha.config import (
     DEFAULT_LEVERAGE,
     DEFAULT_MAX_STEP_USD,
     DEFAULT_SLIPPAGE_BPS,

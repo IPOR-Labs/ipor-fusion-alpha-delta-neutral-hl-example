@@ -5,21 +5,18 @@ from dotenv import load_dotenv
 from eth_account import Account
 from ipor_fusion import Web3Context
 
-from alpha_bot import AlphaBot, check_signer_gas
-from config import (
+from delta_neutral_alpha.alpha_bot import AlphaBot, check_signer_gas
+from delta_neutral_alpha.config import (
     ConfigError,
     apply_log_settings,
     load_config,
     load_log_settings,
     read_secret,
 )
-from core_venue_hl import CoreVenueHL
-from logging_config import get_logger
-from perp_leg import PerpLeg
-from scheduler import Scheduler
-
-# Before any logging: the redaction reads the environment at the first line.
-load_dotenv(verbose=True)
+from delta_neutral_alpha.core_venue_hl import CoreVenueHL
+from delta_neutral_alpha.logging_config import get_logger
+from delta_neutral_alpha.perp_leg import PerpLeg
+from delta_neutral_alpha.scheduler import Scheduler
 
 logger = get_logger("main")
 
@@ -34,7 +31,9 @@ def configure_logging() -> None:
     apply_log_settings(settings)
 
 
-if __name__ == "__main__":
+def main() -> None:
+    # Before any logging: the redaction reads the environment at the first line.
+    load_dotenv(verbose=True)
     configure_logging()
     try:
         config = load_config(os.environ)
@@ -70,3 +69,7 @@ if __name__ == "__main__":
     bot.start()
 
     Scheduler(fusion_alpha_bot=bot, interval=config.tick_seconds).schedule()
+
+
+if __name__ == "__main__":
+    main()

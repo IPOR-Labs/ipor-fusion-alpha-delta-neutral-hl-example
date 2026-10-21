@@ -2,7 +2,7 @@
 
 from web3 import Web3
 
-import hyperevm
+from delta_neutral_alpha import hyperevm
 from tests.anvil import AnvilForkContainer
 from tests.forked_context import ForkedWeb3Context
 

@@ -32,9 +32,9 @@ from decimal import Decimal
 import pytest
 from eth_account import Account
 
-from core_venue import NetworkConfig, require_funded
-from core_venue_hl import CoreVenueHL
-from hl_precision import normalize_px, normalize_sz
+from delta_neutral_alpha.core_venue import NetworkConfig, require_funded
+from delta_neutral_alpha.core_venue_hl import CoreVenueHL
+from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
 
 AGENT_KEY_ENV = "HL_MAINNET_AGENT_KEY"
 MASTER_ADDRESS_ENV = "HL_MAINNET_MASTER_ADDRESS"

@@ -20,7 +20,7 @@ from ipor_fusion.core.context import Web3Context
 from ipor_fusion.core.contract import Call, ContractWrapper
 from web3 import Web3
 
-import dex
+from delta_neutral_alpha import dex
 
 ZERO_ADDRESS = Web3.to_checksum_address("0x" + "00" * 20)
 

@@ -1,16 +1,16 @@
 """Operator commands for the mainnet vault: provision it, verify it, deposit,
 withdraw, and show where the strategy stands.
 
-    uv run python3 vault_admin.py provision [--name ...] [--symbol ...]
-    uv run python3 vault_admin.py verify --vault 0x... --price-manager 0x...
-    uv run python3 vault_admin.py deposit --vault 0x... --price-manager 0x... --usdc 87
-    uv run python3 vault_admin.py request-withdraw --vault 0x... --price-manager 0x... \
+    uv run vault-admin provision [--name ...] [--symbol ...]
+    uv run vault-admin verify --vault 0x... --price-manager 0x...
+    uv run vault-admin deposit --vault 0x... --price-manager 0x... --usdc 87
+    uv run vault-admin request-withdraw --vault 0x... --price-manager 0x... \
         --shares 10
-    uv run python3 vault_admin.py release --vault 0x... --price-manager 0x... \
+    uv run vault-admin release --vault 0x... --price-manager 0x... \
         [--drop-released]
-    uv run python3 vault_admin.py redeem --vault 0x... --price-manager 0x...
-    uv run python3 vault_admin.py big-blocks-off
-    uv run python3 vault_admin.py status [--since 2026-09-29T13:00] [--json]
+    uv run vault-admin redeem --vault 0x... --price-manager 0x...
+    uv run vault-admin big-blocks-off
+    uv run vault-admin status [--since 2026-09-29T13:00] [--json]
 
 Mainnet only: every command refuses to run unless `PROVIDER_URL` is HyperEVM
 mainnet (see `refuse_unless_mainnet`). The fork is provisioned by the test
@@ -59,26 +59,26 @@ from web3.constants import ADDRESS_ZERO
 from web3.exceptions import TimeExhausted
 from web3.types import RPCEndpoint, Timestamp
 
-import hyperevm
-from alpha_bot import (
+from delta_neutral_alpha import hyperevm
+from delta_neutral_alpha.alpha_bot import (
     SPOT_SHARE,
     SpotLegProtocol,
     format_btc,
     spot_leg_from_config,
     target_ubtc,
 )
-from config import (
+from delta_neutral_alpha.config import (
     AppConfig,
     ConfigError,
     is_local_rpc,
     load_config,
     read_secret,
 )
-from core_venue import FundingEntry
-from core_venue_hl import CoreVenueHL
-from logging_config import units_to_str, usd_to_str
-from perp_leg import PerpLeg
-from provisioning import (
+from delta_neutral_alpha.core_venue import FundingEntry
+from delta_neutral_alpha.core_venue_hl import CoreVenueHL
+from delta_neutral_alpha.logging_config import units_to_str, usd_to_str
+from delta_neutral_alpha.perp_leg import PerpLeg
+from delta_neutral_alpha.provisioning import (
     ERC20_MARKET,
     PriceSources,
     VaultStack,
@@ -289,7 +289,7 @@ def _clear_big_blocks(
             _warn(
                 f"big-block flag left ON: a transaction from the key may still "
                 f"be in flight ({type(exc).__name__}: {scrub_urls(str(exc))}), "
-                f"and it fits only a big block. Run `vault_admin.py "
+                f"and it fits only a big block. Run `vault-admin "
                 f"big-blocks-off` once it has landed, before starting the bot"
             )
             return
@@ -300,7 +300,7 @@ def _clear_big_blocks(
     except Exception as exc:
         _warn(
             f"big-block flag not cleared ({type(exc).__name__}: "
-            f"{scrub_urls(str(exc))}); run `vault_admin.py big-blocks-off` "
+            f"{scrub_urls(str(exc))}); run `vault-admin big-blocks-off` "
             f"before starting the bot"
         )
 
@@ -1530,6 +1530,12 @@ def _node_identity(provider_url: str) -> tuple[int, str]:
     return web3.eth.chain_id, web3.client_version
 
 
-if __name__ == "__main__":
+def run() -> int:
+    """The `vault-admin` console script: `main` on this process's argv and
+    environment, `.env` loaded first."""
     load_dotenv()
-    sys.exit(main(sys.argv[1:], os.environ))
+    return main(sys.argv[1:], os.environ)
+
+
+if __name__ == "__main__":
+    sys.exit(run())

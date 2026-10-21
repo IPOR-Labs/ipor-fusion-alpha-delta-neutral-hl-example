@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pytest
 
-from hl_precision import lot_step, normalize_px, normalize_sz
+from delta_neutral_alpha.hl_precision import lot_step, normalize_px, normalize_sz
 
 # BTC's real metadata value, the asset we actually trade.
 BTC_SZ_DECIMALS = 5

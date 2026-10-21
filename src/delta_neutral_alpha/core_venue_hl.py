@@ -30,7 +30,7 @@ from hyperliquid.info import Info
 from hyperliquid.utils.error import ClientError, ServerError
 from hyperliquid.utils.signing import OrderType
 
-from core_venue import (
+from delta_neutral_alpha.core_venue import (
     CoreVenueError,
     CoreVenueUncertainError,
     Fill,
@@ -40,7 +40,7 @@ from core_venue import (
     require_plain_int,
     require_positive,
 )
-from hl_precision import normalize_px, normalize_sz, to_decimal
+from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz, to_decimal
 
 
 # The venue's wording for an IOC that found nothing to cross. Benign and

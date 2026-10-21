@@ -16,14 +16,14 @@ import pytest
 import requests
 from hyperliquid.utils.error import ClientError, ServerError
 
-from core_venue import (
+from delta_neutral_alpha.core_venue import (
     CoreVenue,
     CoreVenueError,
     CoreVenueUncertainError,
     Fill,
     require_funded,
 )
-from core_venue_hl import FUNDING_PAGE_SIZE, CoreVenueHL
+from delta_neutral_alpha.core_venue_hl import FUNDING_PAGE_SIZE, CoreVenueHL
 from tests.core_stubs import funding_entry
 
 BTC_SZ_DECIMALS = 5

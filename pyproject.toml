@@ -16,6 +16,14 @@ dependencies = [
     "web3>=7.16.0",
 ]
 
+[project.scripts]
+alpha-bot = "delta_neutral_alpha.main:main"
+vault-admin = "delta_neutral_alpha.vault_admin:run"
+
+[build-system]
+requires = ["uv_build>=0.12,<0.13"]
+build-backend = "uv_build"
+
 [dependency-groups]
 dev = [
     "pyright>=1.1.411",
@@ -29,12 +37,15 @@ dev = [
 ]
 
 [tool.uv]
-package = false
 # hyperliquid-python-sdk pins eth-utils<6, ipor-fusion pins >=6, so the two are
 # nominally unsatisfiable. The conflict is nominal only: the Hyperliquid SDK
 # imports `keccak` and `to_hex` and nothing else from eth-utils, both unchanged
 # across the 5->6 boundary. Drop this once the upstream pin is relaxed.
 override-dependencies = ["eth-utils>=6.0.0,<7"]
+
+[tool.uv.build-backend]
+# The import name differs from the distribution name.
+module-name = "delta_neutral_alpha"
 
 [tool.pytest.ini_options]
 markers = [

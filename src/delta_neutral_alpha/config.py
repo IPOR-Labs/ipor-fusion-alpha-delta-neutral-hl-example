@@ -30,12 +30,12 @@ from urllib.parse import urlparse
 from eth_typing import ChecksumAddress
 from web3 import Web3
 
-import dex
-import hyperevm
-import logging_config
-from core_venue import NetworkConfig
-from perp_leg import PerpLegConfig
-from spot_leg import SpotLegConfig
+from delta_neutral_alpha import dex
+from delta_neutral_alpha import hyperevm
+from delta_neutral_alpha import logging_config
+from delta_neutral_alpha.core_venue import NetworkConfig
+from delta_neutral_alpha.perp_leg import PerpLegConfig
+from delta_neutral_alpha.spot_leg import SpotLegConfig
 
 # The coin is not configurable: changing it means changing the spot token, the
 # route and the feeds too, so an env var would only let the two halves of the

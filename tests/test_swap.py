@@ -11,9 +11,9 @@ from ipor_fusion import (
     Web3Context,
 )
 
-import hyperevm
-from dex import read_executor
-from spot_leg import DEADLINE_BUFFER_SECONDS
+from delta_neutral_alpha import hyperevm
+from delta_neutral_alpha.dex import read_executor
+from delta_neutral_alpha.spot_leg import DEADLINE_BUFFER_SECONDS
 from tests import univ3
 from tests.conftest import (
     INCREASE_PATH,

@@ -48,8 +48,8 @@ from ipor_fusion.readers.oracle_mapping import OracleMappingReader
 from ipor_fusion.types import MarketId, Period
 from web3.types import TxReceipt
 
-import hyperevm
-from logging_config import URLLIB3_URL_PATH
+from delta_neutral_alpha import hyperevm
+from delta_neutral_alpha.logging_config import URLLIB3_URL_PATH
 
 SWAPPER_MARKET = MarketId(IporFusionMarkets.UNIVERSAL_TOKEN_SWAPPER_V2)
 ERC20_MARKET = MarketId(IporFusionMarkets.ERC20_VAULT_BALANCE)

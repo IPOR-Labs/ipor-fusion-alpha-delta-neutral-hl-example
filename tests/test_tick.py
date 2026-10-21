@@ -22,8 +22,8 @@ from ipor_fusion import Amount, Web3Context
 from structlog.testing import capture_logs
 from structlog.typing import EventDict
 
-import hyperevm
-from alpha_bot import (
+from delta_neutral_alpha import hyperevm
+from delta_neutral_alpha.alpha_bot import (
     GAS_PER_BATCH,
     MIN_GAS_PRICE_WEI,
     MIN_BATCHES_OF_GAS,
@@ -34,11 +34,11 @@ from alpha_bot import (
     target_ubtc,
     tick_fields,
 )
-from config import AppConfig, load_config
-from core_venue import CoreVenueError, CoreVenueUncertainError, Fill
-from logging_config import get_logger
-from perp_leg import PerpLeg, PerpStepReport
-from spot_leg import StepReport
+from delta_neutral_alpha.config import AppConfig, load_config
+from delta_neutral_alpha.core_venue import CoreVenueError, CoreVenueUncertainError, Fill
+from delta_neutral_alpha.logging_config import get_logger
+from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
+from delta_neutral_alpha.spot_leg import StepReport
 from tests.core_stubs import MASTER_ADDRESS, StubVenue, short_position
 from tests.test_config import env
 

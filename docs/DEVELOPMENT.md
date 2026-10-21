@@ -3,6 +3,12 @@
 How to change and extend the alpha bot. To set it up and run it, read
 [SETUP.md](SETUP.md) first.
 
+The code is the package `delta_neutral_alpha`, in
+`src/delta_neutral_alpha/`; the file names below are relative to it. The
+tests (`tests/`) import the installed package (`uv sync` installs it,
+editable). The two commands are `[project.scripts]` in `pyproject.toml`:
+`alpha-bot` calls `main.main`, `vault-admin` calls `vault_admin.run`.
+
 ## Contents
 
 - [Checks](#checks) – formatter, linter, type checker. Before every commit.
@@ -54,7 +60,7 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   a large holder by impersonation. No mainnet funds or keys involved.
 - The sandbox vault is set up by `provisioning.provision` (`clone_vault`,
   then `configure_vault`: roles, fuses, substrates, dependency graph, price
-  sources), the same code `vault_admin.py provision` runs on mainnet. The
+  sources), the same code `vault-admin provision` runs on mainnet. The
   tests check the gas of each of its transactions against mainnet's block
   limits: only the clone may need a big block.
 - `tests/test_vault_admin.py`: the mainnet refusals (one of them against
@@ -140,7 +146,7 @@ changing the strategy. What a tick does, step by step, is in
 - `AlphaBot.tick` returns a `TickReport`; `do_fusion` logs it as one `tick`
   event, its fields from `tick_fields` (a pure function: tests check them
   without a chain).
-- `vault_admin.py status` shares the tick's wiring: `spot_leg_from_config`
+- `vault-admin status` shares the tick's wiring: `spot_leg_from_config`
   builds the spot leg for both. `read_status` makes the tick's reads in the
   tick's order; a change to what the tick reads belongs in both.
 - Spot target: `target_ubtc`, `SPOT_SHARE` of idle USDC plus the spot's

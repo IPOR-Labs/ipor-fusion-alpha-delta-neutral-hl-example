@@ -3,8 +3,8 @@
 from ipor_fusion import Web3Context
 from web3.constants import ADDRESS_ZERO
 
-import hyperevm
-from provisioning import VaultStack, verify
+from delta_neutral_alpha import hyperevm
+from delta_neutral_alpha.provisioning import VaultStack, verify
 from tests import price_feed
 from tests.conftest import (
     BIG_BLOCK_GAS_CEILING,
@@ -84,7 +84,7 @@ def test_deposit(funded_sandbox: Sandbox):
 def test_vault_stack_reads_back_from_two_addresses(
     alpha_ctx: Web3Context, sandbox: Sandbox
 ):
-    # What `vault_admin.py verify` builds, long after the clone receipt is gone.
+    # What `vault-admin verify` builds, long after the clone receipt is gone.
     read = VaultStack.read(
         alpha_ctx, sandbox.instance.plasma_vault, sandbox.instance.price_manager
     )
