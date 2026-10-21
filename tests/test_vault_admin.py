@@ -1212,6 +1212,14 @@ def test_status_takes_json_or_no_json(argv: list[str], flag: bool | None):
     assert _parser().parse_args(["status", *argv]).json is flag
 
 
+def test_usage_names_the_command_not_the_file(monkeypatch: pytest.MonkeyPatch):
+    # As `python3 -m delta_neutral_alpha.vault_admin` sets it.
+    monkeypatch.setattr(
+        "sys.argv", ["/checkout/src/delta_neutral_alpha/vault_admin.py"]
+    )
+    assert _parser().format_usage().startswith("usage: vault-admin ")
+
+
 def test_status_reads_what_the_tick_reads():
     """Same stubs through `read_status` and `AlphaBot.tick`: the numbers the
     command prints are the ones the bot acts on."""

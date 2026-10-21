@@ -1434,8 +1434,9 @@ def _address(raw: str) -> ChecksumAddress:
 
 def _parser() -> argparse.ArgumentParser:
     """One subcommand per `cmd_*`, each dispatched through `run`."""
+    # Not argv[0]: under `python3 -m` that is the module's file name.
     parser = argparse.ArgumentParser(
-        description="Operator commands for the mainnet vault."
+        prog="vault-admin", description="Operator commands for the mainnet vault."
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
