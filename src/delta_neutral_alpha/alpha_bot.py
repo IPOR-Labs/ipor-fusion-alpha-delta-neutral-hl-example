@@ -231,9 +231,9 @@ def spot_leg_from_config(ctx: Web3Context, config: AppConfig) -> SpotLeg:
     The price oracle is read off the vault rather than configured: pointing
     the strategy at a different oracle than the one the vault prices its
     NAV with is a mistake no validation would catch."""
-    vault = PlasmaVault(ctx, config.plasma_vault)
+    vault = PlasmaVault(config.plasma_vault)
     price_manager = PriceOracleMiddlewareManager(
-        ctx, vault.get_price_oracle_middleware_address().call()
+        vault.get_price_oracle_middleware_address().call(ctx)
     )
     return SpotLeg(
         vault=vault,

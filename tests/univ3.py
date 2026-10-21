@@ -16,8 +16,8 @@ from __future__ import annotations
 from fractions import Fraction
 
 from eth_typing import ChecksumAddress
-from ipor_fusion.core.context import Web3Context
-from ipor_fusion.core.contract import Call, ContractWrapper
+from ipor_fusion import Call, Web3Context
+from ipor_fusion.core.contract import ContractWrapper
 from web3 import Web3
 
 from delta_neutral_alpha import dex
@@ -76,14 +76,13 @@ class UniswapV3Router(ContractWrapper):
         # `Call`-returning signature the test relies on for `.calldata`. Built
         # directly rather than via `_write` on purpose -- `_write` would
         # re-encode from a signature and duplicate dex's builder. This borrows
-        # the SDK-internal `Call(to, data, ctx)` shape, so an SDK refactor of it
-        # breaks here loudly at test time.
+        # the `Call(to, data)` shape, so an SDK refactor of it breaks here
+        # loudly at test time.
         return Call(
             to=self._address,
             data=dex.exact_input_calldata(
                 path, recipient, deadline, amount_in, amount_out_minimum
             ),
-            ctx=self._ctx,
         )
 
 
@@ -103,14 +102,14 @@ def spot_price(
     price ignores depth, so it values holdings but must NOT be used as a quote
     when sizing a trade.
     """
-    pool_address = UniswapV3Factory(ctx, factory).get_pool(base, quote, fee).call()
+    pool_address = UniswapV3Factory(factory).get_pool(base, quote, fee).call(ctx)
     if pool_address == ZERO_ADDRESS:
         raise LookupError(f"no pool for {base}/{quote} at fee {fee} on {factory}")
 
-    pool = UniswapV3Pool(ctx, pool_address)
-    sqrt_price = pool.sqrt_price_x96().call()
+    pool = UniswapV3Pool(pool_address)
+    sqrt_price = pool.sqrt_price_x96().call(ctx)
     # sqrtPriceX96^2 / 2^192 = token1 raw units per one token0 raw unit
     raw = Fraction(sqrt_price * sqrt_price, 1 << 192)
-    if pool.token0().call() != base:
+    if pool.token0().call(ctx) != base:
         raw = 1 / raw
     return raw * Fraction(10**base_decimals, 10**quote_decimals)

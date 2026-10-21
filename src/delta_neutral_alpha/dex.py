@@ -8,8 +8,8 @@ from __future__ import annotations
 from eth_abi.abi import encode
 from eth_typing import ChecksumAddress
 from eth_utils.abi import function_signature_to_4byte_selector
-from ipor_fusion.core.context import Web3Context
-from ipor_fusion.core.contract import Call, ContractWrapper
+from ipor_fusion import Call, Web3Context
+from ipor_fusion.core.contract import ContractWrapper
 from web3 import Web3
 
 _EXACT_INPUT_SIGNATURE = "exactInput((bytes,address,uint256,uint256,uint256))"
@@ -77,4 +77,4 @@ class _UniversalTokenSwapperFuseView(ContractWrapper):
 def read_executor(ctx: Web3Context, fuse: ChecksumAddress) -> ChecksumAddress:
     """The swap's `recipient` must be this address, which then sweeps
     proceeds back to the vault."""
-    return _UniversalTokenSwapperFuseView(ctx, fuse).executor().call()
+    return _UniversalTokenSwapperFuseView(fuse).executor().call(ctx)

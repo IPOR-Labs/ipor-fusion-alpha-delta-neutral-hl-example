@@ -819,18 +819,21 @@ wheels = [
 
 [[package]]
 name = "ipor-fusion"
-version = "3.16.0"
+version = "4.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "certifi" },
     { name = "eth-abi" },
+    { name = "eth-account" },
     { name = "eth-typing" },
     { name = "eth-utils" },
     { name = "hexbytes" },
+    { name = "requests" },
     { name = "web3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4a/f9/bdf7d6117062eb877ad39ccd471289db8e94fff2ff67e956564e51a0fdba/ipor_fusion-3.16.0.tar.gz", hash = "sha256:04c5b2cd41bed9f1664b1acf0643ca57e077b7b44f0d3d06363fbd0cea6f894c", size = 933587, upload-time = "2026-10-14T17:32:29.848Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/71/d7/0984a7fa396024eff5585dae65cebfb448202586a87d79372f0db1d6a350/ipor_fusion-4.0.0.tar.gz", hash = "sha256:8c156b24eaccb9df4d6c516fa81bb8c73fa96fa7f832eb0535adf5bb3675f9a8", size = 1155409, upload-time = "2026-10-23T11:35:18.176Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/62/ec/e57312f518dcaa7df5670c4f95e1713a289a8f1fe0a839ebf1d1bfcf22e8/ipor_fusion-3.16.0-py3-none-any.whl", hash = "sha256:03852d5bea12736a8e111f77586fda8acca28d49d5e4e0726a3d10ddb50cc6e3", size = 362537, upload-time = "2026-10-14T17:32:28.225Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/f5/382f731d8b98324e0a784308d0720eb1889b042b993d28b1def89b3c5652/ipor_fusion-4.0.0-py3-none-any.whl", hash = "sha256:124f510f9d597056fd63b68d036db8219cfac3eb2404fb0265631b97d8a6aa9a", size = 498958, upload-time = "2026-10-23T11:35:16.849Z" },
 ]
 
 [[package]]
@@ -862,7 +865,7 @@ requires-dist = [
     { name = "eth-account", specifier = ">=0.13.7" },
     { name = "eth-typing", specifier = ">=5.2.1" },
     { name = "hyperliquid-python-sdk", specifier = ">=0.24.0" },
-    { name = "ipor-fusion", specifier = ">=3.16.0" },
+    { name = "ipor-fusion", specifier = ">=4.0.0" },
     { name = "python-dotenv", specifier = ">=1.1.0" },
     { name = "schedule", specifier = ">=1.2.2" },
     { name = "structlog", specifier = ">=26.1.0" },

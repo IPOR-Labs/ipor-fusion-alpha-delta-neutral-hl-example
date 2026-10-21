@@ -15,8 +15,7 @@ those breaks here first.
 from __future__ import annotations
 
 from eth_typing import ChecksumAddress
-from ipor_fusion.core.context import Web3Context
-from ipor_fusion.types import ChainId
+from ipor_fusion import ChainId, Web3Context
 from web3 import Web3
 from web3.types import TxReceipt
 

@@ -351,13 +351,24 @@ A local [ipor-fusion.py](https://github.com/IPOR-Labs/ipor-fusion.py)
 checkout. When the bot needs SDK features not on PyPI yet.
 
 - Missing SDK features go into the SDK, never into this repo.
-- Install the checkout over the released SDK:
+- Code that needs them pins the SDK in `pyproject.toml`, then `uv lock`:
+  - merged to the SDK's `main`: the dev build of that commit, pinned
+    exactly (`ipor-fusion==<next>.devN`). A push to `main` with a `fix`,
+    `feat` or breaking commit since the last tag publishes one to PyPI, N
+    being the commits since that tag (`git rev-list --count <tag>..<commit>`
+    in the SDK). uv skips a pre-release unless it is pinned exactly.
+  - not merged yet: a pushed commit, through `[tool.uv.sources]`
+    (`ipor-fusion = { git = ..., rev = ... }`); a git source cannot be
+    installed from PyPI by anyone else, so it never reaches `main` here.
+
+  Back to a plain version requirement once a release carries the commit.
+- Install the checkout over the pinned SDK:
 
   ```bash
   uv sync
   uv pip install --editable ../ipor-fusion.py
   ```
 
-- Every `uv sync` reverts to the released SDK, including the one a plain
+- Every `uv sync` reverts to the pinned SDK, including the one a plain
   `uv run` does. While the checkout is installed, use `uv run --no-sync`, or
   reinstall after each sync.

@@ -39,7 +39,9 @@ Software and dependencies. For a new checkout.
   `.venv/bin` on `PATH` in this directory (`.envrc`), for editors and tools
   that do not go through `uv run`.
 - IPOR Fusion SDK (`ipor-fusion`): up to date; the minimum is in
-  `pyproject.toml`.
+  `pyproject.toml`. While the alpha bot needs SDK changes that no release
+  carries yet, it pins an exact dev build there instead (a pre-release on
+  PyPI, `<version>.devN`), and `uv sync` installs that build.
 
 ## Configuration
 

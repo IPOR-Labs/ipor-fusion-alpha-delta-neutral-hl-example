@@ -46,7 +46,7 @@ def test_verify_passes_on_the_sandbox(alpha_ctx: Web3Context, sandbox: Sandbox):
 def test_verify_names_a_missing_price_source(
     alpha_ctx: Web3Context, sandbox: Sandbox, restore_chain: None
 ):
-    sandbox.price_manager.remove_assets_price_sources([hyperevm.UBTC]).send()
+    sandbox.price_manager.remove_assets_price_sources([hyperevm.UBTC]).send(alpha_ctx)
     problems = verify(
         alpha_ctx, VaultStack.from_instance(sandbox.instance), SANDBOX_PRICE_SOURCES
     )
@@ -56,15 +56,15 @@ def test_verify_names_a_missing_price_source(
     )
 
 
-def test_usdc_priced_at_one_dollar(sandbox: Sandbox):
-    price = sandbox.price_manager.get_asset_price(hyperevm.USDC).call()
+def test_usdc_priced_at_one_dollar(alpha_ctx: Web3Context, sandbox: Sandbox):
+    price = sandbox.price_manager.get_asset_price(hyperevm.USDC).call(alpha_ctx)
     # The manager normalizes every feed to WAD, whatever the feed's decimals.
     assert price.decimals == 18
     assert price.amount == WAD
 
 
-def test_ubtc_priced_from_the_stub_feed(sandbox: Sandbox):
-    price = sandbox.price_manager.get_asset_price(hyperevm.UBTC).call()
+def test_ubtc_priced_from_the_stub_feed(alpha_ctx: Web3Context, sandbox: Sandbox):
+    price = sandbox.price_manager.get_asset_price(hyperevm.UBTC).call(alpha_ctx)
     assert price.decimals == 18
     assert price.amount == sandbox.ubtc_feed_answer * 10 ** (
         18 - price_feed.FEED_DECIMALS
@@ -74,11 +74,11 @@ def test_ubtc_priced_from_the_stub_feed(sandbox: Sandbox):
     assert 10_000 * WAD < price.amount < 1_000_000 * WAD
 
 
-def test_deposit(funded_sandbox: Sandbox):
+def test_deposit(alpha_ctx: Web3Context, funded_sandbox: Sandbox):
     vault_address = funded_sandbox.instance.plasma_vault
-    assert funded_sandbox.usdc.balance_of(vault_address).call() == DEPOSIT_USDC
-    assert funded_sandbox.vault.total_assets().call() == DEPOSIT_USDC
-    assert funded_sandbox.vault.balance_of(TEST_WALLET).call() > 0
+    assert funded_sandbox.usdc.balance_of(vault_address).call(alpha_ctx) == DEPOSIT_USDC
+    assert funded_sandbox.vault.total_assets().call(alpha_ctx) == DEPOSIT_USDC
+    assert funded_sandbox.vault.balance_of(TEST_WALLET).call(alpha_ctx) > 0
 
 
 def test_vault_stack_reads_back_from_two_addresses(

@@ -28,6 +28,7 @@ from typing import Mapping
 from urllib.parse import urlparse
 
 from eth_typing import ChecksumAddress
+from ipor_fusion import PlasmaVaultAddress
 from web3 import Web3
 
 from delta_neutral_alpha import dex
@@ -94,7 +95,7 @@ class AppConfig:
     """Everything the tick loop needs that is not a secret."""
 
     provider_url: str
-    plasma_vault: ChecksumAddress
+    plasma_vault: PlasmaVaultAddress
     core_network: NetworkConfig
     tick_seconds: int
     max_step_usd: Decimal
@@ -318,7 +319,7 @@ def load_config(env: Mapping[str, str]) -> AppConfig:
         )
     return AppConfig(
         provider_url=env["PROVIDER_URL"],
-        plasma_vault=_parse_address(env, "PLASMA_VAULT_ADDRESS"),
+        plasma_vault=PlasmaVaultAddress(_parse_address(env, "PLASMA_VAULT_ADDRESS")),
         core_network=_parse_core_network(env),
         tick_seconds=_parse_int(env, "SCHEDULE_INTERVAL_SECONDS", DEFAULT_TICK_SECONDS),
         max_step_usd=_parse_decimal(env, "MAX_STEP_USD", DEFAULT_MAX_STEP_USD),

@@ -6,16 +6,16 @@ from pathlib import Path
 
 import pytest
 from ipor_fusion import (
-    AccessManager,
     ERC20,
+    AccessManager,
+    Amount,
+    FusionInstance,
     PlasmaVault,
     PriceOracleMiddlewareManager,
     UniversalTokenSwapperAbi,
     UniversalTokenSwapperFuse,
+    Web3Context,
 )
-from ipor_fusion.core.context import Web3Context
-from ipor_fusion.core.fusion_factory import FusionInstance
-from ipor_fusion.types import Amount
 from web3.exceptions import ContractLogicError
 
 from delta_neutral_alpha import hyperevm
@@ -189,25 +189,27 @@ def sandbox(anvil: AnvilForkContainer, alpha_ctx: Web3Context) -> Sandbox:
 
     return Sandbox(
         instance=instance,
-        vault=PlasmaVault(alpha_ctx, instance.plasma_vault),
-        access_manager=AccessManager(alpha_ctx, instance.access_manager),
-        price_manager=PriceOracleMiddlewareManager(alpha_ctx, instance.price_manager),
-        usdc=ERC20(alpha_ctx, hyperevm.USDC),
-        ubtc=ERC20(alpha_ctx, hyperevm.UBTC),
+        vault=PlasmaVault(instance.plasma_vault),
+        access_manager=AccessManager(instance.access_manager),
+        price_manager=PriceOracleMiddlewareManager(instance.price_manager),
+        usdc=ERC20(hyperevm.USDC),
+        ubtc=ERC20(hyperevm.UBTC),
         ubtc_feed_answer=ubtc_feed_answer,
         provisioning_gas=provisioned.gas_used,
     )
 
 
 @pytest.fixture(scope="session")
-def funded_sandbox(anvil: AnvilForkContainer, sandbox: Sandbox) -> Sandbox:
+def funded_sandbox(
+    anvil: AnvilForkContainer, alpha_ctx: Web3Context, sandbox: Sandbox
+) -> Sandbox:
     """The sandbox with USDC deposited: whale -> test wallet -> vault."""
     anvil.set_balance(WHALE, 10**19)  # gas for the impersonated whale
     whale_ctx = ForkedWeb3Context.from_url(url=anvil.http_url, impersonate=WHALE)
-    ERC20(whale_ctx, hyperevm.USDC).transfer(TEST_WALLET, DEPOSIT_USDC).send()
+    ERC20(hyperevm.USDC).transfer(TEST_WALLET, DEPOSIT_USDC).send(whale_ctx)
 
-    sandbox.usdc.approve(sandbox.instance.plasma_vault, DEPOSIT_USDC).send()
-    sandbox.vault.deposit(DEPOSIT_USDC, TEST_WALLET).send()
+    sandbox.usdc.approve(sandbox.instance.plasma_vault, DEPOSIT_USDC).send(alpha_ctx)
+    sandbox.vault.deposit(DEPOSIT_USDC, TEST_WALLET).send(alpha_ctx)
     return sandbox
 
 
@@ -249,7 +251,7 @@ def warm_swap_route(alpha_ctx: Web3Context, funded_sandbox: Sandbox) -> None:
         min_amount_out=Amount(0),
     )
     try:
-        funded_sandbox.vault.execute([action]).estimate_gas()
+        funded_sandbox.vault.execute([action]).estimate_gas(alpha_ctx)
     except ContractLogicError as e:
         warnings.warn(f"swap route not warmed, the estimate reverted: {e}")
 

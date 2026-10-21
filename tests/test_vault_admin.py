@@ -419,7 +419,7 @@ def deposit_args(
 
 
 def allowance_to(alpha_ctx: Web3Context, spender: ChecksumAddress) -> int:
-    return ERC20(alpha_ctx, hyperevm.USDC).allowance(TEST_WALLET, spender).call()
+    return ERC20(hyperevm.USDC).allowance(TEST_WALLET, spender).call(alpha_ctx)
 
 
 def test_deposit_refuses_an_address_that_is_not_a_vault(
@@ -461,7 +461,7 @@ def test_deposit_refuses_more_than_the_signer_holds(
 def fund_test_wallet(anvil: AnvilForkContainer, usdc_units: int) -> None:
     anvil.set_balance(WHALE, 10**19)  # gas for the impersonated whale
     whale_ctx = ForkedWeb3Context.from_url(url=anvil.http_url, impersonate=WHALE)
-    ERC20(whale_ctx, hyperevm.USDC).transfer(TEST_WALLET, Amount(usdc_units)).send()
+    ERC20(hyperevm.USDC).transfer(TEST_WALLET, Amount(usdc_units)).send(whale_ctx)
 
 
 @pytest.mark.usefixtures("restore_chain")  # the whale's USDC and the feed
@@ -520,7 +520,7 @@ def test_a_price_manager_without_a_ubtc_source_is_refused(
 ):
     """The zero source falls back to the global middleware, whose source the
     age read does not resolve: said so, not reported as a broken feed."""
-    sandbox.price_manager.remove_assets_price_sources([hyperevm.UBTC]).send()
+    sandbox.price_manager.remove_assets_price_sources([hyperevm.UBTC]).send(alpha_ctx)
     with pytest.raises(ConfigError, match="names no UBTC price source"):
         read_ubtc_price_age(alpha_ctx, sandbox.instance.price_manager)
 
@@ -539,13 +539,13 @@ def test_deposit_deposits(
     monkeypatch.setattr("builtins.input", lambda prompt: "yes")
     fund_test_wallet(anvil, 10**6)
     vault = sandbox.instance.plasma_vault
-    shares_before = sandbox.vault.balance_of(TEST_WALLET).call()
-    usdc_before = sandbox.usdc.balance_of(TEST_WALLET).call()
+    shares_before = sandbox.vault.balance_of(TEST_WALLET).call(alpha_ctx)
+    usdc_before = sandbox.usdc.balance_of(TEST_WALLET).call(alpha_ctx)
     head = alpha_ctx.web3.eth.block_number
     args = deposit_args(vault, sandbox.instance.price_manager)
     assert cmd_deposit(args, alpha_ctx, env(PLASMA_VAULT_ADDRESS=vault)) == 0
-    assert sandbox.usdc.balance_of(TEST_WALLET).call() == usdc_before - 10**6
-    assert sandbox.vault.balance_of(TEST_WALLET).call() > shares_before
+    assert sandbox.usdc.balance_of(TEST_WALLET).call(alpha_ctx) == usdc_before - 10**6
+    assert sandbox.vault.balance_of(TEST_WALLET).call(alpha_ctx) > shares_before
     # anvil mines each transaction in a block of its own.
     blocks = [
         alpha_ctx.web3.eth.get_block(number)
@@ -1053,7 +1053,7 @@ def test_a_release_short_of_the_request_is_not_redeemable():
 class NoWithdrawManager:
     """A `PlasmaVault` as the SDK reads a vault without a WithdrawManager."""
 
-    def withdraw_manager_address(self) -> None:
+    def read_withdraw_manager_address(self, ctx: Web3Context) -> None:
         return None
 
 
@@ -1066,7 +1066,9 @@ def test_the_vault_s_withdraw_manager_is_read(alpha_ctx: Web3Context, sandbox: S
     manager = withdraw_manager(alpha_ctx, sandbox.vault)
     assert manager is not None
     assert manager.address == sandbox.instance.withdraw_manager
-    read = read_withdrawal(VaultWithdrawReads(sandbox.vault, manager), TEST_WALLET)
+    read = read_withdrawal(
+        VaultWithdrawReads(alpha_ctx, sandbox.vault, manager), TEST_WALLET
+    )
     assert read == NO_REQUEST
 
 
@@ -1086,7 +1088,7 @@ def test_status_reads_the_vault_s_totals():
 
 @pytest.mark.usefixtures("restore_chain")  # revert the swap
 def test_the_spot_market_caches_the_ubtc_alone(
-    spot_leg: SpotLeg, funded_sandbox: Sandbox
+    spot_leg: SpotLeg, funded_sandbox: Sandbox, alpha_ctx: Web3Context
 ):
     """Its substrates include USDC, the vault's own asset; counting that too
     would show the idle USDC as cache drift."""
@@ -1094,7 +1096,7 @@ def test_the_spot_market_caches_the_ubtc_alone(
     report = spot_leg.step_towards(target, max_step_usd=None)
     assert_fits_small_block(report.gas_used)
 
-    totals = read_totals(VaultTotalsReads(funded_sandbox.vault))
+    totals = read_totals(VaultTotalsReads(alpha_ctx, funded_sandbox.vault))
     held = Fraction(int(spot_leg.read_position_ubtc()), 10**hyperevm.UBTC_DECIMALS)
     spot_units = held * spot_leg.usdc_per_ubtc() * 10**hyperevm.USDC_DECIMALS
     # Right after the swap refreshed it; the fuse rounds down, at most a unit.
@@ -1110,7 +1112,9 @@ def test_the_spot_market_caches_the_ubtc_alone(
     )
     # USDC's 6 decimals plus the vault's offset of 2; a fork answering 0 fails.
     assert totals.share_decimals == 8
-    assert totals.total_supply == funded_sandbox.vault.total_supply().call() > 0
+    assert (
+        totals.total_supply == funded_sandbox.vault.total_supply().call(alpha_ctx) > 0
+    )
     exact_price = Fraction(totals.total_assets * 10**8, totals.total_supply)
     assert 0 <= exact_price - totals.share_price < 1
 
@@ -1541,12 +1545,12 @@ def test_request_release_and_redeem(
     monkeypatch.setattr(
         "builtins.input", lambda prompt: prompts.append(prompt) or "yes"
     )
-    manager = WithdrawManager(alpha_ctx, sandbox.instance.withdraw_manager)
-    if manager.get_withdraw_window().call() == 0:
-        manager.update_withdraw_window(Period(WITHDRAW_WINDOW_S)).send()
-    window = manager.get_withdraw_window().call()
-    reads = VaultWithdrawReads(sandbox.vault, manager)
-    one_share = 10 ** sandbox.vault.decimals().call()
+    manager = WithdrawManager(sandbox.instance.withdraw_manager)
+    if manager.get_withdraw_window().call(alpha_ctx) == 0:
+        manager.update_withdraw_window(Period(WITHDRAW_WINDOW_S)).send(alpha_ctx)
+    window = manager.get_withdraw_window().call(alpha_ctx)
+    reads = VaultWithdrawReads(alpha_ctx, sandbox.vault, manager)
+    one_share = 10 ** sandbox.vault.decimals().call(alpha_ctx)
     web3 = alpha_ctx.web3
 
     head = web3.eth.block_number
@@ -1570,7 +1574,7 @@ def test_request_release_and_redeem(
     with pytest.raises(ConfigError, match="is released: redeem it first"):
         cmd_request_withdraw(withdraw_args(sandbox, shares="1"), alpha_ctx, {})
 
-    usdc_before = sandbox.usdc.balance_of(TEST_WALLET).call()
+    usdc_before = sandbox.usdc.balance_of(TEST_WALLET).call(alpha_ctx)
     payout = reads.assets_of(one_share)
     head = web3.eth.block_number
     vault = sandbox.instance.plasma_vault
@@ -1583,7 +1587,7 @@ def test_request_release_and_redeem(
     )
     # Paid at redeem time, a block after `payout` was quoted: rounding or the
     # management fee accrued since costs a unit (0.999999 for 1.000000).
-    received = sandbox.usdc.balance_of(TEST_WALLET).call() - usdc_before
+    received = sandbox.usdc.balance_of(TEST_WALLET).call(alpha_ctx) - usdc_before
     assert payout - 1 <= received <= payout
     redeemed = read_withdrawal(reads, TEST_WALLET)
     assert (redeemed.request_shares, redeemed.shares_to_release) == (0, 0)

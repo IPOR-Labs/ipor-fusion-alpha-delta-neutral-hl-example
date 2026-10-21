@@ -44,6 +44,9 @@ from hyperliquid.exchange import Exchange
 from hyperliquid.utils.constants import MAINNET_API_URL
 from ipor_fusion import (
     ERC20,
+    Amount,
+    FusionInstance,
+    OracleMappingReader,
     PlasmaVault,
     PriceOracleMiddlewareManager,
     Shares,
@@ -51,9 +54,6 @@ from ipor_fusion import (
     WithdrawManager,
     WithdrawRequestInfo,
 )
-from ipor_fusion.core.fusion_factory import FusionInstance
-from ipor_fusion.readers.oracle_mapping import OracleMappingReader
-from ipor_fusion.types import Amount
 from web3 import Web3
 from web3.constants import ADDRESS_ZERO
 from web3.exceptions import TimeExhausted
@@ -404,8 +404,8 @@ def vault_reads(
 ) -> tuple[SpotLegProtocol, TotalsReads]:
     """The configured vault's spot leg and its totals, as `status` and
     `read_vault_drift` read them."""
-    vault = PlasmaVault(ctx, config.plasma_vault)
-    return spot_leg_from_config(ctx, config), VaultTotalsReads(vault)
+    vault = PlasmaVault(config.plasma_vault)
+    return spot_leg_from_config(ctx, config), VaultTotalsReads(ctx, vault)
 
 
 def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
@@ -419,8 +419,8 @@ def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
     if report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES)):
         print(f"refusing to deposit into {args.vault}", file=sys.stderr)
         return 1
-    usdc = ERC20(ctx, hyperevm.USDC)
-    held = usdc.balance_of(signer).call()
+    usdc = ERC20(hyperevm.USDC)
+    held = usdc.balance_of(signer).call(ctx)
     if held < amount:
         raise ConfigError(f"{signer} holds {held} USDC units, less than {amount}")
     usdc_amount = Decimal(int(amount)).scaleb(-hyperevm.USDC_DECIMALS)
@@ -432,11 +432,11 @@ def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
         f"Deposit {usdc_amount} USDC ({amount} units) from {signer} into {args.vault}",
     ):
         return 1
-    vault = PlasmaVault(ctx, args.vault)
-    usdc.approve(args.vault, amount).send()
-    vault.deposit(amount, signer).send()
-    print(f"shares held by {signer}: {vault.balance_of(signer).call()}")
-    print(f"vault total assets: {vault.total_assets().call()} USDC units")
+    vault = PlasmaVault(args.vault)
+    usdc.approve(args.vault, amount).send(ctx)
+    vault.deposit(amount, signer).send(ctx)
+    print(f"shares held by {signer}: {vault.balance_of(signer).call(ctx)}")
+    print(f"vault total assets: {vault.total_assets().call(ctx)} USDC units")
     return 0
 
 
@@ -472,9 +472,9 @@ def read_ubtc_price_age(ctx: Web3Context, price_manager: ChecksumAddress) -> int
     for a source whose `latestRoundData()` read fails: the SDK's read gives no
     cause, so a revert and an RPC error look the same."""
     source = (
-        PriceOracleMiddlewareManager(ctx, price_manager)
+        PriceOracleMiddlewareManager(price_manager)
         .get_source_of_asset_price(hyperevm.UBTC)
-        .call()
+        .call(ctx)
     )
     if source == ADDRESS_ZERO:
         raise ConfigError(f"{price_manager} names no UBTC price source of its own")
@@ -497,7 +497,7 @@ def withdraw_stack(
     if report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES)):
         print(f"refusing to withdraw from {args.vault}", file=sys.stderr)
         return None
-    vault = PlasmaVault(ctx, args.vault)
+    vault = PlasmaVault(args.vault)
     manager = withdraw_manager(ctx, vault)
     if manager is None:
         raise ConfigError(f"{args.vault} has no WithdrawManager")
@@ -515,15 +515,15 @@ def cmd_request_withdraw(
     if stack is None:
         return 1
     vault, manager = stack
-    decimals = vault.decimals().call()
+    decimals = vault.decimals().call(ctx)
     shares = parse_units(args.shares, "--shares", decimals)
-    held = vault.balance_of(signer).call()
+    held = vault.balance_of(signer).call(ctx)
     if held < shares:
         raise ConfigError(
             f"{signer} holds {units_to_str(held, decimals)} shares, fewer than"
             f" {args.shares}"
         )
-    current = read_withdrawal(VaultWithdrawReads(vault, manager), signer)
+    current = read_withdrawal(VaultWithdrawReads(ctx, vault, manager), signer)
     if current.can_redeem:
         # Replaced, it could never be redeemed, and its release would make
         # `release` refuse the new request.
@@ -542,8 +542,8 @@ def cmd_request_withdraw(
         f" {args.vault}{replaces}."
     ):
         return 1
-    manager.request_shares(Shares(shares)).send()
-    request = manager.request_info(signer).call()
+    manager.request_shares(Shares(shares)).send(ctx)
+    request = manager.request_info(signer).call(ctx)
     window_ends = datetime.fromtimestamp(request.end_withdraw_window_timestamp)
     print(
         f"requested: {units_to_str(request.shares, decimals)} shares, window ends"
@@ -659,8 +659,8 @@ def cmd_release(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
     if stack is None:
         return 1
     vault, manager = stack
-    withdrawals = VaultWithdrawReads(vault, manager)
-    usdc = ERC20(ctx, hyperevm.USDC)
+    withdrawals = VaultWithdrawReads(ctx, vault, manager)
+    usdc = ERC20(hyperevm.USDC)
 
     def read_releasable() -> tuple[WithdrawRequestInfo, int, int, int]:
         """The signer's request, what it pays now, the timestamp to release it
@@ -668,14 +668,14 @@ def cmd_release(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
         from `release_time`."""
         request = withdrawals.request(signer)
         payout = withdrawals.assets_of(request.shares)
-        last_release = manager.get_last_release_funds_timestamp().call()
+        last_release = manager.get_last_release_funds_timestamp().call(ctx)
         shares_to_release = withdrawals.shares_to_release()
         release_at = release_time(
             request,
             now=latest_block_timestamp(ctx),
             last_release=last_release,
             shares_to_release=shares_to_release,
-            idle_usdc=usdc.balance_of(args.vault).call(),
+            idle_usdc=usdc.balance_of(args.vault).call(ctx),
             payout_usdc=payout,
             drop_released=args.drop_released,
         )
@@ -685,7 +685,7 @@ def cmd_release(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
         return request, payout, release_at, shares_to_release if dropped else 0
 
     prompted, payout, _, dropped = read_releasable()
-    decimals = vault.decimals().call()
+    decimals = vault.decimals().call(ctx)
     shares = units_to_str(prompted.shares, decimals)
     drops = (
         f"; drops {units_to_str(dropped, decimals)} shares released for another request"
@@ -705,8 +705,8 @@ def cmd_release(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
             "the released shares it would drop changed while the prompt waited;"
             " run again"
         )
-    manager.release_funds(Timestamp(release_at), request.shares).send()
-    released = manager.get_shares_to_release().call()
+    manager.release_funds(Timestamp(release_at), request.shares).send(ctx)
+    released = manager.get_shares_to_release().call(ctx)
     print(f"released: {units_to_str(released, decimals)} shares")
     return 0
 
@@ -742,8 +742,8 @@ def cmd_redeem(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
     if stack is None:
         return 1
     vault, manager = stack
-    withdrawals = VaultWithdrawReads(vault, manager)
-    usdc = ERC20(ctx, hyperevm.USDC)
+    withdrawals = VaultWithdrawReads(ctx, vault, manager)
+    usdc = ERC20(hyperevm.USDC)
 
     def read_redeemable() -> WithdrawalStatus:
         """The signer's request, read afresh; `ConfigError` unless it can be
@@ -751,13 +751,13 @@ def cmd_redeem(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
         withdrawal = read_withdrawal(withdrawals, signer)
         refuse_unless_redeemable(
             withdrawal,
-            held_shares=vault.balance_of(signer).call(),
-            idle_usdc=usdc.balance_of(args.vault).call(),
+            held_shares=vault.balance_of(signer).call(ctx),
+            idle_usdc=usdc.balance_of(args.vault).call(ctx),
         )
         return withdrawal
 
     prompted = read_redeemable()
-    shares = units_to_str(prompted.request_shares, vault.decimals().call())
+    shares = units_to_str(prompted.request_shares, vault.decimals().call(ctx))
     if not confirm_at_cached_nav(
         ctx,
         env,
@@ -778,9 +778,11 @@ def cmd_redeem(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
             f" {usdc_str(withdrawal.request_usdc)} USDC while the prompt waited;"
             f" run again"
         )
-    usdc_ante = usdc.balance_of(signer).call()
-    vault.redeem_from_request(Shares(withdrawal.request_shares), signer, signer).send()
-    received = usdc.balance_of(signer).call() - usdc_ante
+    usdc_ante = usdc.balance_of(signer).call(ctx)
+    vault.redeem_from_request(Shares(withdrawal.request_shares), signer, signer).send(
+        ctx
+    )
+    received = usdc.balance_of(signer).call(ctx) - usdc_ante
     print(f"received: {usdc_str(received)} USDC")
     return 0
 
@@ -820,25 +822,26 @@ class TotalsReads(Protocol):
 class VaultTotalsReads:
     """The real `TotalsReads`, over the SDK's `PlasmaVault`."""
 
-    def __init__(self, vault: PlasmaVault):
+    def __init__(self, ctx: Web3Context, vault: PlasmaVault):
+        self._ctx = ctx
         self._vault = vault
 
     def total_assets(self) -> int:
-        return self._vault.total_assets().call()
+        return self._vault.total_assets().call(self._ctx)
 
     def total_supply(self) -> int:
-        return self._vault.total_supply().call()
+        return self._vault.total_supply().call(self._ctx)
 
     def share_decimals(self) -> int:
-        return self._vault.decimals().call()
+        return self._vault.decimals().call(self._ctx)
 
     def share_price(self, share_decimals: int) -> int:
         # Rounds down: at most one unit below `totalAssets / totalSupply`.
         whole_share = Shares(10**share_decimals)
-        return self._vault.convert_to_assets(whole_share).call()
+        return self._vault.convert_to_assets(whole_share).call(self._ctx)
 
     def spot_market_assets(self) -> int:
-        return self._vault.total_assets_in_market(ERC20_MARKET).call()
+        return self._vault.total_assets_in_market(ERC20_MARKET).call(self._ctx)
 
 
 @dataclass(frozen=True)
@@ -872,32 +875,33 @@ class VaultWithdrawReads:
     """The real `WithdrawReads`, over the SDK's `WithdrawManager` and the
     vault it serves."""
 
-    def __init__(self, vault: PlasmaVault, manager: WithdrawManager):
+    def __init__(self, ctx: Web3Context, vault: PlasmaVault, manager: WithdrawManager):
+        self._ctx = ctx
         self._vault = vault
         self._manager = manager
 
     def request(self, account: ChecksumAddress) -> WithdrawRequestInfo:
-        return self._manager.request_info(account).call()
+        return self._manager.request_info(account).call(self._ctx)
 
     def shares_to_release(self) -> int:
-        return self._manager.get_shares_to_release().call()
+        return self._manager.get_shares_to_release().call(self._ctx)
 
     def assets_of(self, shares: int) -> int:
-        return self._vault.convert_to_assets(Shares(shares)).call()
+        return self._vault.convert_to_assets(Shares(shares)).call(self._ctx)
 
 
 def withdraw_manager(ctx: Web3Context, vault: PlasmaVault) -> WithdrawManager | None:
     """`vault`'s WithdrawManager, `None` if it has none. The SDK reads it from
     the vault's storage, so it is the one the vault itself calls."""
-    address = vault.withdraw_manager_address()
-    return None if address is None else WithdrawManager(ctx, address)
+    address = vault.read_withdraw_manager_address(ctx)
+    return None if address is None else WithdrawManager(address)
 
 
 def withdraw_reads(ctx: Web3Context, vault: PlasmaVault) -> WithdrawReads | None:
     """`None` if the vault has no WithdrawManager: a state to show, not an
     error."""
     manager = withdraw_manager(ctx, vault)
-    return None if manager is None else VaultWithdrawReads(vault, manager)
+    return None if manager is None else VaultWithdrawReads(ctx, vault, manager)
 
 
 @dataclass(frozen=True)
@@ -1275,7 +1279,7 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
         ubtc_decimals=config.spot.ubtc_decimals,
         since_ms=args.since,
         totals=totals,
-        withdrawal=withdraw_reads(ctx, PlasmaVault(ctx, config.plasma_vault)),
+        withdrawal=withdraw_reads(ctx, PlasmaVault(config.plasma_vault)),
         depositor=_signer(ctx),
     )
     as_json = json_output(args.json)

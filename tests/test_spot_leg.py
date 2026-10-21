@@ -44,12 +44,12 @@ def test_step_increase_from_zero(
     vault_address = funded_sandbox.instance.plasma_vault
     target = _target_ubtc(alpha_ctx)
 
-    usdc_before = funded_sandbox.usdc.balance_of(vault_address).call()
-    ubtc_before = funded_sandbox.ubtc.balance_of(vault_address).call()
+    usdc_before = funded_sandbox.usdc.balance_of(vault_address).call(alpha_ctx)
+    ubtc_before = funded_sandbox.ubtc.balance_of(vault_address).call(alpha_ctx)
     assert (
         ubtc_before == 0
     )  # "from zero" -- the "full gap taken" check below assumes it
-    total_before = funded_sandbox.vault.total_assets().call()
+    total_before = funded_sandbox.vault.total_assets().call(alpha_ctx)
     # Mid read before the step, so our own impact doesn't bias the expectation.
     mid_usdc_per_ubtc = usdc_per_ubtc(alpha_ctx)
 
@@ -60,8 +60,8 @@ def test_step_increase_from_zero(
     assert report.gas_used is not None
     assert_fits_small_block(report.gas_used)
 
-    usdc_after = funded_sandbox.usdc.balance_of(vault_address).call()
-    ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call()
+    usdc_after = funded_sandbox.usdc.balance_of(vault_address).call(alpha_ctx)
+    ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call(alpha_ctx)
     assert usdc_before - usdc_after == report.amount_in
     assert ubtc_after > ubtc_before  # strict increase
 
@@ -78,7 +78,7 @@ def test_step_increase_from_zero(
         f"more than {float(MID_PRICE_BAND) * 100:.0f}% off"
     )
 
-    total_after = funded_sandbox.vault.total_assets().call()
+    total_after = funded_sandbox.vault.total_assets().call(alpha_ctx)
     # Bound relative to the swap (not totalAssets), same reasoning as
     # test_swap.py: ~0.2% of the 100k deposit, ~5x the observed drift.
     tolerance = report.amount_in * 2 // 100
@@ -126,7 +126,7 @@ def test_converges_to_target(
     assert seed_report.gas_used is not None
     assert_fits_small_block(seed_report.gas_used)
 
-    position = funded_sandbox.ubtc.balance_of(vault_address).call()
+    position = funded_sandbox.ubtc.balance_of(vault_address).call(alpha_ctx)
     assert position > 0
     position_usd = float(
         Fraction(position, 10**hyperevm.UBTC_DECIMALS) * usdc_per_ubtc(alpha_ctx)
@@ -159,7 +159,7 @@ def test_converges_to_target(
 
     # The dust floor means "converged" is "residual below min_trade_usd", not
     # necessarily an exact-zero position -- see spot_leg.py's dust checks.
-    residual = funded_sandbox.ubtc.balance_of(vault_address).call()
+    residual = funded_sandbox.ubtc.balance_of(vault_address).call(alpha_ctx)
     residual_usd = float(
         Fraction(residual, 10**hyperevm.UBTC_DECIMALS) * usdc_per_ubtc(alpha_ctx)
     )
@@ -196,7 +196,7 @@ def test_increase_converges(
 
     # Converged means the residual gap is below the dust floor, not zero:
     # increase is slippage-inexact, so it never lands on the exact target.
-    position = funded_sandbox.ubtc.balance_of(vault_address).call()
+    position = funded_sandbox.ubtc.balance_of(vault_address).call(alpha_ctx)
     residual_gap_usd = float(
         Fraction(abs(int(target) - int(position)), 10**hyperevm.UBTC_DECIMALS)
         * usdc_per_ubtc(alpha_ctx)
@@ -216,8 +216,8 @@ def test_step_decrease_price_band(
     assert seed_report.gas_used is not None
     assert_fits_small_block(seed_report.gas_used)
 
-    usdc_before = funded_sandbox.usdc.balance_of(vault_address).call()
-    ubtc_before = funded_sandbox.ubtc.balance_of(vault_address).call()
+    usdc_before = funded_sandbox.usdc.balance_of(vault_address).call(alpha_ctx)
+    ubtc_before = funded_sandbox.ubtc.balance_of(vault_address).call(alpha_ctx)
     # Mid read before the step, so our own impact doesn't bias the expectation.
     mid_usdc_per_ubtc = usdc_per_ubtc(alpha_ctx)
 
@@ -228,8 +228,8 @@ def test_step_decrease_price_band(
     assert report.gas_used is not None
     assert_fits_small_block(report.gas_used)
 
-    usdc_after = funded_sandbox.usdc.balance_of(vault_address).call()
-    ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call()
+    usdc_after = funded_sandbox.usdc.balance_of(vault_address).call(alpha_ctx)
+    ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call(alpha_ctx)
     assert ubtc_before - ubtc_after == report.amount_in
 
     # Output bound independent of the vault's registered feed -- see
@@ -248,11 +248,13 @@ def test_step_decrease_price_band(
 
 
 @pytest.mark.usefixtures("restore_chain")
-def test_usdc_available_clamps(spot_leg: SpotLeg, funded_sandbox: Sandbox):
+def test_usdc_available_clamps(
+    spot_leg: SpotLeg, funded_sandbox: Sandbox, alpha_ctx: Web3Context
+):
     vault_address = funded_sandbox.instance.plasma_vault
 
-    usdc_before = funded_sandbox.usdc.balance_of(vault_address).call()
-    ubtc_before = funded_sandbox.ubtc.balance_of(vault_address).call()
+    usdc_before = funded_sandbox.usdc.balance_of(vault_address).call(alpha_ctx)
+    ubtc_before = funded_sandbox.ubtc.balance_of(vault_address).call(alpha_ctx)
 
     # Feed price (not a fresh pool read -- test convention: assert against OUR
     # controlled feed, the same value step_towards derives amount_in from, so
@@ -275,8 +277,8 @@ def test_usdc_available_clamps(spot_leg: SpotLeg, funded_sandbox: Sandbox):
     assert_fits_small_block(report.gas_used)
     assert report.amount_in == usdc_before  # spent every USDC the vault held
 
-    usdc_after = funded_sandbox.usdc.balance_of(vault_address).call()
-    ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call()
+    usdc_after = funded_sandbox.usdc.balance_of(vault_address).call(alpha_ctx)
+    ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call(alpha_ctx)
     assert usdc_after == 0
     assert usdc_before - usdc_after == report.amount_in
     assert ubtc_after > ubtc_before
@@ -295,7 +297,9 @@ def test_usdc_available_clamps(spot_leg: SpotLeg, funded_sandbox: Sandbox):
 
 
 @pytest.mark.usefixtures("restore_chain")
-def test_no_usdc_no_trade(spot_leg: SpotLeg, funded_sandbox: Sandbox):
+def test_no_usdc_no_trade(
+    spot_leg: SpotLeg, funded_sandbox: Sandbox, alpha_ctx: Web3Context
+):
     vault_address = funded_sandbox.instance.plasma_vault
     feed_usdc_per_ubtc = Fraction(funded_sandbox.ubtc_feed_answer, price_feed.USD_ONE)
     unaffordable = Amount(
@@ -305,7 +309,7 @@ def test_no_usdc_no_trade(spot_leg: SpotLeg, funded_sandbox: Sandbox):
     # First increase spends the vault's entire USDC balance.
     drained = spot_leg.step_towards(unaffordable, max_step_usd=None)
     assert drained.clamped_by == "usdc_available"
-    assert funded_sandbox.usdc.balance_of(vault_address).call() == 0
+    assert funded_sandbox.usdc.balance_of(vault_address).call(alpha_ctx) == 0
 
     # A further increase has nothing to spend: amount_in clamps to 0 -> no trade.
     report = spot_leg.step_towards(unaffordable, max_step_usd=None)

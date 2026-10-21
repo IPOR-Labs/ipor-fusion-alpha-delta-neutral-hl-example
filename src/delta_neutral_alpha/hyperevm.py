@@ -8,17 +8,14 @@ from the environment, because an operator retyping a token address into a
 `.env` is a way to lose money that no amount of validation catches.
 """
 
+from ipor_fusion import parse_fuse_address
 from web3 import Web3
 
 # IPOR Fusion deployment (team registry, verified on-chain)
 FUSION_FACTORY = Web3.to_checksum_address("0x6bBc827F34b4e862d15215ABd4AC0E3886181665")
-SWAPPER_FUSE = Web3.to_checksum_address("0xf7B343351bDD33E9Ec09f7ad4051887281779c69")
-SWAPPER_BALANCE_FUSE = Web3.to_checksum_address(
-    "0x139dc435B3023Afb75FB1ffD1064481e68Ccba19"
-)
-ERC20_BALANCE_FUSE = Web3.to_checksum_address(
-    "0x57d317872297deC31B95d52EB1a889f0Bfe85c2F"
-)
+SWAPPER_FUSE = parse_fuse_address("0xf7B343351bDD33E9Ec09f7ad4051887281779c69")
+SWAPPER_BALANCE_FUSE = parse_fuse_address("0x139dc435B3023Afb75FB1ffD1064481e68Ccba19")
+ERC20_BALANCE_FUSE = parse_fuse_address("0x57d317872297deC31B95d52EB1a889f0Bfe85c2F")
 
 # Tokens
 USDC = Web3.to_checksum_address("0xb88339CB7199b77E23DB6E890353E22632Ba630f")

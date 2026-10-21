@@ -21,15 +21,16 @@ from typing import Literal, Protocol
 
 from eth_typing import ChecksumAddress
 from ipor_fusion import (
+    ERC20,
     Amount,
+    FuseAddress,
     PlasmaVault,
+    Price,
     PriceOracleMiddlewareManager,
     UniversalTokenSwapperAbi,
     UniversalTokenSwapperFuse,
     Web3Context,
 )
-from ipor_fusion.core.erc20 import ERC20
-from ipor_fusion.types import Price
 
 from delta_neutral_alpha import dex
 
@@ -99,7 +100,7 @@ class SpotLegConfig:
     ubtc: ChecksumAddress
     usdc_decimals: int
     ubtc_decimals: int
-    swapper_fuse: ChecksumAddress
+    swapper_fuse: FuseAddress
     router: ChecksumAddress
     # route both directions; path bytes carry the WHYPE hub + fee tiers
     increase_path: bytes  # USDC -> WHYPE -> UBTC (dex.encode_path at construction)
@@ -201,19 +202,19 @@ class SpotLeg:
         self._price_manager = price_manager
         self._guard = guard
         self._config = config
-        self._usdc = ERC20(ctx, config.usdc)
-        self._ubtc = ERC20(ctx, config.ubtc)
+        self._usdc = ERC20(config.usdc)
+        self._ubtc = ERC20(config.ubtc)
         # EXECUTOR() is immutable per fuse deployment; cache after first read.
         self._executor: ChecksumAddress | None = None
 
     def read_position_ubtc(self) -> Amount:
         """The vault's current UBTC balance -- its spot position (UBTC is held
         unlent, so the token balance IS the position)."""
-        return self._ubtc.balance_of(self._vault.address).call()
+        return self._ubtc.balance_of(self._vault.address).call(self._ctx)
 
     def read_idle_usdc(self) -> Amount:
         """The vault's undeployed USDC -- what an increase has to spend."""
-        return self._usdc.balance_of(self._vault.address).call()
+        return self._usdc.balance_of(self._vault.address).call(self._ctx)
 
     def usdc_per_ubtc(self) -> Fraction:
         """USDC per whole UBTC, from the vault's own price oracle.
@@ -222,8 +223,12 @@ class SpotLeg:
         against the same feed this leg trades on: a second oracle wired
         separately would let the target and the step disagree about the price,
         which reads as a leg that never converges."""
-        price_ubtc = self._price_manager.get_asset_price(self._config.ubtc).call()
-        price_usdc = self._price_manager.get_asset_price(self._config.usdc).call()
+        price_ubtc = self._price_manager.get_asset_price(self._config.ubtc).call(
+            self._ctx
+        )
+        price_usdc = self._price_manager.get_asset_price(self._config.usdc).call(
+            self._ctx
+        )
         ratio = _price_ratio(price_ubtc, price_usdc)
         if ratio <= 0:
             # The on-chain oracle reverts on a non-positive price, so this is
@@ -287,8 +292,12 @@ class SpotLeg:
             # exactly at target -- nothing clamped, nothing to do
             return _no_trade(target_ubtc, position, gap, clamped_by=None)
 
-        price_ubtc = self._price_manager.get_asset_price(self._config.ubtc).call()
-        price_usdc = self._price_manager.get_asset_price(self._config.usdc).call()
+        price_ubtc = self._price_manager.get_asset_price(self._config.ubtc).call(
+            self._ctx
+        )
+        price_usdc = self._price_manager.get_asset_price(self._config.usdc).call(
+            self._ctx
+        )
         # A broken/unset feed fails loud here: the on-chain oracle reverts on a
         # non-positive price rather than returning 0, so a dead feed raises
         # instead of silently collapsing gap_notional to 0 and reporting "dust".
@@ -420,9 +429,9 @@ class SpotLeg:
             ],
             min_amount_out=min_amount_out,
         )
-        # .send() raises on a reverted tx (the SDK checks receipt status), so
+        # .send(ctx) raises on a reverted tx (the SDK checks receipt status), so
         # the success-shaped report below always reflects a landed swap.
-        receipt = self._vault.execute([action]).send()
+        receipt = self._vault.execute([action]).send(self._ctx)
 
         return StepReport(
             target_ubtc=target_ubtc,

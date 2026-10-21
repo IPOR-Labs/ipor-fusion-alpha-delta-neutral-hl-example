@@ -46,7 +46,7 @@ def test_swap_usdc_to_ubtc(funded_sandbox: Sandbox, alpha_ctx: Web3Context):
     vault_address = funded_sandbox.instance.plasma_vault
 
     executor = read_executor(alpha_ctx, hyperevm.SWAPPER_FUSE)
-    router = univ3.UniswapV3Router(alpha_ctx, hyperevm.PROJECTX_ROUTER)
+    router = univ3.UniswapV3Router(hyperevm.PROJECTX_ROUTER)
     swap_calldata = router.exact_input(
         path=INCREASE_PATH,
         recipient=executor,  # the executor sweeps proceeds back to the vault
@@ -70,20 +70,20 @@ def test_swap_usdc_to_ubtc(funded_sandbox: Sandbox, alpha_ctx: Web3Context):
         min_amount_out=MIN_AMOUNT_OUT,
     )
 
-    usdc_before = funded_sandbox.usdc.balance_of(vault_address).call()
-    ubtc_before = funded_sandbox.ubtc.balance_of(vault_address).call()
-    total_before = vault.total_assets().call()
+    usdc_before = funded_sandbox.usdc.balance_of(vault_address).call(alpha_ctx)
+    ubtc_before = funded_sandbox.ubtc.balance_of(vault_address).call(alpha_ctx)
+    total_before = vault.total_assets().call(alpha_ctx)
     # Mid read before the swap, so our own impact doesn't bias the expectation.
     mid_usdc_per_ubtc = usdc_per_ubtc(alpha_ctx)
 
     # restore_chain reverts this mutation after the test, so the shared
     # session-scoped sandbox stays pristine for order-independent reuse.
-    receipt = vault.execute([action]).send()
+    receipt = vault.execute([action]).send(alpha_ctx)
 
     assert_fits_small_block(receipt["gasUsed"])
 
-    usdc_after = funded_sandbox.usdc.balance_of(vault_address).call()
-    ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call()
+    usdc_after = funded_sandbox.usdc.balance_of(vault_address).call(alpha_ctx)
+    ubtc_after = funded_sandbox.ubtc.balance_of(vault_address).call(alpha_ctx)
     assert usdc_before - usdc_after == AMOUNT_IN
 
     received = ubtc_after - ubtc_before
@@ -106,7 +106,7 @@ def test_swap_usdc_to_ubtc(funded_sandbox: Sandbox, alpha_ctx: Web3Context):
         f"more than {float(MID_PRICE_BAND) * 100:.0f}% off"
     )
 
-    total_after = vault.total_assets().call()
+    total_after = vault.total_assets().call(alpha_ctx)
     # totalAssets should barely move: a swap only costs fee + impact, which
     # scale with AMOUNT_IN (measured ~0.4% of it), not with the position -- so
     # bound relative to AMOUNT_IN, keeping the check valid if the swap size
