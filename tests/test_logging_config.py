@@ -477,6 +477,19 @@ def test_a_path_at_the_end_of_a_value_keeps_the_line_json(
     assert line["error"] == "Max retries exceeded with url: [redacted]"
 
 
+def test_a_path_before_an_escaped_quote_keeps_the_line_json(
+    read_json_logs: ReadLogs,
+) -> None:
+    # The apostrophe makes the repr end in `"`, which JSON renders `\"`: only
+    # the rendered pass sees the path, and it must stop at the backslash.
+    configure(json_logs=True)
+    logging_config.get_logger("x").error(
+        "boom", error=ConnectionError("it's url: /v2/anotherkey")
+    )
+    [line] = read_json_logs()
+    assert line["error"] == 'ConnectionError("it\'s url: [redacted]")'
+
+
 def test_a_shape_after_an_escaped_quote_is_masked(read_json_logs: ReadLogs) -> None:
     # The repr of this value has `"` around the text, which JSON renders `\"`.
     configure(json_logs=True)

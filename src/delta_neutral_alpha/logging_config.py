@@ -205,11 +205,12 @@ _MIN_SECRET_LEN = 8
 _URL_SCHEME = re.compile(r"^[a-z][a-z0-9+.\-]*://", re.IGNORECASE)
 _HEX_VALUE = re.compile(r"^(?:0[xX])?(?P<body>[0-9a-fA-F]+)$")
 
-# urllib3 quotes a URL's path alone, as `url: /v2/<key>` -- no scheme, so the
+# urllib3 writes a URL's path alone, as `url: /v2/<key>` -- no scheme, so the
 # URL shape below never sees it. Bounded, as the rendered line is redacted
-# too: no quote or bracket, so it cannot run into a JSON delimiter; the mask
+# too: the path ends at a quote or a bracket, and at a backslash or an escape
+# character as `_URL_CHAR` does (`\"` in JSON, colors on the console); the mask
 # itself is the first alternative, so a second pass leaves it alone.
-URLLIB3_URL_PATH = re.compile(rf"\burl: (?:{re.escape(MASK)}|[^\s\"'()\[\]]+)")
+URLLIB3_URL_PATH = re.compile(rf"\burl: (?:{re.escape(MASK)}|[^\s\"'()\[\]\\\x1b]+)")
 
 # Prefixed shapes: zero false positives, so they can be masked outright.
 _TOKEN_SHAPES = re.compile(
