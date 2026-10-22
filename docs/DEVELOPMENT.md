@@ -333,7 +333,8 @@ it is in [SETUP.md](SETUP.md#logs).
   - by value: the values of the variables in `secret_names` and of every
     variable whose name matches `_SENSITIVE_NAME`, read from the
     environment at the first log line (hence `load_dotenv` before any
-    logging in `main.py`); hex values in any case, with or without `0x`;
+    logging in `main.py`); hex values in any case, with or without `0x`,
+    and as `bytes` (`_bytes_needles`);
   - by form: prefixed token shapes, long opaque URL path or query
     segments, urllib3's path-only URL (`URLLIB3_URL_PATH`, shared with
     `provisioning.scrub_urls`).

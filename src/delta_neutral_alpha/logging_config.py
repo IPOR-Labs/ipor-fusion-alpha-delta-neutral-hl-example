@@ -186,7 +186,7 @@ def _redact_rendered(_logger: Any, _method: str, rendered: Any) -> str:
 # private key *and* a transaction hash, and logs quote transaction hashes
 # constantly. A private key the process holds is masked by the value layer, as
 # long as its variable is named sensitive or listed in `secret_names` -- in any
-# case and with or without its `0x`.
+# case, with or without its `0x`, and as `bytes`.
 #
 # URL-shaped secrets keep scheme and host and lose the rest.
 
@@ -312,12 +312,37 @@ def _has_nothing_to_mask(url: str) -> bool:
     )
 
 
+def _bytes_needles(hex_body: str) -> list[re.Pattern[str]]:
+    """A hex key held as `bytes`, as `LocalAccount` holds it: its repr, nested
+    in a value, escaped to any depth (JSON, a repr of a repr); and, as a field
+    of its own, what `UnicodeDecoder` makes of it (only the bytes that are
+    not UTF-8 are replaced)."""
+    if len(hex_body) % 2:
+        return []
+    raw = bytes.fromhex(hex_body)
+    needles = [re.compile(_escaped_to_any_depth(repr(raw)))]
+    decoded = raw.decode("utf-8", "replace")
+    if len(decoded) >= _MIN_SECRET_LEN:
+        needles.append(re.compile(re.escape(decoded)))
+    return needles
+
+
+def _escaped_to_any_depth(text: str) -> str:
+    """A pattern for `text` whose backslashes and quotes may each carry any
+    number of backslashes, as every level of repr or JSON adds them."""
+    return "".join(
+        r"\\+" if char == "\\" else r"\\*[\"']" if char in "'\"" else re.escape(char)
+        for char in text
+    )
+
+
 def _needles() -> list[tuple[re.Pattern[str], str]]:
     """(needle, replacement) pairs from the environment, longest value first so
     a shorter value that is a substring of a longer one cannot shadow it.
 
     A hex value matches in any case and without its `0x`: a key comes back
-    from `HexBytes.hex()` bare, and checksummed or not.
+    from `HexBytes.hex()` bare, and checksummed or not. It matches as `bytes`
+    too (see `_bytes_needles`).
 
     Read once, at the first redaction: the environment must be complete (a
     `.env` loaded) before the first log line."""
@@ -346,6 +371,8 @@ def _needles() -> list[tuple[re.Pattern[str], str]]:
                 elif hex_value:
                     needle = re.compile(re.escape(secret), re.IGNORECASE)
                     pairs[secret] = (needle, _mask_for(name))
+                    for bytes_needle in _bytes_needles(secret):
+                        pairs[bytes_needle.pattern] = (bytes_needle, _mask_for(name))
                 else:
                     pairs[value] = (re.compile(re.escape(value)), _mask_for(name))
         _cached_needles = [

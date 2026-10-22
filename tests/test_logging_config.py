@@ -379,6 +379,49 @@ def test_a_hex_key_is_masked_in_any_spelling(
     assert "[redacted:HL_AGENT_KEY]" in masked
 
 
+# A key as `LocalAccount` holds it. The quote makes its repr `b"..."`, the
+# backslash doubles under JSON, and `KEY_WORD` is what decoding keeps readable.
+KEY_WORD = "secret"
+KEY_BYTES = f"it's a \\ {KEY_WORD}".encode() + b"\xc0" * 17
+
+
+@pytest.mark.usefixtures("bare_env")
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        repr(KEY_BYTES),
+        json.dumps(repr(KEY_BYTES))[1:-1],
+        repr(repr(KEY_BYTES))[1:-1],
+        json.dumps(repr(repr(KEY_BYTES))[1:-1])[1:-1],
+        KEY_BYTES.decode("utf-8", "replace"),
+    ],
+    ids=["repr", "repr in JSON", "repr of a repr", "repr of a repr in JSON", "decoded"],
+)
+def test_a_hex_key_is_masked_as_bytes(
+    monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    monkeypatch.setenv("HL_AGENT_KEY", KEY_BYTES.hex())
+    configure(json_logs=True)
+    assert redact(f"key {spelling}") == "key [redacted:HL_AGENT_KEY]"
+
+
+def test_a_key_as_bytes_is_masked_in_the_line(
+    read_json_logs: ReadLogs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A field of its own is decoded before redaction; nested, it is repr'd, and
+    # in an exception's message repr'd twice.
+    monkeypatch.setenv("HL_AGENT_KEY", "0x" + KEY_BYTES.hex())
+    configure(json_logs=True)
+    logging_config.get_logger("x").error(
+        "boom",
+        key=KEY_BYTES,
+        keys=(KEY_BYTES,),
+        error=ValueError(f"bad key {KEY_BYTES!r}"),
+    )
+    [line] = read_json_logs()
+    assert KEY_WORD not in json.dumps(line)
+
+
 @pytest.mark.usefixtures("bare_env")
 def test_nested_values_are_redacted_and_tuples_stay_tuples() -> None:
     pair = namedtuple("pair", "url note")(INFURA_URL, "x")
