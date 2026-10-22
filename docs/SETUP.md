@@ -357,7 +357,8 @@ Start the alpha bot; what startup checks; what a tick does and logs.
     in any spelling (with or without `0x`, any case);
   - by form, even when the bot does not hold them: URLs with a long opaque
     path or query segment, such as an API key (scheme and host stay),
-    prefixed token shapes, and urllib3's path-only `url: /...`.
+    prefixed token shapes, and urllib3's path-only `url: /...`, quoted or
+    not.
 - Kept: transaction hashes and addresses. A bare `0x` + 64 hex digits is a
   private key's form and a transaction hash's too, so it is masked only as
   the value of a variable above: a key held in any other variable reaches

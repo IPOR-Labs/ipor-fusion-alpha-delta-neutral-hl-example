@@ -392,14 +392,21 @@ URLLIB3_ERROR = (
     "HTTPSConnectionPool(host='rpc.example', port=443): Max retries exceeded "
     "with url: /v2/SECRETKEY (Caused by ...)"
 )
+QUOTED_PATH = "Max retries exceeded with url: '/v2/SECRETKEY'"
 FULL_URL = "Could not reach https://rpc.example/v2/SECRETKEY"
 
 
 @pytest.mark.parametrize(
-    "text", [URLLIB3_ERROR, FULL_URL], ids=["bare path", "full URL"]
+    "text",
+    [URLLIB3_ERROR, QUOTED_PATH, FULL_URL],
+    ids=["bare path", "quoted path", "full URL"],
 )
-def test_scrub_urls_masks_a_key_in_either_form(text: str):
+def test_scrub_urls_masks_a_key_in_any_form(text: str):
     assert "SECRETKEY" not in scrub_urls(text)
+
+
+def test_scrub_urls_keeps_a_paths_quotes():
+    assert scrub_urls(QUOTED_PATH).endswith("url: '<path>'")
 
 
 # --- deposit ---------------------------------------------------------------

@@ -292,6 +292,8 @@ INFURA_URL = f"https://mainnet.infura.io/v3/{HEX32}"
         ("token ghp_" + "A1" * 18, "A1A1A1A1"),
         (f"https://api.example/token/{HEX32}", HEX32),
         ("auth eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4f", "SflKxwRJ"),
+        ("Max retries exceeded with url: '/v2/anotherkey'", "anotherkey"),
+        ('Max retries exceeded with url: "/v2/anotherkey"', "anotherkey"),
     ],
 )
 def test_a_secret_shape_is_masked(text: str, secret: str) -> None:
@@ -327,6 +329,9 @@ def test_an_identifier_is_kept(text: str) -> None:
         f"key {AGENT_KEY}",
         "postgres://app:hunter2pass@db.example/x",
         "Max retries exceeded with url: /v2/anotherkey",
+        "Max retries exceeded with url: '/v2/anotherkey'",
+        'Max retries exceeded with url: \\"/v2/anotherkey\\"',
+        "Max retries exceeded with url: \\\\'/v2/anotherkey\\\\'",
     ],
 )
 @pytest.mark.usefixtures("secrets_env")
@@ -334,6 +339,11 @@ def test_redact_is_idempotent(text: str) -> None:
     configure(json_logs=True)
     once = redact(text)
     assert redact(once) == once
+
+
+@pytest.mark.usefixtures("bare_env")
+def test_a_quoted_path_keeps_its_quotes() -> None:
+    assert redact("with url: '/v2/anotherkey')") == "with url: '[redacted]')"
 
 
 @pytest.mark.usefixtures("bare_env")
@@ -488,6 +498,27 @@ def test_a_path_before_an_escaped_quote_keeps_the_line_json(
     )
     [line] = read_json_logs()
     assert line["error"] == 'ConnectionError("it\'s url: [redacted]")'
+
+
+def test_a_path_in_escaped_quotes_is_masked(read_json_logs: ReadLogs) -> None:
+    # The repr keeps the inner `"` as is, which JSON renders `\"`.
+    configure(json_logs=True)
+    logging_config.get_logger("x").error(
+        "boom", error=ConnectionError('url: "/v2/anotherkey"')
+    )
+    [line] = read_json_logs()
+    assert line["error"] == """ConnectionError('url: "[redacted]"')"""
+
+
+def test_a_path_in_doubly_escaped_quotes_is_masked(read_json_logs: ReadLogs) -> None:
+    # Both quotes in the text: the repr escapes `'` as `\'`, and JSON renders
+    # that `\\'`.
+    configure(json_logs=True)
+    logging_config.get_logger("x").error(
+        "boom", error=ConnectionError("it\"s url: '/v2/anotherkey'")
+    )
+    [line] = read_json_logs()
+    assert line["error"] == """ConnectionError('it"s url: \\'[redacted]\\'')"""
 
 
 def test_a_shape_after_an_escaped_quote_is_masked(read_json_logs: ReadLogs) -> None:

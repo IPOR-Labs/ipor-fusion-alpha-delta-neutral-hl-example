@@ -206,11 +206,15 @@ _URL_SCHEME = re.compile(r"^[a-z][a-z0-9+.\-]*://", re.IGNORECASE)
 _HEX_VALUE = re.compile(r"^(?:0[xX])?(?P<body>[0-9a-fA-F]+)$")
 
 # urllib3 writes a URL's path alone, as `url: /v2/<key>` -- no scheme, so the
-# URL shape below never sees it. Bounded, as the rendered line is redacted
-# too: the path ends at a quote or a bracket, and at a backslash or an escape
-# character as `_URL_CHAR` does (`\"` in JSON, colors on the console); the mask
-# itself is the first alternative, so a second pass leaves it alone.
-URLLIB3_URL_PATH = re.compile(rf"\burl: (?:{re.escape(MASK)}|[^\s\"'()\[\]\\\x1b]+)")
+# URL shape below never sees it. An opening quote (`url: '/v2/<key>'`, `\"`
+# in JSON, more backslashes in a nested repr) is captured as `quote`, for the
+# replacement to keep. Bounded, as the rendered line is redacted too: the
+# path ends at a quote or a bracket, and at a backslash or an escape character
+# as `_URL_CHAR` does (`\"` in JSON, colors on the console); the mask itself
+# is the first alternative, so a second pass leaves it alone.
+URLLIB3_URL_PATH = re.compile(
+    rf"\burl: (?P<quote>\\*[\"']|)(?:{re.escape(MASK)}|[^\s\"'()\[\]\\\x1b]+)"
+)
 
 # Prefixed shapes: zero false positives, so they can be masked outright.
 _TOKEN_SHAPES = re.compile(
@@ -410,7 +414,7 @@ def redact(text: str) -> str:
 def _redact(text: str) -> str:
     for needle, replacement in _needles():
         text = needle.sub(lambda _match: replacement, text)
-    text = URLLIB3_URL_PATH.sub(f"url: {MASK}", text)
+    text = URLLIB3_URL_PATH.sub(rf"url: \g<quote>{MASK}", text)
     text = _TOKEN_SHAPES.sub(MASK, text)
     # Segments before userinfo: the userinfo mask's `[` would end the URL shape
     # early and hide a key in the path after it.
