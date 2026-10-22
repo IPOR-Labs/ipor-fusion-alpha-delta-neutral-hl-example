@@ -354,10 +354,11 @@ Start the alpha bot; what startup checks; what a tick does and logs.
   - the values of `PRIVATE_KEY` and `HL_AGENT_KEY`, and of every
     environment variable whose name looks secret (`TOKEN`, `SECRET`,
     `PASSWORD`, `PRIVATE_KEY`, `API_KEY`, `PROVIDER_URL`, ...); a hex key
-    in any spelling (with or without `0x`, any case);
+    in any spelling (with or without `0x`, any case, or as raw `bytes`);
   - by form, even when the bot does not hold them: URLs with a long opaque
     path or query segment, such as an API key (scheme and host stay),
-    prefixed token shapes, and urllib3's path-only `url: /...`.
+    prefixed token shapes, and urllib3's path-only `url: /...`, quoted or
+    not.
 - Kept: transaction hashes and addresses. A bare `0x` + 64 hex digits is a
   private key's form and a transaction hash's too, so it is masked only as
   the value of a variable above: a key held in any other variable reaches

@@ -259,9 +259,9 @@ def _send(label: str, call: Call, gas_used: dict[str, int]) -> TxReceipt:
 def scrub_urls(text: str) -> str:
     """`text` with every http(s) URL masked: an RPC URL may carry an API key.
 
-    The path-only form urllib3 quotes is masked too."""
+    The path-only form urllib3 writes is masked too, quoted or not."""
     text = re.sub(r"https?://\S+", "<url>", text)
-    return URLLIB3_URL_PATH.sub("url: <path>", text)
+    return URLLIB3_URL_PATH.sub(r"url: \g<quote><path>", text)
 
 
 T = TypeVar("T")
