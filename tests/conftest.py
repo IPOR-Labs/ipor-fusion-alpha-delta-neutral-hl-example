@@ -283,16 +283,16 @@ def spot_leg(
 
 
 @pytest.fixture
-def restore_chain(anvil: AnvilForkContainer):
+def restore_chain(anvil: AnvilForkContainer, funded_sandbox: Sandbox):
     """Snapshot the chain, run the test, revert.
 
     A mutating test that requests this leaves the session-scoped sandbox
     untouched, so tests that rely on the pristine post-deposit state (e.g.
     test_deposit's exact totalAssets check) stay correct regardless of
-    collection order. Request it alongside a session-scoped state fixture
-    (funded_sandbox): pytest instantiates higher-scoped fixtures before
-    function-scoped ones, so the snapshot is taken after that fixture's setup.
-    A function-scoped state fixture would not get that ordering guarantee."""
+    collection order. It depends on funded_sandbox so that the sandbox exists
+    before the first snapshot: on the fork, a FusionFactory clone after any
+    evm_revert reverts without a reason. A function-scoped state fixture gets
+    no ordering guarantee against the snapshot."""
     snapshot_id = anvil.snapshot()
     yield
     anvil.revert(snapshot_id)
