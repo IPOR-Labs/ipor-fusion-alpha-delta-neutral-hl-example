@@ -37,6 +37,9 @@ dev = [
 ]
 
 [tool.uv]
+# uv uses its bundled root certificates; older ones still trust the
+# compromised eMudhra intermediate CAs.
+required-version = ">=0.13.4"
 # hyperliquid-python-sdk pins eth-utils<6, ipor-fusion pins >=6, so the two are
 # nominally unsatisfiable. The conflict is nominal only: the Hyperliquid SDK
 # imports `keccak` and `to_hex` and nothing else from eth-utils, both unchanged
