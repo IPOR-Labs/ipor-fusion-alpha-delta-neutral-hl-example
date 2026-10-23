@@ -21,7 +21,7 @@ alpha-bot = "delta_neutral_alpha.main:main"
 vault-admin = "delta_neutral_alpha.vault_admin:run"
 
 [build-system]
-requires = ["uv_build>=0.12,<0.13"]
+requires = ["uv_build>=0.13.4,<0.14"]
 build-backend = "uv_build"
 
 [dependency-groups]
@@ -37,6 +37,9 @@ dev = [
 ]
 
 [tool.uv]
+# uv uses its bundled root certificates; older ones still trust the
+# compromised eMudhra intermediate CAs.
+required-version = ">=0.13.4"
 # hyperliquid-python-sdk pins eth-utils<6, ipor-fusion pins >=6, so the two are
 # nominally unsatisfiable. The conflict is nominal only: the Hyperliquid SDK
 # imports `keccak` and `to_hex` and nothing else from eth-utils, both unchanged

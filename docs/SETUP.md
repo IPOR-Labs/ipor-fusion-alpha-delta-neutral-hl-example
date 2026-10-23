@@ -19,7 +19,10 @@ How to set up and run the alpha bot. To change or extend it, read
 
 Software and dependencies. For a new checkout.
 
-- Needs [uv](https://docs.astral.sh/uv/). uv fetches the Python pinned in
+- Needs [uv](https://docs.astral.sh/uv/), up to date; the minimum is
+  `required-version` in `pyproject.toml`, and an older uv refuses to run
+  (upgrade with `uv self update`, or through whatever installed it).
+  uv fetches the Python pinned in
   `.python-version` if it is not installed; `requires-python` in
   `pyproject.toml` is the oldest version supported.
 - `uv sync` installs the dependencies into `.venv/`, and the alpha bot
