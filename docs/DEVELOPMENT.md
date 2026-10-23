@@ -103,6 +103,16 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
     owned by root.
 - Test-only code (impersonation, cheat RPCs) lives in `tests/`. Ruff forbids
   importing it from anywhere else (rule `TID251`).
+- Hyper Core read precompiles (`0x800`-`0x813`: positions, balances,
+  prices, the Core block number) answer only on HyperEVM itself; on the
+  fork they are empty accounts, and a read returns no data.
+  `tests/core_precompiles.py` installs stubs (`anvil_setCode`) for the
+  reads the fuses and the SDK use, listed there; the other addresses in
+  the range stay empty. A stub answers every call with one fixed value,
+  whatever the input (the user, token or market); a test changes the value
+  by installing the stub again.
+  `tests/test_core_precompiles.py` checks that the SDK's `HyperCoreReader`
+  reads back exactly the stubbed values.
 - `tests/test_core_venue_mainnet.py`: an order round trip against Hyper Core
   mainnet, the only check that signing is right. Opt-in: skipped unless
   `HL_MAINNET_AGENT_KEY` and `HL_MAINNET_MASTER_ADDRESS` are set (optionally
