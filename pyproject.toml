@@ -9,7 +9,9 @@ dependencies = [
     "eth-account>=0.13.7",
     "eth-typing>=5.2.1",
     "hyperliquid-python-sdk>=0.24.0",
-    "ipor-fusion>=4.0.0",
+    # The first dev build with the HyperCore pre-hook wiring; a pre-release
+    # resolves only when pinned exactly.
+    "ipor-fusion==4.1.0.dev26",
     "python-dotenv>=1.1.0",
     "schedule>=1.2.2",
     "structlog>=26.1.0",
