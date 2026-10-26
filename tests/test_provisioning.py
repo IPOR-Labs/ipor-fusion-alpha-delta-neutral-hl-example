@@ -1,8 +1,10 @@
-"""`HyperCoreGuards`: the market-55 limits and their read-back."""
+"""What `provision` sets up for market 55: `HyperCoreGuards` (the limits and
+their read-back) and the pre-hook wiring."""
 
 from decimal import Decimal
 
 import pytest
+from eth_utils.abi import function_signature_to_4byte_selector
 from ipor_fusion.hypercore import (
     USDC_TOKEN_INDEX,
     HyperCoreAsset,
@@ -11,10 +13,43 @@ from ipor_fusion.hypercore import (
 )
 
 from delta_neutral_alpha import hyperevm
-from delta_neutral_alpha.provisioning import HyperCoreGuards, order_cap_usd6
+from delta_neutral_alpha.provisioning import (
+    HYPERCORE_PRE_HOOKS,
+    HyperCoreGuards,
+    order_cap_usd6,
+)
+
+CAPITAL_FLOW = hyperevm.HYPERCORE_CAPITAL_FLOW_PRE_HOOK
+PENDING_ACTION = hyperevm.HYPERCORE_PENDING_ACTION_PRE_HOOK
+# Each PlasmaVault function the market-55 pre-hooks guard, with its hook.
+EXPECTED_PRE_HOOKS = (
+    ("execute((address,bytes)[])", PENDING_ACTION),
+    ("updateMarketsBalances(uint256[])", PENDING_ACTION),
+    ("deposit(uint256,address)", CAPITAL_FLOW),
+    ("depositWithPermit(uint256,address,uint256,uint8,bytes32,bytes32)", CAPITAL_FLOW),
+    ("mint(uint256,address)", CAPITAL_FLOW),
+    ("withdraw(uint256,address,address)", CAPITAL_FLOW),
+    ("redeem(uint256,address,address)", CAPITAL_FLOW),
+    ("redeemFromRequest(uint256,address,address)", CAPITAL_FLOW),
+)
 
 GUARDS = HyperCoreGuards(expected_tvl_usd6=160_000_000, max_order_usd6=50_000_000)
 BTC = hyperevm.BTC_PERP_ASSET
+
+
+def test_pre_hooks_guard_each_function_with_its_hook():
+    """Pinned to signatures: `provision` wires, and `verify` checks, whatever
+    the SDK's wiring lists, so a selector it dropped or swapped would pass
+    both."""
+    wired = dict(
+        zip(HYPERCORE_PRE_HOOKS.selectors, HYPERCORE_PRE_HOOKS.implementations)
+    )
+    assert wired == {
+        function_signature_to_4byte_selector(signature): hook
+        for signature, hook in EXPECTED_PRE_HOOKS
+    }
+    # No selector listed twice, which the dict above would hide.
+    assert len(HYPERCORE_PRE_HOOKS.selectors) == len(EXPECTED_PRE_HOOKS)
 
 
 def test_order_cap_is_two_steps():

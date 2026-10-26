@@ -17,6 +17,7 @@ from ipor_fusion import (
     Web3Context,
 )
 from web3.exceptions import ContractLogicError
+from web3.types import TxReceipt
 
 from delta_neutral_alpha import hyperevm
 from delta_neutral_alpha.config import DEFAULT_MAX_STEP_USD
@@ -33,7 +34,7 @@ from delta_neutral_alpha.spot_leg import (
     SpotLeg,
     SpotLegConfig,
 )
-from tests import price_feed, univ3
+from tests import core_precompiles, price_feed, univ3
 from tests.anvil import AnvilForkContainer, pinned_fork_block
 from tests.constants import TEST_PRIVATE_KEY, TEST_WALLET, WHALE
 from tests.forked_context import ForkedWeb3Context
@@ -185,6 +186,16 @@ class Sandbox:
     provisioning_gas: dict[str, int]
 
 
+def deposit_usdc(
+    anvil: AnvilForkContainer, ctx: Web3Context, sandbox: Sandbox, amount: Amount
+) -> TxReceipt:
+    """Deposit `amount` fresh USDC into the sandbox: whale -> test wallet ->
+    vault."""
+    give_usdc(anvil, amount)
+    sandbox.usdc.approve(sandbox.instance.plasma_vault, amount).send(ctx)
+    return sandbox.vault.deposit(amount, TEST_WALLET).send(ctx)
+
+
 @pytest.fixture(scope="session")
 def sandbox(anvil: AnvilForkContainer, alpha_ctx: Web3Context) -> Sandbox:
     """A vault cloned via the real FusionFactory and provisioned for both legs
@@ -206,6 +217,10 @@ def sandbox(anvil: AnvilForkContainer, alpha_ctx: Web3Context) -> Sandbox:
         guards=SANDBOX_GUARDS,
     )
     instance = provisioned.instance
+    # Every deposit and exit runs the capital-flow pre-hook, which asks 0x810
+    # first. Mainnet answers false for a vault with no Core account yet; the
+    # fork's empty precompile would revert the read.
+    core_precompiles.install_core_user_exists(anvil, False)
 
     return Sandbox(
         instance=instance,
@@ -223,10 +238,8 @@ def sandbox(anvil: AnvilForkContainer, alpha_ctx: Web3Context) -> Sandbox:
 def funded_sandbox(
     anvil: AnvilForkContainer, alpha_ctx: Web3Context, sandbox: Sandbox
 ) -> Sandbox:
-    """The sandbox with USDC deposited: whale -> test wallet -> vault."""
-    give_usdc(anvil, DEPOSIT_USDC)
-    sandbox.usdc.approve(sandbox.instance.plasma_vault, DEPOSIT_USDC).send(alpha_ctx)
-    sandbox.vault.deposit(DEPOSIT_USDC, TEST_WALLET).send(alpha_ctx)
+    """The sandbox with `DEPOSIT_USDC` deposited."""
+    deposit_usdc(anvil, alpha_ctx, sandbox, DEPOSIT_USDC)
     return sandbox
 
 

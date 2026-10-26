@@ -141,8 +141,8 @@ and the rest at any time.
   - `provision --expected-tvl-usd V [--name NAME] [--symbol SYMBOL]`:
     clone a vault from the Fusion factory and set it up for the alpha bot
     (roles, swapper and Hyper Core fuses, balance fuses, market substrates,
-    dependency graph, price sources), then `verify` it. `V` is the TVL, in
-    USD, the Hyper Core guards are sized for (see
+    dependency graph, Hyper Core pre-hooks, price sources), then `verify`
+    it. `V` is the TVL, in USD, the Hyper Core guards are sized for (see
     [The Hyper Core market](#the-hyper-core-market)); the prompt shows the
     guards. Prints the new addresses first: keep them (`plasma_vault` goes
     into `PLASMA_VAULT_ADDRESS`). Defaults: `DEFAULT_NAME` ("Delta-Neutral
@@ -238,7 +238,9 @@ and the rest at any time.
   refuses an `HL_NETWORK` other than mainnet: a mainnet vault beside a
   testnet short would print a plausible delta.
 - The alpha bot signer becomes the vault's owner and holds every role
-  `provision` grants: one key creates the vault and runs the alpha bot.
+  `provision` grants: one key creates the vault and runs the alpha bot. The
+  vault itself also holds one of them, `UPDATE_MARKETS_BALANCES_ROLE` (see
+  [The Hyper Core market](#the-hyper-core-market)).
 - The signer needs HYPE for gas (the clone alone uses about 9M gas) and,
   for `deposit`, the USDC.
 - `provision`, `deposit` and the withdrawal commands ask you to type `yes`
@@ -276,6 +278,28 @@ is its own Hyper Core account. For anyone choosing `V` or changing
   Core account: Core spot USDC plus the perp account value (margin and
   unrealized PnL). Market 55 depends on the ERC20 market (7): USDC moved
   to or from Core changes the vault's EVM balance.
+- Pre-hooks: contracts the vault calls before some of its own functions.
+  `provision` wires two (`provisioning.HYPERCORE_PRE_HOOKS`; addresses in
+  `hyperevm.py`), as the alpha bot signer, which holds
+  `PRE_HOOKS_MANAGER_ROLE` for it:
+  - capital flow (`HYPERCORE_CAPITAL_FLOW_PRE_HOOK`), on the six
+    share-priced functions (`deposit`, `depositWithPermit`, `mint`,
+    `withdraw`, `redeem`, `redeemFromRequest`). It reverts while a Core
+    transfer is pending, while an order sent in the current Core block is
+    unprocessed, and while a perp market with an open position has its
+    mark price more than `MaxMarkOracleDeviationBps` (5 %, default) off
+    Core's oracle price. Then it refreshes market 55, so shares are priced
+    at the Core account's value now, not at the last refresh.
+  - pending action (`HYPERCORE_PENDING_ACTION_PRE_HOOK`), on `execute` and
+    `updateMarketsBalances`: both revert, for every caller, while a Core
+    transfer is pending.
+  - The refresh is the vault calling its own `updateMarketsBalances`, so
+    the vault holds `UPDATE_MARKETS_BALANCES_ROLE` itself, with no
+    execution delay. Without it, every deposit and exit reverts.
+  - Without the capital-flow hook on all six functions, the deposit and
+    order fuses refuse to open Core exposure (`HyperCorePreHooksNotWired`).
+  - `verify` checks the hook on each of the eight functions, and the
+    vault's role and its delay.
 - Substrates: Core USDC (token 0, priced as `hyperevm.USDC`), the BTC perp
   (`hyperevm.BTC_PERP_ASSET`, 0), and the guards below, sized from `V`.
   Every other setting of the market keeps its contract default.

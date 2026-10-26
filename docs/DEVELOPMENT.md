@@ -59,12 +59,13 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
 - Each test session deploys its own sandbox vault on the fork, funded from
   a large holder by impersonation. No mainnet funds or keys involved.
 - The sandbox vault is set up by `provisioning.provision` (`clone_vault`,
-  then `configure_vault`: roles, fuses, substrates, dependency graph, price
-  sources), the same code `vault-admin provision` runs on mainnet. Its
-  Hyper Core guards are `SANDBOX_GUARDS` (`tests/conftest.py`): `V` is the
-  deposit, the order cap is sized for `DEFAULT_MAX_STEP_USD`. The
-  tests check the gas of each of its transactions against mainnet's block
-  limits: only the clone may need a big block.
+  then `configure_vault`: roles, fuses, substrates, dependency graph,
+  Hyper Core pre-hooks, price sources), the same code `vault-admin
+  provision` runs on mainnet. Its Hyper Core guards are `SANDBOX_GUARDS`
+  (`tests/conftest.py`): `V` is the deposit, the order cap is sized for
+  `DEFAULT_MAX_STEP_USD`. The tests check the gas of each of its
+  transactions against mainnet's block limits: only the clone may need a
+  big block.
 - `tests/test_vault_admin.py`: the mainnet refusals (one of them against
   the fork), the big-block flag handling and the `status` output, over stubs.
 - `provisioning.verify` reads a vault back and lists every difference from
@@ -88,6 +89,11 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   answer. A test that refreshes market 55 installs stubs first (`install_*`;
   each answers every call with one constant) and asserts the value the
   stubs imply, never 0.
+- Every deposit and exit runs market 55's capital-flow pre-hook, which
+  reads `0x810` (does the vault have a Core account?) first. The `sandbox`
+  fixture stubs it as false, the answer mainnet gives a new vault; a test
+  that deposits with a Core account stubs the rest
+  (`test_a_deposit_refreshes_the_hypercore_market`).
 - `FORK_CACHE_DIR` (optional): makes repeated runs much faster. Unset,
   every run forks the latest block and fetches all the state it reads from
   `FORK_PROVIDER_URL` again. Set, the first run pins the latest block in

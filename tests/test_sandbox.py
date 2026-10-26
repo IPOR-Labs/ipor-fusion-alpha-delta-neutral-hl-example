@@ -2,16 +2,27 @@
 
 from decimal import Decimal
 
-from ipor_fusion import Decimals, Web3Context
+import pytest
+from eth_typing import ChecksumAddress
+from eth_utils.abi import function_signature_to_4byte_selector
+from ipor_fusion import (
+    ZERO_ADDRESS,
+    Amount,
+    Decimals,
+    Period,
+    Roles,
+    Web3Context,
+    decode_custom_error,
+)
 from ipor_fusion.hypercore import (
     HyperCoreAccountMarginSummary,
     HyperCoreConfigKey,
+    HyperCorePosition,
     HyperCoreSpotBalance,
     HyperCoreSubstrates,
     HyperCoreTokenInfo,
 )
-from web3 import Web3
-from web3.constants import ADDRESS_ZERO
+from web3.exceptions import ContractCustomError
 
 from delta_neutral_alpha import hyperevm
 from delta_neutral_alpha.provisioning import (
@@ -34,8 +45,10 @@ from tests.conftest import (
     SMALL_BLOCK_GAS_LIMIT,
     Sandbox,
     assert_fits_small_block,
+    deposit_usdc,
 )
 from tests.constants import TEST_WALLET
+from tests.test_provisioning import CAPITAL_FLOW, EXPECTED_PRE_HOOKS, PENDING_ACTION
 
 WAD = 10**18
 
@@ -45,10 +58,14 @@ def test_only_the_clone_needs_a_big_block(sandbox: Sandbox):
     # 2026-09-28) deploys the whole vault stack and fits only a big block;
     # everything after it must fit a small one.
     gas_used = dict(sandbox.provisioning_gas)
-    # clone, 6 role grants, fuses, 3 balance fuses, 3 substrate grants, graph,
-    # price sources: a step sent without its gas recorded would escape the
-    # checks below.
-    assert len(gas_used) == 16
+    # clone, 7 role grants to the signer and 1 to the vault, fuses, 3 balance
+    # fuses, 3 substrate grants, graph, pre-hooks, price sources: a step sent
+    # without its gas recorded would escape the checks below.
+    assert len(gas_used) == 19
+    assert {
+        f"grant {Roles.UPDATE_MARKETS_BALANCES_ROLE.name} to the vault",
+        "wire Hyper Core pre-hooks",
+    } <= gas_used.keys()
     clone_gas = gas_used.pop("clone")
     # gasUsed never exceeds the limit, so this proves the clone misses a small block.
     assert SMALL_BLOCK_GAS_LIMIT < clone_gas < BIG_BLOCK_GAS_CEILING
@@ -84,7 +101,7 @@ def test_verify_names_a_missing_price_source(
 ):
     sandbox.price_manager.remove_assets_price_sources([hyperevm.UBTC]).send(alpha_ctx)
     assert (
-        f"UBTC price source is {ADDRESS_ZERO}, expected {price_feed.UBTC_FEED}"
+        f"UBTC price source is {ZERO_ADDRESS}, expected {price_feed.UBTC_FEED}"
         in sandbox_problems(alpha_ctx, sandbox)
     )
 
@@ -168,19 +185,98 @@ def test_verify_names_guards_it_cannot_read_back(
     )
 
 
-def test_the_hypercore_market_values_the_core_account(
+OTHER_HOOK = {
+    CAPITAL_FLOW: PENDING_ACTION,
+    PENDING_ACTION: CAPITAL_FLOW,
+}
+
+
+@pytest.mark.parametrize("unwired", [True, False], ids=["no hook", "other hook"])
+@pytest.mark.parametrize(
+    ("signature", "expected"),
+    EXPECTED_PRE_HOOKS,
+    ids=[signature.split("(")[0] for signature, _ in EXPECTED_PRE_HOOKS],
+)
+def test_verify_names_a_wrong_pre_hook(
+    alpha_ctx: Web3Context,
+    sandbox: Sandbox,
+    restore_chain: None,
+    signature: str,
+    expected: ChecksumAddress,
+    unwired: bool,
+):
+    selector = function_signature_to_4byte_selector(signature)
+    wired = ZERO_ADDRESS if unwired else OTHER_HOOK[expected]
+    sandbox.vault.set_pre_hook_implementations([selector], [wired], [[]]).send(
+        alpha_ctx
+    )
+    assert sandbox_problems(alpha_ctx, sandbox) == [
+        f"pre-hook of 0x{selector.hex()} is {wired}, expected {expected}"
+    ]
+
+
+def decoded_revert(error: ContractCustomError) -> str | None:
+    """The revert's `Name(args)`, through the SDK's registry of errors."""
+    data = bytes.fromhex(str(error.data).removeprefix("0x"))
+    return decode_custom_error(data[:4], data[4:])
+
+
+def test_verify_names_a_missing_vault_role(
     anvil: AnvilForkContainer,
     alpha_ctx: Web3Context,
     sandbox: Sandbox,
     restore_chain: None,
 ):
-    """Core spot USDC plus the perp account value, through the balance fuse
-    and the vault's USDC price. Stubbed, so both parts are nonzero and
+    """Without it, the capital-flow pre-hook's refresh reverts every deposit."""
+    vault_address = sandbox.instance.plasma_vault
+    role = Roles.UPDATE_MARKETS_BALANCES_ROLE
+    sandbox.access_manager.revoke_role(role, vault_address).send(alpha_ctx)
+    assert sandbox_problems(alpha_ctx, sandbox) == [
+        f"vault {vault_address} lacks {role.name}"
+    ]
+    with pytest.raises(ContractCustomError) as raised:
+        deposit_usdc(anvil, alpha_ctx, sandbox, Amount(10**hyperevm.USDC_DECIMALS))
+    # The vault is the caller refused: the pre-hook's refresh, not the deposit.
+    assert decoded_revert(raised.value) == f"AccessManagedUnauthorized({vault_address})"
+
+
+def test_verify_names_a_delayed_vault_role(
+    anvil: AnvilForkContainer,
+    alpha_ctx: Web3Context,
+    sandbox: Sandbox,
+    restore_chain: None,
+):
+    """The hook's nested refresh cannot wait out a delay: every deposit
+    reverts."""
+    vault_address = sandbox.instance.plasma_vault
+    role = Roles.UPDATE_MARKETS_BALANCES_ROLE
+    sandbox.access_manager.grant_role(role, vault_address, Period(1)).send(alpha_ctx)
+    assert sandbox_problems(alpha_ctx, sandbox) == [
+        f"vault {vault_address} holds {role.name} with an execution delay"
+        " of 1 s, expected 0"
+    ]
+    with pytest.raises(ContractCustomError) as raised:
+        deposit_usdc(anvil, alpha_ctx, sandbox, Amount(10**hyperevm.USDC_DECIMALS))
+    revert = decoded_revert(raised.value)
+    assert revert is not None and revert.startswith("AccessManagerNotScheduled(")
+
+
+# The Core account install_core_account stubs, in USDC (6 decimals): spot USDC
+# and the perp account value.
+CORE_SPOT_USDC = 123_456_789
+CORE_PERP_ACCOUNT_VALUE_USDC = 50_000_000
+CORE_ACCOUNT_USDC = CORE_SPOT_USDC + CORE_PERP_ACCOUNT_VALUE_USDC
+# Core wei: Core's USDC has 8 decimals, 2 more than the EVM token.
+CORE_USDC_WEI_DECIMALS = 8
+
+
+def install_core_account(anvil: AnvilForkContainer) -> None:
+    """Stub a Core account worth CORE_ACCOUNT_USDC, both parts nonzero and
     distinct: the fork's empty precompiles would revert, not read 0."""
     core_precompiles.install_core_user_exists(anvil, True)
-    # 123.456789 USDC in Core wei (8 decimals).
+    spot_wei = CORE_SPOT_USDC * 10 ** (CORE_USDC_WEI_DECIMALS - hyperevm.USDC_DECIMALS)
     core_precompiles.install_spot_balance(
-        anvil, HyperCoreSpotBalance(total=12_345_678_900, hold=0, entry_ntl=0)
+        anvil, HyperCoreSpotBalance(total=spot_wei, hold=0, entry_ntl=0)
     )
     core_precompiles.install_token_info(
         anvil,
@@ -188,25 +284,83 @@ def test_the_hypercore_market_values_the_core_account(
             name="USDC",
             spots=(),
             deployer_trading_fee_share=0,
-            deployer=Web3.to_checksum_address(ADDRESS_ZERO),
+            deployer=ZERO_ADDRESS,
             evm_contract=hyperevm.USDC,
             sz_decimals=Decimals(8),
-            wei_decimals=Decimals(8),
-            evm_extra_wei_decimals=Decimals(-2),
+            wei_decimals=Decimals(CORE_USDC_WEI_DECIMALS),
+            evm_extra_wei_decimals=Decimals(
+                hyperevm.USDC_DECIMALS - CORE_USDC_WEI_DECIMALS
+            ),
         ),
     )
-    # $50 of perp account value (6 decimals).
+    # Core reports the account value with 6 decimals, as USDC on the EVM.
     core_precompiles.install_account_margin_summary(
         anvil,
         HyperCoreAccountMarginSummary(
-            account_value=50_000_000, margin_used=0, ntl_pos=0, raw_usd=0
+            account_value=CORE_PERP_ACCOUNT_VALUE_USDC,
+            margin_used=0,
+            ntl_pos=0,
+            raw_usd=0,
         ),
     )
+
+
+def test_the_hypercore_market_values_the_core_account(
+    anvil: AnvilForkContainer,
+    alpha_ctx: Web3Context,
+    sandbox: Sandbox,
+    restore_chain: None,
+):
+    """Core spot USDC plus the perp account value, through the balance fuse
+    and the vault's USDC price."""
+    install_core_account(anvil)
     receipt = sandbox.vault.update_markets_balances([HYPERCORE_MARKET]).send(alpha_ctx)
     assert_fits_small_block(receipt["gasUsed"])
     assert (
         sandbox.vault.total_assets_in_market(HYPERCORE_MARKET).call(alpha_ctx)
-        == 123_456_789 + 50_000_000
+        == CORE_ACCOUNT_USDC
+    )
+
+
+def test_a_deposit_refreshes_the_hypercore_market(
+    anvil: AnvilForkContainer,
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    restore_chain: None,
+):
+    """The capital-flow pre-hook values the Core account before the deposit
+    is priced, through the vault's own UPDATE_MARKETS_BALANCES_ROLE: nothing
+    else refreshes market 55 here, and the shares are those of a deposit
+    after an explicit refresh."""
+    vault = funded_sandbox.vault
+    assert vault.total_assets_in_market(HYPERCORE_MARKET).call(alpha_ctx) == 0
+    install_core_account(anvil)
+    # Flat, so the hook's mark/oracle band check reads no prices.
+    core_precompiles.install_position(
+        anvil,
+        HyperCorePosition(
+            szi=0, entry_ntl=0, isolated_raw_usd=0, leverage=0, is_isolated=False
+        ),
+    )
+    amount = Amount(1_000 * 10**hyperevm.USDC_DECIMALS)
+    stale_shares = vault.preview_deposit(amount).call(alpha_ctx)
+    snapshot_id = anvil.snapshot()
+    vault.update_markets_balances([HYPERCORE_MARKET]).send(alpha_ctx)
+    fresh_shares = vault.preview_deposit(amount).call(alpha_ctx)
+    anvil.revert(snapshot_id)
+    # The Core value makes a share dearer, so the two prices are told apart.
+    assert fresh_shares < stale_shares
+    assert vault.total_assets_in_market(HYPERCORE_MARKET).call(alpha_ctx) == 0
+    shares_before = vault.balance_of(TEST_WALLET).call(alpha_ctx)
+
+    receipt = deposit_usdc(anvil, alpha_ctx, funded_sandbox, amount)
+    assert_fits_small_block(receipt["gasUsed"])
+    assert vault.balance_of(TEST_WALLET).call(alpha_ctx) - shares_before == fresh_shares
+    assert vault.total_assets_in_market(HYPERCORE_MARKET).call(alpha_ctx) == (
+        CORE_ACCOUNT_USDC
+    )
+    assert vault.total_assets().call(alpha_ctx) == (
+        DEPOSIT_USDC + amount + CORE_ACCOUNT_USDC
     )
 
 

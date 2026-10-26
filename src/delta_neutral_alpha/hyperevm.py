@@ -8,7 +8,7 @@ from the environment, because an operator retyping a token address into a
 `.env` is a way to lose money that no amount of validation catches.
 """
 
-from ipor_fusion import parse_fuse_address
+from ipor_fusion import parse_checksum_address, parse_fuse_address
 from ipor_fusion.hypercore import HyperCoreAsset
 from web3 import Web3
 
@@ -31,6 +31,15 @@ HYPERCORE_MARGIN_FUSE = parse_fuse_address("0xE7e8a7D15e4eb558B953d91c602EFfDbE9
 HYPERCORE_ORDER_FUSE = parse_fuse_address("0x96f97c088E9610A036a2738B004DF04Ee9Cf17a2")
 # Unused by the bot, but the only way to unstick a resting order.
 HYPERCORE_CANCEL_FUSE = parse_fuse_address("0xdbf6833211A41B2edD5575e639E2Bb5C6dea6fD8")
+# Market 55's pre-hooks, same deployment: capital flow on the share-priced
+# deposit and exit selectors, pending action on execute and
+# updateMarketsBalances.
+HYPERCORE_CAPITAL_FLOW_PRE_HOOK = parse_checksum_address(
+    "0xbA999E8b50bDC2672CcE13A1F896aaD7Dc5BE547"
+)
+HYPERCORE_PENDING_ACTION_PRE_HOOK = parse_checksum_address(
+    "0xd240690cf7C41dDD75863c4b4a9358ea62B20c85"
+)
 
 # BTC's asset id on Core's native perp dex, in orders and in substrates alike.
 BTC_PERP_ASSET = HyperCoreAsset(0)

@@ -3,14 +3,15 @@ bot can trade through: the spot leg's swapper and the hedge's Hyper Core
 market (55), where the vault is its own Core account.
 
 Clone from the Fusion factory, grant roles, add the swapper, Hyper Core and
-balance fuses, grant market substrates, wire the balance dependency graph,
-register price sources. The fork sandbox and the mainnet vault run this same
-sequence; they differ only in its inputs: price sources, name, symbol and the
-Hyper Core guards (`HyperCoreGuards`).
+balance fuses, grant market substrates, wire the balance dependency graph and
+the Hyper Core pre-hooks, register price sources. The fork sandbox and the
+mainnet vault run this same sequence; they differ only in its inputs: price
+sources, name, symbol and the Hyper Core guards (`HyperCoreGuards`).
 
 The signer becomes the vault's owner and holds every role granted here, so one
-key both provisions the vault and runs the bot. Custody separation is out of
-scope.
+key both provisions the vault and runs the bot; the vault also holds
+UPDATE_MARKETS_BALANCES, for the Hyper Core capital-flow pre-hook. Custody
+separation is out of scope.
 
 On mainnet the clone needs the signer's big-block flag: it deploys the whole
 vault stack (~9M gas) and HyperEVM's small blocks cap at 3M. Everything after
@@ -60,6 +61,7 @@ from ipor_fusion.hypercore import (
     HYPERCORE_MARKET,
     USDC_TOKEN_INDEX,
     HyperCoreConfigKey,
+    HyperCorePreHookWiring,
     HyperCoreSubstrates,
 )
 from web3.types import TxReceipt
@@ -74,6 +76,7 @@ NO_DELAY = Period(0)
 GRANTED_ROLES = (
     Roles.ATOMIST_ROLE,
     Roles.FUSE_MANAGER_ROLE,
+    Roles.PRE_HOOKS_MANAGER_ROLE,
     Roles.ALPHA_ROLE,
     Roles.WHITELIST_ROLE,
     # PRICE_ORACLE_MIDDLEWARE_MANAGER and UPDATE_MARKETS_BALANCES are
@@ -114,6 +117,10 @@ FUSES = (hyperevm.SWAPPER_FUSE, *HYPERCORE_FUSES)
 # Core's USDC, priced through the EVM token; the deposit fuse checks it against
 # CoreDepositWallet.token() on every deposit.
 HYPERCORE_SPOT_TOKEN = HyperCoreSubstrates.spot_token(USDC_TOKEN_INDEX, hyperevm.USDC)
+HYPERCORE_PRE_HOOKS = HyperCorePreHookWiring(
+    capital_flow_hook=hyperevm.HYPERCORE_CAPITAL_FLOW_PRE_HOOK,
+    pending_action_hook=hyperevm.HYPERCORE_PENDING_ACTION_PRE_HOOK,
+)
 # Market 55 values the Core account only; the USDC it moves leaves or reaches
 # the vault's EVM balance, which market 7 holds.
 HYPERCORE_DEPENDENCIES = (ERC20_MARKET,)
@@ -345,6 +352,17 @@ def configure_vault(
             access_manager.grant_role(role, owner, NO_DELAY),
             gas_used,
         )
+    # The capital-flow hook refreshes market 55 through the vault's own
+    # updateMarketsBalances: without this role, held with no delay, every
+    # deposit and exit reverts.
+    _send(
+        ctx,
+        f"grant {Roles.UPDATE_MARKETS_BALANCES_ROLE.name} to the vault",
+        access_manager.grant_role(
+            Roles.UPDATE_MARKETS_BALANCES_ROLE, instance.plasma_vault, NO_DELAY
+        ),
+        gas_used,
+    )
 
     vault = PlasmaVault(instance.plasma_vault)
     _send(ctx, "add fuses", vault.add_fuses(FUSES), gas_used)
@@ -391,6 +409,12 @@ def configure_vault(
             [SWAPPER_MARKET, HYPERCORE_MARKET],
             [list(SWAPPER_DEPENDENCIES), list(HYPERCORE_DEPENDENCIES)],
         ),
+        gas_used,
+    )
+    _send(
+        ctx,
+        "wire Hyper Core pre-hooks",
+        HYPERCORE_PRE_HOOKS.set_pre_hook_implementations(vault),
         gas_used,
     )
 
@@ -478,8 +502,28 @@ def verify(
         status = read_or_report(role.name, access_manager.has_role(role, owner))
         if status is not None and not status.is_member:
             problems.append(f"{owner} lacks {role.name}")
+    vault_role = Roles.UPDATE_MARKETS_BALANCES_ROLE
+    status = read_or_report(
+        f"vault's {vault_role.name}",
+        access_manager.has_role(vault_role, stack.plasma_vault),
+    )
+    if status is not None:
+        if not status.is_member:
+            problems.append(f"vault {stack.plasma_vault} lacks {vault_role.name}")
+        elif status.execution_delay != NO_DELAY:
+            problems.append(
+                f"vault {stack.plasma_vault} holds {vault_role.name} with an"
+                f" execution delay of {status.execution_delay} s, expected 0"
+            )
 
     vault = PlasmaVault(stack.plasma_vault)
+    for selector, expected_hook in zip(
+        HYPERCORE_PRE_HOOKS.selectors, HYPERCORE_PRE_HOOKS.implementations, strict=True
+    ):
+        label = f"pre-hook of 0x{selector.hex()}"
+        hook = read_or_report(label, vault.get_pre_hook_implementation(selector))
+        if hook is not None and hook != expected_hook:
+            problems.append(f"{label} is {hook}, expected {expected_hook}")
     fuses = read_or_report("fuses", vault.get_fuses())
     if fuses is not None:
         for fuse in FUSES:
