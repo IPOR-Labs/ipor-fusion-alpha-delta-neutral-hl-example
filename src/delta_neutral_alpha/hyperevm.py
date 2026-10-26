@@ -9,6 +9,7 @@ from the environment, because an operator retyping a token address into a
 """
 
 from ipor_fusion import parse_fuse_address
+from ipor_fusion.hypercore import HyperCoreAsset
 from web3 import Web3
 
 # IPOR Fusion deployment (team registry, verified on-chain)
@@ -16,6 +17,23 @@ FUSION_FACTORY = Web3.to_checksum_address("0x6bBc827F34b4e862d15215ABd4AC0E38861
 SWAPPER_FUSE = parse_fuse_address("0xf7B343351bDD33E9Ec09f7ad4051887281779c69")
 SWAPPER_BALANCE_FUSE = parse_fuse_address("0x139dc435B3023Afb75FB1ffD1064481e68Ccba19")
 ERC20_BALANCE_FUSE = parse_fuse_address("0x57d317872297deC31B95d52EB1a889f0Bfe85c2F")
+
+# Hyper Core market (55): the official deployment in ipor-abi, bytecode checked
+# against the contracts' source 2026-10-23. Not the send and builder-fee fuses:
+# the strategy neither sends from Core nor pays a builder.
+HYPERCORE_BALANCE_FUSE = parse_fuse_address(
+    "0xbEd25202529DCD2a05f7D8944B10779b6dbc6Fa6"
+)
+HYPERCORE_DEPOSIT_FUSE = parse_fuse_address(
+    "0x5DBB60251Ff1F4BD57394976F4526987d05d1eB6"
+)
+HYPERCORE_MARGIN_FUSE = parse_fuse_address("0xE7e8a7D15e4eb558B953d91c602EFfDbE913959e")
+HYPERCORE_ORDER_FUSE = parse_fuse_address("0x96f97c088E9610A036a2738B004DF04Ee9Cf17a2")
+# Unused by the bot, but the only way to unstick a resting order.
+HYPERCORE_CANCEL_FUSE = parse_fuse_address("0xdbf6833211A41B2edD5575e639E2Bb5C6dea6fD8")
+
+# BTC's asset id on Core's native perp dex, in orders and in substrates alike.
+BTC_PERP_ASSET = HyperCoreAsset(0)
 
 # Tokens
 USDC = Web3.to_checksum_address("0xb88339CB7199b77E23DB6E890353E22632Ba630f")

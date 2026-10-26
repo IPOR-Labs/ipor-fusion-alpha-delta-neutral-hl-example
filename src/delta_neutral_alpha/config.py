@@ -322,10 +322,22 @@ def load_config(env: Mapping[str, str]) -> AppConfig:
         plasma_vault=PlasmaVaultAddress(_parse_address(env, "PLASMA_VAULT_ADDRESS")),
         core_network=_parse_core_network(env),
         tick_seconds=_parse_int(env, "SCHEDULE_INTERVAL_SECONDS", DEFAULT_TICK_SECONDS),
-        max_step_usd=_parse_decimal(env, "MAX_STEP_USD", DEFAULT_MAX_STEP_USD),
+        max_step_usd=parse_max_step_usd(env),
         spot=_spot_config(),
         perp=_perp_config(env),
     )
+
+
+def parse_max_step_usd(env: Mapping[str, str]) -> Decimal:
+    """`MAX_STEP_USD` as `load_config` reads it, for a command that needs only
+    this value (the vault's per-order cap is sized from it); `ConfigError`
+    below the legs' dust floor, which the alpha bot refuses too, so that no
+    cap is sized from a step it never runs with."""
+    value = _parse_decimal(env, "MAX_STEP_USD", DEFAULT_MAX_STEP_USD)
+    floor = max(Decimal(str(SPOT_MIN_TRADE_USD)), PERP_MIN_TRADE_USD)
+    if value < floor:
+        raise ConfigError(f"MAX_STEP_USD {value} is below the dust floor {floor}")
+    return value
 
 
 LOG_SERVICE_NAME = "ipor-fusion-alpha-delta-neutral"

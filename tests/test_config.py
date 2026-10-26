@@ -21,6 +21,7 @@ from delta_neutral_alpha.config import (
     LogSettings,
     load_config,
     load_log_settings,
+    parse_max_step_usd,
     read_secret,
 )
 
@@ -295,3 +296,19 @@ def test_empty_service_tags_mean_their_defaults() -> None:
 
 def test_log_level_is_lowercased() -> None:
     assert load_log_settings({"LOG_LEVEL": "DEBUG"}).level == "debug"
+
+
+def test_max_step_usd_alone_defaults_like_load_config():
+    assert parse_max_step_usd({}) == DEFAULT_MAX_STEP_USD
+
+
+@pytest.mark.parametrize("raw", ["-25", "0", "9.99"])
+def test_max_step_usd_alone_refuses_what_the_bot_refuses(raw: str):
+    # Below PERP_MIN_TRADE_USD ($10) the bot refuses to start; a cap sized
+    # from such a step would be sized for a bot that never runs.
+    with pytest.raises(ConfigError, match="below the dust floor"):
+        parse_max_step_usd({"MAX_STEP_USD": raw})
+
+
+def test_max_step_usd_alone_accepts_the_dust_floor():
+    assert parse_max_step_usd({"MAX_STEP_USD": "10"}) == PERP_MIN_TRADE_USD

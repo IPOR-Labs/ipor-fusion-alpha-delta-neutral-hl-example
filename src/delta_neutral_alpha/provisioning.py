@@ -1,10 +1,12 @@
-"""Provision a USDC vault for the spot leg, from an empty chain to a vault the
-bot can trade through.
+"""Provision a USDC vault for both legs, from an empty chain to a vault the
+bot can trade through: the spot leg's swapper and the hedge's Hyper Core
+market (55), where the vault is its own Core account.
 
-Clone from the Fusion factory, grant roles, add the swapper and balance fuses,
-grant market substrates, wire the balance dependency graph, register price
-sources. The fork sandbox and the mainnet vault run this same sequence; they
-differ only in its inputs: price sources, name and symbol.
+Clone from the Fusion factory, grant roles, add the swapper, Hyper Core and
+balance fuses, grant market substrates, wire the balance dependency graph,
+register price sources. The fork sandbox and the mainnet vault run this same
+sequence; they differ only in its inputs: price sources, name, symbol and the
+Hyper Core guards (`HyperCoreGuards`).
 
 The signer becomes the vault's owner and holds every role granted here, so one
 key both provisions the vault and runs the bot. Custody separation is out of
@@ -28,8 +30,11 @@ the rest.
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import TypeVar
 
 from eth_typing import ChecksumAddress
@@ -49,6 +54,13 @@ from ipor_fusion import (
     Roles,
     UniversalTokenSwapperSubstrates,
     Web3Context,
+    decode_substrate,
+)
+from ipor_fusion.hypercore import (
+    HYPERCORE_MARKET,
+    USDC_TOKEN_INDEX,
+    HyperCoreConfigKey,
+    HyperCoreSubstrates,
 )
 from web3.types import TxReceipt
 
@@ -64,8 +76,11 @@ GRANTED_ROLES = (
     Roles.FUSE_MANAGER_ROLE,
     Roles.ALPHA_ROLE,
     Roles.WHITELIST_ROLE,
-    # Admin of this role is ATOMIST, so it must be granted after it.
+    # PRICE_ORACLE_MIDDLEWARE_MANAGER and UPDATE_MARKETS_BALANCES are
+    # administered by ATOMIST, so they must be granted after it. The second is
+    # for the bot's refresh of market 55 in a tick that sends no order.
     Roles.PRICE_ORACLE_MIDDLEWARE_MANAGER_ROLE,
+    Roles.UPDATE_MARKETS_BALANCES_ROLE,
 )
 
 
@@ -88,6 +103,116 @@ SWAPPER_SUBSTRATES = (
 )
 ERC20_SUBSTRATES = (plain_substrate(hyperevm.USDC), plain_substrate(hyperevm.UBTC))
 SWAPPER_DEPENDENCIES = (ERC20_MARKET,)
+
+HYPERCORE_FUSES = (
+    hyperevm.HYPERCORE_DEPOSIT_FUSE,
+    hyperevm.HYPERCORE_MARGIN_FUSE,
+    hyperevm.HYPERCORE_ORDER_FUSE,
+    hyperevm.HYPERCORE_CANCEL_FUSE,
+)
+FUSES = (hyperevm.SWAPPER_FUSE, *HYPERCORE_FUSES)
+# Core's USDC, priced through the EVM token; the deposit fuse checks it against
+# CoreDepositWallet.token() on every deposit.
+HYPERCORE_SPOT_TOKEN = HyperCoreSubstrates.spot_token(USDC_TOKEN_INDEX, hyperevm.USDC)
+# Market 55 values the Core account only; the USDC it moves leaves or reaches
+# the vault's EVM balance, which market 7 holds.
+HYPERCORE_DEPENDENCIES = (ERC20_MARKET,)
+
+USD_DECIMALS = 6
+USD6 = 10**USD_DECIMALS
+# One step plus the mark's drift between sizing and admission. Covers a buy's
+# limit price too: a reducing buy is admitted at mark x (1 + PERP_SLIPPAGE_BPS),
+# below 2 steps for any slippage config accepts.
+ORDER_CAP_STEPS = 2
+# NavJumpFloorUsd6 is V / NAV_JUMP_FLOOR_DIVISOR: the contracts' README asks
+# for 0.5-1 % of the expected TVL.
+NAV_JUMP_FLOOR_DIVISOR = 100
+
+
+def order_cap_usd6(max_step_usd: Decimal) -> int:
+    """The smallest per-order cap that admits a full step: `ORDER_CAP_STEPS`
+    steps of `max_step_usd`, in USD with 6 decimals, rounded up."""
+    return math.ceil(ORDER_CAP_STEPS * max_step_usd * USD6)
+
+
+@dataclass(frozen=True, slots=True)
+class HyperCoreGuards:
+    """The limits granted to market 55, in USD with 6 decimals.
+
+    Two numbers determine them all: `expected_tvl_usd6` (V, the TVL the vault
+    is provisioned for) caps the BTC position and one margin transfer, and
+    sets the NAV-jump floor at V / `NAV_JUMP_FLOOR_DIVISOR`; `max_order_usd6`
+    caps one BTC order
+    (`order_cap_usd6` of the bot's step), at most the position cap. Every
+    other config key keeps its default. `read_back` recovers both from a
+    granted set, so `verify` needs neither."""
+
+    expected_tvl_usd6: int
+    max_order_usd6: int
+
+    def __post_init__(self) -> None:
+        if self.expected_tvl_usd6 < USD6:
+            # A sanity floor against a mistyped V, well above where the
+            # NAV-jump floor would round to its "unset" value, 0.
+            raise ValueError(
+                f"expected TVL must be at least $1, got {self.expected_tvl_usd6} USD6"
+            )
+        if self.max_order_usd6 <= 0:
+            raise ValueError(f"order cap must be positive, got {self.max_order_usd6}")
+        if self.max_order_usd6 > self.expected_tvl_usd6:
+            raise ValueError(
+                f"order cap {self.max_order_usd6} USD6 is above the position cap"
+                f" {self.expected_tvl_usd6} USD6"
+            )
+        # The SDK range-checks each field as it encodes: refuse here, before
+        # provisioning sends anything, not after the clone.
+        self.substrates()
+
+    @property
+    def nav_jump_floor_usd6(self) -> int:
+        return self.expected_tvl_usd6 // NAV_JUMP_FLOOR_DIVISOR
+
+    def substrates(self) -> tuple[bytes, ...]:
+        """Market 55's whole substrate set: USDC as the one Core spot token,
+        the BTC perp with its caps, and the two required config keys."""
+        btc = hyperevm.BTC_PERP_ASSET
+        return (
+            HYPERCORE_SPOT_TOKEN,
+            HyperCoreSubstrates.perp_market(btc, self.max_order_usd6),
+            HyperCoreSubstrates.perp_position_cap(btc, self.expected_tvl_usd6),
+            HyperCoreSubstrates.config(
+                HyperCoreConfigKey.MAX_USD_CLASS_TRANSFER_USD6, self.expected_tvl_usd6
+            ),
+            HyperCoreSubstrates.config(
+                HyperCoreConfigKey.NAV_JUMP_FLOOR_USD6, self.nav_jump_floor_usd6
+            ),
+        )
+
+    @classmethod
+    def read_back(cls, granted: Sequence[bytes]) -> HyperCoreGuards:
+        """The guards `granted` was built from: V from its BTC PerpPositionCap,
+        the order cap from its BTC PerpMarket. `ValueError`, saying why, if it
+        does not hold exactly one of each, or if they decode to values
+        `__post_init__` refuses. Says nothing about the rest of `granted`:
+        compare it with `substrates()`."""
+        btc = str(hyperevm.BTC_PERP_ASSET)
+        order_caps: list[int] = []
+        position_caps: list[int] = []
+        for raw in granted:
+            info = decode_substrate(raw, HYPERCORE_MARKET)
+            if info.is_error or info.extra.get("asset") != btc:
+                continue
+            if info.type_label == "PERP_MARKET":
+                order_caps.append(int(info.extra["max_notional_usd6"]))
+            elif info.type_label == "PERP_POSITION_CAP":
+                position_caps.append(int(info.extra["max_position_notional_usd6"]))
+        for name, found in (
+            ("BTC PerpMarket", order_caps),
+            ("BTC PerpPositionCap", position_caps),
+        ):
+            if len(found) != 1:
+                raise ValueError(f"expected one {name}, found {len(found)}")
+        return cls(expected_tvl_usd6=position_caps[0], max_order_usd6=order_caps[0])
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +267,15 @@ class VaultStack:
 
 
 @dataclass(frozen=True, slots=True)
+class Verification:
+    """What `verify` found: every problem, none when the vault checks out, and
+    the Hyper Core guards it read back, None if they could not be."""
+
+    problems: list[str]
+    guards: HyperCoreGuards | None
+
+
+@dataclass(frozen=True, slots=True)
 class Provisioned:
     """The vault stack created, and the gas of every transaction sent, by
     label, in sending order."""
@@ -151,13 +285,18 @@ class Provisioned:
 
 
 def provision(
-    ctx: Web3Context, *, name: str, symbol: str, price_sources: PriceSources
+    ctx: Web3Context,
+    *,
+    name: str,
+    symbol: str,
+    price_sources: PriceSources,
+    guards: HyperCoreGuards,
 ) -> Provisioned:
     """Clone and configure a vault in one go, owned by and granted to the
     signer."""
     gas_used: dict[str, int] = {}
     instance = clone_vault(ctx, name=name, symbol=symbol, gas_used=gas_used)
-    configure_vault(ctx, instance, price_sources, gas_used=gas_used)
+    configure_vault(ctx, instance, price_sources, guards, gas_used=gas_used)
     return Provisioned(instance=instance, gas_used=gas_used)
 
 
@@ -190,6 +329,7 @@ def configure_vault(
     ctx: Web3Context,
     instance: FusionInstance,
     price_sources: PriceSources,
+    guards: HyperCoreGuards,
     *,
     gas_used: dict[str, int],
 ) -> None:
@@ -207,7 +347,7 @@ def configure_vault(
         )
 
     vault = PlasmaVault(instance.plasma_vault)
-    _send(ctx, "add swapper fuse", vault.add_fuses([hyperevm.SWAPPER_FUSE]), gas_used)
+    _send(ctx, "add fuses", vault.add_fuses(FUSES), gas_used)
     _send(
         ctx,
         "add swapper balance fuse",
@@ -218,6 +358,12 @@ def configure_vault(
         ctx,
         "add ERC20 balance fuse",
         vault.add_balance_fuse(ERC20_MARKET, hyperevm.ERC20_BALANCE_FUSE),
+        gas_used,
+    )
+    _send(
+        ctx,
+        "add Hyper Core balance fuse",
+        vault.add_balance_fuse(HYPERCORE_MARKET, hyperevm.HYPERCORE_BALANCE_FUSE),
         gas_used,
     )
     _send(
@@ -234,9 +380,16 @@ def configure_vault(
     )
     _send(
         ctx,
+        "grant Hyper Core substrates",
+        vault.grant_market_substrates(HYPERCORE_MARKET, list(guards.substrates())),
+        gas_used,
+    )
+    _send(
+        ctx,
         "wire dependency graph",
         vault.update_dependency_balance_graphs(
-            [SWAPPER_MARKET], [list(SWAPPER_DEPENDENCIES)]
+            [SWAPPER_MARKET, HYPERCORE_MARKET],
+            [list(SWAPPER_DEPENDENCIES), list(HYPERCORE_DEPENDENCIES)],
         ),
         gas_used,
     )
@@ -282,10 +435,22 @@ T = TypeVar("T")
 
 
 def verify(
-    ctx: Web3Context, stack: VaultStack, price_sources: PriceSources
-) -> list[str]:
+    ctx: Web3Context,
+    stack: VaultStack,
+    price_sources: PriceSources,
+    *,
+    max_step_usd: Decimal,
+) -> Verification:
     """Read a vault back and list how it differs from what `provision` sets up,
-    one problem per entry; empty means it checks out.
+    one problem per entry; no problems means it checks out.
+
+    The Hyper Core guards are read back from the vault
+    (`HyperCoreGuards.read_back`) rather than given, so a wrong V passes as
+    long as the guards agree with each other; the result carries them, for
+    the caller to show. The order cap is checked against `max_step_usd`, the
+    bot's `MAX_STEP_USD`: a cap below a full step would revert its orders.
+    Without readable guards, only the part of market 55 that does not depend
+    on them (the USDC spot token) is compared.
 
     A failed read is a problem too, not an exception, so the caller gets the
     whole picture rather than the first miss. Balance fuses are not checked:
@@ -316,8 +481,21 @@ def verify(
 
     vault = PlasmaVault(stack.plasma_vault)
     fuses = read_or_report("fuses", vault.get_fuses())
-    if fuses is not None and hyperevm.SWAPPER_FUSE not in fuses:
-        problems.append(f"swapper fuse {hyperevm.SWAPPER_FUSE} not added")
+    if fuses is not None:
+        for fuse in FUSES:
+            if fuse not in fuses:
+                problems.append(f"fuse {fuse} not added")
+
+    def compare_substrates(
+        name: str, granted: Sequence[bytes], expected: Sequence[bytes]
+    ) -> None:
+        """Append the difference of two substrate sets, if any, to `problems`."""
+        if set(granted) != set(expected):
+            missing = sorted("0x" + s.hex() for s in set(expected) - set(granted))
+            unexpected = sorted("0x" + s.hex() for s in set(granted) - set(expected))
+            problems.append(
+                f"{name} substrates: missing {missing}, unexpected {unexpected}"
+            )
 
     for name, market, expected in (
         ("swapper", SWAPPER_MARKET, SWAPPER_SUBSTRATES),
@@ -326,21 +504,46 @@ def verify(
         granted = read_or_report(
             f"{name} substrates", vault.get_market_substrates(market)
         )
-        if granted is not None and set(granted) != set(expected):
-            missing = sorted("0x" + s.hex() for s in set(expected) - set(granted))
-            unexpected = sorted("0x" + s.hex() for s in set(granted) - set(expected))
-            problems.append(
-                f"{name} substrates: missing {missing}, unexpected {unexpected}"
-            )
+        if granted is not None:
+            compare_substrates(name, granted, expected)
 
-    dependencies = read_or_report(
-        "swapper dependencies", vault.get_dependency_balance_graph(SWAPPER_MARKET)
+    guards: HyperCoreGuards | None = None
+    hypercore_granted = read_or_report(
+        "Hyper Core substrates", vault.get_market_substrates(HYPERCORE_MARKET)
     )
-    if dependencies is not None and list(dependencies) != list(SWAPPER_DEPENDENCIES):
-        problems.append(
-            f"swapper market depends on {dependencies},"
-            f" expected {list(SWAPPER_DEPENDENCIES)}"
+    if hypercore_granted is not None:
+        try:
+            guards = HyperCoreGuards.read_back(hypercore_granted)
+        except ValueError as exc:
+            problems.append(f"Hyper Core substrates: no guards to read back: {exc}")
+            if HYPERCORE_SPOT_TOKEN not in hypercore_granted:
+                problems.append(
+                    f"Hyper Core substrates: missing the USDC spot token"
+                    f" 0x{HYPERCORE_SPOT_TOKEN.hex()}"
+                )
+        else:
+            required = order_cap_usd6(max_step_usd)
+            if guards.max_order_usd6 < required:
+                problems.append(
+                    f"BTC order cap {guards.max_order_usd6} USD6 is below"
+                    f" {ORDER_CAP_STEPS} x MAX_STEP_USD ({required} USD6)"
+                )
+            compare_substrates("Hyper Core", hypercore_granted, guards.substrates())
+
+    for name, market, expected_dependencies in (
+        ("swapper", SWAPPER_MARKET, SWAPPER_DEPENDENCIES),
+        ("Hyper Core", HYPERCORE_MARKET, HYPERCORE_DEPENDENCIES),
+    ):
+        dependencies = read_or_report(
+            f"{name} dependencies", vault.get_dependency_balance_graph(market)
         )
+        if dependencies is not None and list(dependencies) != list(
+            expected_dependencies
+        ):
+            problems.append(
+                f"{name} market depends on {dependencies},"
+                f" expected {list(expected_dependencies)}"
+            )
 
     # The swapper fuse reads PlasmaVaultLib.getPriceOracleMiddleware() for its
     # USD value cap. If that were the global middleware rather than this
@@ -385,4 +588,4 @@ def verify(
         if price is not None and price.amount <= 0:
             problems.append(f"{symbol} priced at {price.amount}")
 
-    return problems
+    return Verification(problems=problems, guards=guards)

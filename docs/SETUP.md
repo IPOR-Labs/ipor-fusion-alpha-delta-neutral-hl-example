@@ -10,8 +10,9 @@ How to set up and run the alpha bot. To change or extend it, read
   Hyper Core accounts, where the keys belong. Before the first run.
 - [Creating and funding the vault](#creating-and-funding-the-vault) –
   `vault-admin`: create the Plasma Vault on HyperEVM mainnet, check it,
-  deposit, withdraw, show both legs; small vs big blocks. Once per vault,
-  before the first run; `verify`, `status` and the rest at any time.
+  deposit, withdraw, show both legs; the Hyper Core market and its guards;
+  small vs big blocks. Once per vault, before the first run; `verify`,
+  `status` and the rest at any time.
 - [Running](#running) – start the alpha bot; what startup checks; what a
   tick does and logs; the log format and what is masked in it.
 
@@ -69,7 +70,7 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 | `HL_AGENT_KEY` | key of the agent wallet that signs Hyper Core orders | yes |
 | `HL_MASTER_ADDRESS` | the Hyper Core account holding the margin and the short | yes |
 | `SCHEDULE_INTERVAL_SECONDS` | seconds between ticks, at least 1 | no (default 60) |
-| `MAX_STEP_USD` | largest USD notional either leg moves in one tick | no (default 25) |
+| `MAX_STEP_USD` | largest USD notional either leg moves in one tick; also sizes the vault's per-order cap (see [The Hyper Core market](#the-hyper-core-market)) | no (default 25) |
 | `PERP_LEVERAGE` | cross-margin leverage of the short; a whole number | no (default 3) |
 | `PERP_SLIPPAGE_BPS` | limit price distance from mid of the perp's orders, 1-9999 bps | no (default 50) |
 | `LOG_FORMAT` | `json` (one object per line) or `console` (for a person) | no (default: `console` when stderr is a terminal, else `json`) |
@@ -132,19 +133,26 @@ Refused at startup:
 ## Creating and funding the vault
 
 `vault-admin`: create the Plasma Vault on HyperEVM mainnet, check it,
-deposit into it, withdraw from it, show both legs. Once per vault, before
-the first run; `verify`, `status` and the rest at any time.
+deposit into it, withdraw from it, show both legs; the Hyper Core market
+and its guards. Once per vault, before the first run; `verify`, `status`
+and the rest at any time.
 
 - `uv run vault-admin <command>`:
-  - `provision [--name NAME] [--symbol SYMBOL]`: clone a vault from the
-    Fusion factory and set it up for the alpha bot (roles, swapper fuse,
-    balance fuses, market substrates, dependency graph, price sources),
-    then `verify` it. Prints the new addresses first: keep them
-    (`plasma_vault` goes into `PLASMA_VAULT_ADDRESS`). Defaults:
-    `DEFAULT_NAME` ("Delta-Neutral BTC Demo"), `DEFAULT_SYMBOL` ("dnBTCd").
+  - `provision --expected-tvl-usd V [--name NAME] [--symbol SYMBOL]`:
+    clone a vault from the Fusion factory and set it up for the alpha bot
+    (roles, swapper and Hyper Core fuses, balance fuses, market substrates,
+    dependency graph, price sources), then `verify` it. `V` is the TVL, in
+    USD, the Hyper Core guards are sized for (see
+    [The Hyper Core market](#the-hyper-core-market)); the prompt shows the
+    guards. Prints the new addresses first: keep them (`plasma_vault` goes
+    into `PLASMA_VAULT_ADDRESS`). Defaults: `DEFAULT_NAME` ("Delta-Neutral
+    BTC Demo"), `DEFAULT_SYMBOL` ("dnBTCd").
   - `verify --vault ADDRESS --price-manager ADDRESS`: read the vault back;
     prints each difference from what `provision` sets up, then `FAIL`, or
-    `PASS`.
+    `PASS`. It reads `V` back from the vault and checks the Hyper Core
+    guards against it and against `MAX_STEP_USD`. A `V` the guards agree on
+    passes, whatever it is, so it prints the guards it read first: check
+    them yourself. Every command that runs `verify` prints them.
   - `deposit --vault ADDRESS --price-manager ADDRESS --usdc AMOUNT`:
     `verify`, then deposit the alpha bot signer's USDC. Refuses a vault that
     fails `verify`. The shares are priced at the vault's total assets, so
@@ -220,7 +228,9 @@ the first run; `verify`, `status` and the rest at any time.
       `withdraw_shares_to_release` (`null` without a WithdrawManager).
       Every key is always present.
 - `provision`, `verify`, `request-withdraw`, `release` and `big-blocks-off`
-  read `PROVIDER_URL` and `PRIVATE_KEY` only (environment or `.env`).
+  read `PROVIDER_URL` and `PRIVATE_KEY` only (environment or `.env`), plus
+  the optional `MAX_STEP_USD` for all but `big-blocks-off` (`verify` runs
+  inside the others).
   `deposit`, `redeem` and `status` read the alpha bot's whole
   configuration ([Configuration](#configuration)), `HL_AGENT_KEY` included:
   the configuration requires it, and `status` builds the Hyper Core client
@@ -247,6 +257,61 @@ the first run; `verify`, `status` and the rest at any time.
   "hyperliquid evm"). Third-party RPC providers identify differently, so use
   `https://rpc.hyperliquid.xyz/evm` for this tool.
 - Exit status: 0 done, 1 failed or declined, 2 refused.
+
+### The Hyper Core market
+
+What `provision` sets up for the hedge: Fusion market 55, where the vault
+is its own Hyper Core account. For anyone choosing `V` or changing
+`MAX_STEP_USD`.
+
+- Hyper Core (Hyperliquid's exchange) has no contracts. The vault reaches it
+  through fuses that queue actions for Core (CoreWriter) and through read
+  precompiles: fixed HyperEVM addresses (`0x800` and up) that answer with
+  Core state, such as the vault's balances, positions and prices. Core
+  executes a queued action in a later block, so a sent transaction proves
+  only that the action was queued.
+- Fuses (`hyperevm.py`): deposit (EVM USDC to the vault's Core spot
+  balance), margin (USDC between Core spot and perp), order, cancel (the
+  only way to remove a resting order), and the balance fuse that values the
+  Core account: Core spot USDC plus the perp account value (margin and
+  unrealized PnL). Market 55 depends on the ERC20 market (7): USDC moved
+  to or from Core changes the vault's EVM balance.
+- Substrates: Core USDC (token 0, priced as `hyperevm.USDC`), the BTC perp
+  (`hyperevm.BTC_PERP_ASSET`, 0), and the guards below, sized from `V`.
+  Every other setting of the market keeps its contract default.
+
+| Guard | Value | What it stops |
+|---|---|---|
+| BTC per-order cap | `ORDER_CAP_STEPS` (2) × `MAX_STEP_USD` | an order larger than a step plus price drift |
+| BTC position cap | `V` | a short that keeps growing past the vault's size |
+| margin transfer cap (`MaxUsdClassTransferUsd6`) | `V` | one oversized move between Core spot and perp; required by the margin fuse |
+| NAV-jump floor (`NavJumpFloorUsd6`) | `V` / `NAV_JUMP_FLOOR_DIVISOR` (100) | see below |
+
+- The NAV-jump breaker: every valuation of market 55 compares the live
+  Core value with the value stored at the last refresh, and reverts when
+  the difference exceeds both 50 % of the stored value (`MaxNavJumpBps`,
+  default) and the floor. Without a floor, a small vault trips it on a few
+  dollars of noise; the contracts' guidance is 0.5-1 % of the expected TVL.
+- Choose `V` as the TVL you expect; `provision` refuses less than $1, or
+  less than the per-order cap (one order may not exceed the position). A
+  vault that grows well past `V` hits the position cap first: re-grant
+  the market's substrates with a larger `V` before it does.
+- A re-grant replaces the market's whole substrate set, and `verify`
+  rebuilds that set from the position cap it reads back. So grant all of
+  it, as `provision` builds it (`HyperCoreGuards.substrates()` in
+  `provisioning.py`, for the new `V`), in one `grantMarketSubstrates` call
+  (FUSE_MANAGER): a position cap raised alone leaves the margin
+  transfer cap and the NAV-jump floor at the old `V`, and `verify` fails.
+- Raising `MAX_STEP_USD` above half the per-order cap makes `verify`
+  fail: full steps would be refused by the order fuse. `deposit`,
+  `request-withdraw`, `release` and `redeem` run `verify` first, so they
+  refuse too, until the substrates are re-granted or `MAX_STEP_USD` is
+  lowered again. `vault-admin` refuses a `MAX_STEP_USD` below the dust
+  floor (`PERP_MIN_TRADE_USD`, $10), as the alpha bot does.
+- **Planned:** the alpha bot hedges through this market instead of the
+  agent wallet (see [Hyper Core: master account and agent
+  wallet](#hyper-core-master-account-and-agent-wallet)); until then, the
+  market is set up but unused.
 
 ### Withdrawing
 

@@ -1,7 +1,7 @@
 """Operator commands for the mainnet vault: provision it, verify it, deposit,
 withdraw, and show where the strategy stands.
 
-    uv run vault-admin provision [--name ...] [--symbol ...]
+    uv run vault-admin provision --expected-tvl-usd 160 [--name ...] [--symbol ...]
     uv run vault-admin verify --vault 0x... --price-manager 0x...
     uv run vault-admin deposit --vault 0x... --price-manager 0x... --usdc 87
     uv run vault-admin request-withdraw --vault 0x... --price-manager 0x... \
@@ -72,6 +72,7 @@ from delta_neutral_alpha.config import (
     ConfigError,
     is_local_rpc,
     load_config,
+    parse_max_step_usd,
     read_secret,
 )
 from delta_neutral_alpha.core_venue import FundingEntry
@@ -80,10 +81,15 @@ from delta_neutral_alpha.logging_config import units_to_str, usd_to_str
 from delta_neutral_alpha.perp_leg import PerpLeg
 from delta_neutral_alpha.provisioning import (
     ERC20_MARKET,
+    USD6,
+    USD_DECIMALS,
+    HyperCoreGuards,
     PriceSources,
     VaultStack,
+    Verification,
     clone_vault,
     configure_vault,
+    order_cap_usd6,
     scrub_urls,
     verify,
 )
@@ -329,23 +335,62 @@ def confirm(prompt: str) -> bool:
     return input(f"{prompt} Type 'yes' to proceed: ").strip() == "yes"
 
 
-def report(problems: list[str]) -> int:
-    """Print `verify`'s findings and PASS or FAIL; the process exit code."""
-    for problem in problems:
+def report(verification: Verification) -> int:
+    """Print the guards `verify` read back, its findings, and PASS or FAIL;
+    the process exit code. The guards first: `verify` passes any V the
+    guards agree on, so the operator is the one to check it."""
+    if verification.guards is not None:
+        print(f"Hyper Core guards: {format_guards(verification.guards)}")
+    for problem in verification.problems:
         print(problem)
-    if problems:
-        print(f"FAIL: {len(problems)} problem(s)")
+    if verification.problems:
+        print(f"FAIL: {len(verification.problems)} problem(s)")
         return 1
     print("PASS")
     return 0
 
 
+def provision_guards(raw_expected_tvl: str, max_step_usd: Decimal) -> HyperCoreGuards:
+    """The Hyper Core guards for `--expected-tvl-usd` and the bot's
+    `MAX_STEP_USD`; `ConfigError` for a value they refuse."""
+    expected_tvl = parse_units(raw_expected_tvl, "--expected-tvl-usd", USD_DECIMALS)
+    try:
+        return HyperCoreGuards(
+            expected_tvl_usd6=expected_tvl,
+            max_order_usd6=order_cap_usd6(max_step_usd),
+        )
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def format_guards(guards: HyperCoreGuards) -> str:
+    """The guards in dollars, as `provision`'s prompt and `report` name
+    them: to the cent, or to the digit a value needs, so that what the
+    operator reads is what is granted."""
+
+    def usd(usd6: int) -> str:
+        value = Fraction(usd6, USD6)
+        places = next(
+            p for p in range(2, USD_DECIMALS + 1) if (value * 10**p).denominator == 1
+        )
+        return format_usd(value, places)
+
+    return (
+        f"BTC order cap {usd(guards.max_order_usd6)}, BTC position and margin"
+        f" transfer cap {usd(guards.expected_tvl_usd6)}, NAV-jump floor"
+        f" {usd(guards.nav_jump_floor_usd6)}"
+    )
+
+
 def cmd_provision(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
     """Clone in a big block, configure, then verify; the exit code."""
     signer = _signer(ctx)
+    max_step_usd = parse_max_step_usd(env)
+    guards = provision_guards(args.expected_tvl_usd, max_step_usd)
     if not confirm(
         f"Clone '{args.name}' ({args.symbol}) on HyperEVM mainnet, owned by"
-        f" {signer}. Not resumable: a failed run leaves a vault behind."
+        f" {signer}, with {format_guards(guards)}. Not resumable: a failed run"
+        f" leaves a vault behind."
     ):
         return 1
     gas_used: dict[str, int] = {}
@@ -368,16 +413,29 @@ def cmd_provision(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, 
         lambda: big_blocks_flag(ctx, signer),
         lambda: mined_nonce(ctx, signer),
     )
-    configure_vault(ctx, instance, MAINNET_PRICE_SOURCES, gas_used=gas_used)
+    configure_vault(ctx, instance, MAINNET_PRICE_SOURCES, guards, gas_used=gas_used)
     for label, gas in gas_used.items():
         print(f"gas {label}: {gas}")
-    return report(
-        verify(ctx, VaultStack.from_instance(instance), MAINNET_PRICE_SOURCES)
-    )
+    return report(verify_vault(ctx, VaultStack.from_instance(instance), max_step_usd))
 
 
 def cmd_verify(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
-    return report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES))
+    return report(verify_from_args(ctx, args, env))
+
+
+def verify_vault(
+    ctx: Web3Context, stack: VaultStack, max_step_usd: Decimal
+) -> Verification:
+    """`verify` against the mainnet price sources and the bot's step."""
+    return verify(ctx, stack, MAINNET_PRICE_SOURCES, max_step_usd=max_step_usd)
+
+
+def verify_from_args(
+    ctx: Web3Context, args: argparse.Namespace, env: Mapping[str, str]
+) -> Verification:
+    """`verify_vault` of the stack `--vault` and `--price-manager` name, with
+    the environment's `MAX_STEP_USD`."""
+    return verify_vault(ctx, _read_stack(ctx, args), parse_max_step_usd(env))
 
 
 def read_vault_drift(
@@ -416,7 +474,7 @@ def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
     `confirm_at_cached_nav`'s."""
     signer = _signer(ctx)
     amount = parse_usdc(args.usdc)
-    if report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES)):
+    if report(verify_from_args(ctx, args, env)):
         print(f"refusing to deposit into {args.vault}", file=sys.stderr)
         return 1
     usdc = ERC20(hyperevm.USDC)
@@ -489,12 +547,12 @@ def read_ubtc_price_age(ctx: Web3Context, price_manager: ChecksumAddress) -> int
 
 
 def withdraw_stack(
-    ctx: Web3Context, args: argparse.Namespace
+    ctx: Web3Context, args: argparse.Namespace, env: Mapping[str, str]
 ) -> tuple[PlasmaVault, WithdrawManager] | None:
     """`--vault`, verified as `deposit` verifies it, and its WithdrawManager
     (`withdraw_manager`); `None` if `verify` fails, `ConfigError` if the vault
     has no WithdrawManager."""
-    if report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES)):
+    if report(verify_from_args(ctx, args, env)):
         print(f"refusing to withdraw from {args.vault}", file=sys.stderr)
         return None
     vault = PlasmaVault(args.vault)
@@ -511,7 +569,7 @@ def cmd_request_withdraw(
     replaces the signer's earlier one and restarts its window; refused while
     that one is released and redeemable."""
     signer = _signer(ctx)
-    stack = withdraw_stack(ctx, args)
+    stack = withdraw_stack(ctx, args, env)
     if stack is None:
         return 1
     vault, manager = stack
@@ -655,7 +713,7 @@ def cmd_release(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
     `--drop-released` (for a release whose redeem never came). Checked before
     the prompt and again after it, with the timestamp taken then."""
     signer = _signer(ctx)
-    stack = withdraw_stack(ctx, args)
+    stack = withdraw_stack(ctx, args, env)
     if stack is None:
         return 1
     vault, manager = stack
@@ -738,7 +796,7 @@ def cmd_redeem(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
     is `confirm_at_cached_nav`'s; the request is read and checked again after
     it."""
     signer = _signer(ctx)
-    stack = withdraw_stack(ctx, args)
+    stack = withdraw_stack(ctx, args, env)
     if stack is None:
         return 1
     vault, manager = stack
@@ -1445,6 +1503,11 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     provision = commands.add_parser("provision", help="clone and set up a vault")
+    provision.add_argument(
+        "--expected-tvl-usd",
+        required=True,
+        help="the TVL the Hyper Core guards are sized for, e.g. 160",
+    )
     provision.add_argument("--name", default=DEFAULT_NAME)
     provision.add_argument("--symbol", default=DEFAULT_SYMBOL)
     provision.set_defaults(run=cmd_provision)

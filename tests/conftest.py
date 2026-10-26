@@ -19,8 +19,14 @@ from ipor_fusion import (
 from web3.exceptions import ContractLogicError
 
 from delta_neutral_alpha import hyperevm
+from delta_neutral_alpha.config import DEFAULT_MAX_STEP_USD
 from delta_neutral_alpha.dex import encode_path, exact_input_calldata, read_executor
-from delta_neutral_alpha.provisioning import PriceSources, provision
+from delta_neutral_alpha.provisioning import (
+    HyperCoreGuards,
+    PriceSources,
+    order_cap_usd6,
+    provision,
+)
 from delta_neutral_alpha.spot_leg import (
     DEADLINE_BUFFER_SECONDS,
     OnChainCapOnlyGuard,
@@ -55,6 +61,12 @@ SANDBOX_MIN_TRADE_USD = 1.0
 
 SANDBOX_PRICE_SOURCES = PriceSources(
     usdc=price_feed.USDC_FEED, ubtc=price_feed.UBTC_FEED
+)
+# The bot's default step, so that `verify` passes with an empty environment,
+# as vault-admin's fork tests run it. V is the deposit (USDC at $1).
+SANDBOX_MAX_STEP_USD = DEFAULT_MAX_STEP_USD
+SANDBOX_GUARDS = HyperCoreGuards(
+    expected_tvl_usd6=DEPOSIT_USDC, max_order_usd6=order_cap_usd6(SANDBOX_MAX_STEP_USD)
 )
 
 # HyperEVM block gas limits; a big block goes only to a sender with the
@@ -168,8 +180,8 @@ class Sandbox:
 
 @pytest.fixture(scope="session")
 def sandbox(anvil: AnvilForkContainer, alpha_ctx: Web3Context) -> Sandbox:
-    """A vault cloned via the real FusionFactory and provisioned for the spot
-    leg by the same code as the mainnet vault, over stub price feeds."""
+    """A vault cloned via the real FusionFactory and provisioned for both legs
+    by the same code as the mainnet vault, over stub price feeds."""
     # Price feeds. USDC is pinned at $1 and UBTC derived from the pools the
     # swap trades against — that pair makes USDC the unit of account, which is
     # what the USDC-margined hedge measures in too. Installed before
@@ -184,6 +196,7 @@ def sandbox(anvil: AnvilForkContainer, alpha_ctx: Web3Context) -> Sandbox:
         name="Delta-Neutral BTC Sandbox",
         symbol="dnBTCs",
         price_sources=SANDBOX_PRICE_SOURCES,
+        guards=SANDBOX_GUARDS,
     )
     instance = provisioned.instance
 

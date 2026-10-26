@@ -60,7 +60,9 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   a large holder by impersonation. No mainnet funds or keys involved.
 - The sandbox vault is set up by `provisioning.provision` (`clone_vault`,
   then `configure_vault`: roles, fuses, substrates, dependency graph, price
-  sources), the same code `vault-admin provision` runs on mainnet. The
+  sources), the same code `vault-admin provision` runs on mainnet. Its
+  Hyper Core guards are `SANDBOX_GUARDS` (`tests/conftest.py`): `V` is the
+  deposit, the order cap is sized for `DEFAULT_MAX_STEP_USD`. The
   tests check the gas of each of its transactions against mainnet's block
   limits: only the clone may need a big block.
 - `tests/test_vault_admin.py`: the mainnet refusals (one of them against
@@ -70,6 +72,22 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   assert it finds none. Not checked: balance fuses (their only SDK read
   replays events from block 0) and price feed freshness (the USDC feed
   reports `updatedAt` 0).
+- Hyper Core guards (`provisioning.HyperCoreGuards`): two numbers, `V`
+  and the order cap, determine the whole market-55 substrate set
+  (`substrates()`, pinned to literal values in
+  `tests/test_provisioning.py`). `verify` takes neither: `read_back`
+  decodes them from the granted BTC position and order caps (a
+  `ValueError` says why it cannot), then the granted set must equal the one
+  rebuilt from them, so a guard that disagrees with the others is
+  reported. `verify` returns a `Verification`: the problems and the guards
+  read back, which `vault_admin.report` prints. A new guard goes into `substrates()`; if it needs a number
+  `V` does not determine, it becomes a field, and `read_back` must recover
+  it. The order cap is checked against `MAX_STEP_USD` (`order_cap_usd6`).
+- Hyper Core precompiles (`tests/core_precompiles.py`): on the fork they
+  are empty accounts, and a market-55 valuation reverts on the empty
+  answer. A test that refreshes market 55 installs stubs first (`install_*`;
+  each answers every call with one constant) and asserts the value the
+  stubs imply, never 0.
 - `FORK_CACHE_DIR` (optional): makes repeated runs much faster. Unset,
   every run forks the latest block and fetches all the state it reads from
   `FORK_PROVIDER_URL` again. Set, the first run pins the latest block in

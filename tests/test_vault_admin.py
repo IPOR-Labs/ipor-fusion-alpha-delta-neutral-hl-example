@@ -12,6 +12,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from types import SimpleNamespace
+from collections.abc import Callable
 from typing import Any, cast
 
 import pytest
@@ -49,7 +50,7 @@ from tests.test_config import env
 from tests.test_tick import _UBTC, _USDC, MID, StubSpotLeg, bot
 from tests.test_tick import config as tick_config
 from delta_neutral_alpha.logging_config import usd_to_str
-from delta_neutral_alpha.provisioning import scrub_urls
+from delta_neutral_alpha.provisioning import HyperCoreGuards, Verification, scrub_urls
 from delta_neutral_alpha.spot_leg import SpotLeg
 from delta_neutral_alpha.vault_admin import (
     Status,
@@ -61,12 +62,15 @@ from delta_neutral_alpha.vault_admin import (
     _node_identity,
     big_blocks_flag,
     cmd_deposit,
+    cmd_provision,
     cmd_redeem,
     cmd_release,
     cmd_request_withdraw,
     cmd_status,
+    cmd_verify,
     format_age,
     format_funding,
+    format_guards,
     format_signed_usd,
     format_status,
     format_usd,
@@ -74,6 +78,7 @@ from delta_neutral_alpha.vault_admin import (
     json_output,
     _parser,
     parse_since,
+    provision_guards,
     parse_units,
     parse_usdc,
     read_cache_drift,
@@ -86,6 +91,7 @@ from delta_neutral_alpha.vault_admin import (
     status_fields,
     refuse_unless_mainnet,
     refuse_unless_redeemable,
+    report,
     set_big_blocks,
     with_big_blocks,
     withdraw_manager,
@@ -1221,6 +1227,153 @@ def test_json_output_follows_the_flag_else_stdout(
 )
 def test_status_takes_json_or_no_json(argv: list[str], flag: bool | None):
     assert _parser().parse_args(["status", *argv]).json is flag
+
+
+def test_provision_needs_the_expected_tvl():
+    with pytest.raises(SystemExit):
+        _parser().parse_args(["provision"])
+
+
+def test_provision_sizes_the_order_cap_from_max_step_usd():
+    guards = provision_guards("160", Decimal(30))
+    assert guards.expected_tvl_usd6 == 160_000_000
+    assert guards.max_order_usd6 == 60_000_000
+
+
+def test_provision_accepts_an_expected_tvl_of_a_dollar_and_a_matching_step():
+    # $1 is the smallest V; the order cap may then be at most $1 too.
+    guards = provision_guards("1", Decimal("0.5"))
+    assert (guards.expected_tvl_usd6, guards.max_order_usd6) == (1_000_000, 1_000_000)
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ("0.5", "at least \\$1"),
+        ("-160", "positive"),
+        ("lots", "must be a number"),
+        ("1.0000001", "decimal"),
+        # A typo the SDK's 88-bit cap field cannot hold: refused before the
+        # clone, not by the substrate grant after it.
+        ("1" + "0" * 21, "max_position_notional_usd6"),
+    ],
+)
+def test_provision_refuses_a_bad_expected_tvl(raw: str, message: str):
+    with pytest.raises(ConfigError, match=message):
+        provision_guards(raw, Decimal(25))
+
+
+def test_provision_refuses_an_order_cap_above_v():
+    with pytest.raises(ConfigError, match="above the position cap"):
+        provision_guards("40", Decimal(25))
+
+
+def test_the_provision_prompt_names_every_guard_as_granted():
+    # The floor is $15.005: rounded to the cent, the prompt would show a
+    # value other than the one granted.
+    guards = provision_guards("1500.5", Decimal("25.005"))
+    assert format_guards(guards) == (
+        "BTC order cap $50.01, BTC position and margin transfer cap $1,500.50,"
+        " NAV-jump floor $15.005"
+    )
+
+
+def test_provision_prompts_with_the_environment_s_max_step_usd(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Declined at the prompt, so nothing is sent."""
+    prompts: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "")
+    args = Namespace(expected_tvl_usd="160", name="n", symbol="s")
+    ctx = cast(Web3Context, SimpleNamespace(signer=SIGNER))
+    assert cmd_provision(args, ctx, {"MAX_STEP_USD": "30"}) == 1
+    assert "BTC order cap $60.00" in prompts[0]
+
+
+class VerifyCalls:
+    """Stands in for `vault_admin.verify`: records `max_step_usd`, finds a
+    problem, so a command stops right after verifying."""
+
+    def __init__(self) -> None:
+        self.max_step_usd: list[Decimal] = []
+
+    def __call__(self, ctx, stack, price_sources, *, max_step_usd: Decimal):
+        self.max_step_usd.append(max_step_usd)
+        return Verification(problems=["stub problem"], guards=None)
+
+
+@pytest.fixture
+def verify_calls(monkeypatch: pytest.MonkeyPatch) -> VerifyCalls:
+    calls = VerifyCalls()
+    monkeypatch.setattr("delta_neutral_alpha.vault_admin.verify", calls)
+    monkeypatch.setattr(
+        "delta_neutral_alpha.vault_admin._read_stack", lambda ctx, args: None
+    )
+    return calls
+
+
+STUB_VAULT = Web3.to_checksum_address("0x" + "cd" * 20)
+
+
+def test_verify_takes_max_step_usd_from_the_environment(verify_calls: VerifyCalls):
+    args = Namespace(vault=STUB_VAULT, price_manager=STUB_VAULT)
+    assert cmd_verify(args, cast(Web3Context, None), {"MAX_STEP_USD": "30"}) == 1
+    assert verify_calls.max_step_usd == [Decimal(30)]
+
+
+def test_deposit_verifies_with_the_environment_s_max_step_usd(
+    verify_calls: VerifyCalls,
+):
+    ctx = cast(Web3Context, SimpleNamespace(signer=SIGNER))
+    args = deposit_args(STUB_VAULT, STUB_VAULT)
+    assert cmd_deposit(args, ctx, {"MAX_STEP_USD": "30"}) == 1
+    assert verify_calls.max_step_usd == [Decimal(30)]
+
+
+@pytest.mark.parametrize("command", [cmd_request_withdraw, cmd_release, cmd_redeem])
+def test_withdrawals_verify_with_the_environment_s_max_step_usd(
+    verify_calls: VerifyCalls, command: Callable[..., int]
+):
+    args = Namespace(vault=STUB_VAULT, price_manager=STUB_VAULT)
+    ctx = cast(Web3Context, SimpleNamespace(signer=SIGNER))
+    assert command(args, ctx, {"MAX_STEP_USD": "30"}) == 1
+    assert verify_calls.max_step_usd == [Decimal(30)]
+
+
+def test_provision_configures_and_verifies_with_the_environment_s_step(
+    verify_calls: VerifyCalls, monkeypatch: pytest.MonkeyPatch
+):
+    """Past the prompt, over stubs: the guards `configure_vault` grants and
+    the step `verify` checks them against both come from MAX_STEP_USD."""
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    instance = SimpleNamespace(
+        plasma_vault=STUB_VAULT, access_manager=STUB_VAULT, price_manager=STUB_VAULT
+    )
+    monkeypatch.setattr("delta_neutral_alpha.vault_admin._exchange", lambda env: None)
+    monkeypatch.setattr(
+        "delta_neutral_alpha.vault_admin.with_big_blocks",
+        lambda action, *rest: instance,
+    )
+    granted: list[HyperCoreGuards] = []
+    monkeypatch.setattr(
+        "delta_neutral_alpha.vault_admin.configure_vault",
+        lambda ctx, instance, sources, guards, *, gas_used: granted.append(guards),
+    )
+    args = Namespace(expected_tvl_usd="160", name="n", symbol="s")
+    ctx = cast(Web3Context, SimpleNamespace(signer=SIGNER))
+    assert cmd_provision(args, ctx, {"MAX_STEP_USD": "30"}) == 1
+    assert granted == [
+        HyperCoreGuards(expected_tvl_usd6=160_000_000, max_order_usd6=60_000_000)
+    ]
+    assert verify_calls.max_step_usd == [Decimal(30)]
+
+
+def test_the_report_shows_the_guards_read_back(capsys: pytest.CaptureFixture[str]):
+    guards = HyperCoreGuards(expected_tvl_usd6=160_000_000, max_order_usd6=50_000_000)
+    assert report(Verification(problems=[], guards=guards)) == 0
+    assert capsys.readouterr().out == (
+        f"Hyper Core guards: {format_guards(guards)}\nPASS\n"
+    )
 
 
 def test_usage_names_the_command_not_the_file(monkeypatch: pytest.MonkeyPatch):
