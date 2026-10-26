@@ -166,6 +166,13 @@ def alpha_ctx(anvil: AnvilForkContainer) -> Web3Context:
     return Web3Context.from_url(url=anvil.http_url, private_key=TEST_PRIVATE_KEY)
 
 
+def give_usdc(anvil: AnvilForkContainer, amount: Amount) -> None:
+    """Transfer `amount` USDC from the whale to the test wallet."""
+    anvil.set_balance(WHALE, 10**19)  # gas for the impersonated whale
+    whale_ctx = ForkedWeb3Context.from_url(url=anvil.http_url, impersonate=WHALE)
+    ERC20(hyperevm.USDC).transfer(TEST_WALLET, amount).send(whale_ctx)
+
+
 @dataclass(slots=True)
 class Sandbox:
     instance: FusionInstance
@@ -217,10 +224,7 @@ def funded_sandbox(
     anvil: AnvilForkContainer, alpha_ctx: Web3Context, sandbox: Sandbox
 ) -> Sandbox:
     """The sandbox with USDC deposited: whale -> test wallet -> vault."""
-    anvil.set_balance(WHALE, 10**19)  # gas for the impersonated whale
-    whale_ctx = ForkedWeb3Context.from_url(url=anvil.http_url, impersonate=WHALE)
-    ERC20(hyperevm.USDC).transfer(TEST_WALLET, DEPOSIT_USDC).send(whale_ctx)
-
+    give_usdc(anvil, DEPOSIT_USDC)
     sandbox.usdc.approve(sandbox.instance.plasma_vault, DEPOSIT_USDC).send(alpha_ctx)
     sandbox.vault.deposit(DEPOSIT_USDC, TEST_WALLET).send(alpha_ctx)
     return sandbox

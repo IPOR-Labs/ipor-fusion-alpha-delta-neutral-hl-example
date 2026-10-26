@@ -41,11 +41,11 @@ from tests.conftest import (
     SANDBOX_PRICE_SOURCES,
     Sandbox,
     assert_fits_small_block,
+    give_usdc,
     latest_timestamp,
 )
-from tests.constants import TEST_WALLET, WHALE
+from tests.constants import TEST_WALLET
 from tests.core_stubs import StubVenue, funding_entry, short_position
-from tests.forked_context import ForkedWeb3Context
 from tests.test_config import env
 from tests.test_tick import _UBTC, _USDC, MID, StubSpotLeg, bot
 from tests.test_tick import config as tick_config
@@ -464,12 +464,6 @@ def test_deposit_refuses_more_than_the_signer_holds(
     assert allowance_to(alpha_ctx, vault) == allowed
 
 
-def fund_test_wallet(anvil: AnvilForkContainer, usdc_units: int) -> None:
-    anvil.set_balance(WHALE, 10**19)  # gas for the impersonated whale
-    whale_ctx = ForkedWeb3Context.from_url(url=anvil.http_url, impersonate=WHALE)
-    ERC20(hyperevm.USDC).transfer(TEST_WALLET, Amount(usdc_units)).send(whale_ctx)
-
-
 @pytest.mark.usefixtures("restore_chain")  # the whale's USDC and the feed
 def test_deposit_shows_the_cache_drift_and_the_price_age_in_the_prompt(
     anvil: AnvilForkContainer,
@@ -483,7 +477,7 @@ def test_deposit_shows_the_cache_drift_and_the_price_age_in_the_prompt(
     )
     prompts: list[str] = []
     monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "")
-    fund_test_wallet(anvil, 10**6)
+    give_usdc(anvil, Amount(10**6))
     hour_ago = latest_timestamp(alpha_ctx) - 3600
     price_feed.install_fixed_feed(
         anvil, price_feed.UBTC_FEED, sandbox.ubtc_feed_answer, hour_ago
@@ -543,7 +537,7 @@ def test_deposit_deposits(
         "delta_neutral_alpha.vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES
     )
     monkeypatch.setattr("builtins.input", lambda prompt: "yes")
-    fund_test_wallet(anvil, 10**6)
+    give_usdc(anvil, Amount(10**6))
     vault = sandbox.instance.plasma_vault
     shares_before = sandbox.vault.balance_of(TEST_WALLET).call(alpha_ctx)
     usdc_before = sandbox.usdc.balance_of(TEST_WALLET).call(alpha_ctx)
