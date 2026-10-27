@@ -1240,7 +1240,8 @@ def read_status(
     The reads are not pinned to one block: a tick trading between the spot
     leg's reads and the totals shows part of its trade as cache drift."""
     margin_usd = perp.require_funded()
-    short_btc = perp.read_short_btc()
+    # An isolated short is shown, not refused: nothing here trades on it.
+    short_btc = perp.read_short_btc(cross_required=False)
     idle_usdc = spot.read_idle_usdc()
     held_ubtc = spot.read_position_ubtc()
     usdc_per_ubtc = spot.usdc_per_ubtc()

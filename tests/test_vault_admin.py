@@ -1551,6 +1551,22 @@ def test_usage_names_the_command_not_the_file(monkeypatch: pytest.MonkeyPatch):
     assert _parser().format_usage().startswith("usage: vault-admin ")
 
 
+def test_status_shows_an_isolated_short_the_tick_refuses():
+    # Status sends nothing, so it reports the short the tick will not trade.
+    venue = StubVenue(mid=MID, position=short_position("0.0002", is_cross=False))
+    read = read_status(
+        StubSpotLeg(idle_usdc=100 * _USDC),
+        PerpLeg(venue, tick_config().perp),
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+        since_ms=0,
+        totals=FakeTotals(),
+        withdrawal=None,
+        depositor=DEPOSITOR,
+    )
+    assert read.short_btc == Decimal("0.0002")
+
+
 def test_status_reads_what_the_tick_reads():
     """Same stubs through `read_status` and `AlphaBot.tick`: the numbers the
     command prints are the ones the bot acts on."""

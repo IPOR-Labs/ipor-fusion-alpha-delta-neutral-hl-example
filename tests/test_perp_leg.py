@@ -34,7 +34,6 @@ DEFAULT_MIN_TRADE_USD = Decimal(10)
 
 def _config(
     min_trade_usd: Decimal = DEFAULT_MIN_TRADE_USD,
-    leverage: int = 3,
     coin: str = "BTC",
     address: str = MASTER_ADDRESS,
     perp_slippage_bps: int = SLIPPAGE_BPS,
@@ -42,7 +41,6 @@ def _config(
     return PerpLegConfig(
         coin=coin,
         address=address,
-        leverage=leverage,
         perp_slippage_bps=perp_slippage_bps,
         min_trade_usd=min_trade_usd,
     )
@@ -313,6 +311,15 @@ def test_long_position_refuses_to_step() -> None:
     assert venue.orders == []
 
 
+def test_isolated_margin_refuses_to_step() -> None:
+    # An isolated short is backed by its own margin only, and nothing here tops
+    # it up: a rally could liquidate it while the account holds free margin.
+    venue = StubVenue(position=short_position("0.001", is_cross=False))
+    with pytest.raises(CoreVenueError, match="isolated margin"):
+        _leg(venue).step_towards(Decimal("0.002"))
+    assert venue.orders == []
+
+
 def test_non_positive_mid_raises() -> None:
     # A zero mid would collapse every notional under the dust floor and read as
     # "converged" forever.
@@ -335,19 +342,13 @@ def test_non_positive_max_step_raises() -> None:
         _leg(StubVenue()).step_towards(Decimal("0.001"), max_step_usd=Decimal(0))
 
 
-def test_apply_leverage_uses_the_config() -> None:
-    venue = StubVenue()
-    _leg(venue, leverage=3).apply_leverage()
-    assert venue.leverages == [("BTC", 3, True)]  # cross, per the protocol default
+def test_read_leverage_comes_from_the_venue_position() -> None:
+    venue = StubVenue(position=short_position("0.001", leverage=40))
+    assert _leg(venue).read_leverage() == 40
 
 
-def test_apply_leverage_refuses_an_unfunded_account() -> None:
-    # An unfunded account answers a leverage write with "does not exist", which
-    # reads as a signing bug; the funded check turns it into a clear failure.
-    venue = StubVenue(account_value=Decimal(0))
-    with pytest.raises(CoreVenueError, match="no funded Core account"):
-        _leg(venue).apply_leverage()
-    assert venue.leverages == []  # nothing signed
+def test_read_leverage_is_none_when_flat() -> None:
+    assert _leg(StubVenue(position=None)).read_leverage() is None
 
 
 # which account, which coin
@@ -396,20 +397,6 @@ def test_a_non_crossing_limit_price_raises() -> None:
     with pytest.raises(ValueError, match="does not cross"):
         leg.step_towards(Decimal(100))
     assert venue.orders == []
-
-
-@pytest.mark.parametrize("leverage", [3.0, True, "3"])
-def test_config_rejects_a_non_int_leverage(leverage: object) -> None:
-    # A float 3.0 is msgpack-hashed as a float while the venue hashes its own
-    # integer parse: the signature then recovers to the wrong address and the
-    # exchange answers "account does not exist".
-    with pytest.raises(ValueError, match="plain int"):
-        _config(leverage=leverage)  # type: ignore[arg-type]
-
-
-def test_config_rejects_leverage_below_one() -> None:
-    with pytest.raises(ValueError, match=">= 1"):
-        _config(leverage=0)
 
 
 @pytest.mark.parametrize("bps", [0, 10_000, 20_000])

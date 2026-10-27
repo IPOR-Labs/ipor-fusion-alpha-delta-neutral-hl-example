@@ -75,13 +75,11 @@ def require_positive(name: str, value: Decimal) -> None:
 
 
 def require_plain_int(name: str, value: object) -> None:
-    """Reject a float (or a bool) where the venue wants an integer.
+    """Reject a float (or a bool) where an integer is meant.
 
-    Not pedantry: a float `3.0` is msgpack-hashed as a float while the venue
-    hashes its own integer parse, so the signature recovers to the wrong
-    address and the exchange answers "account does not exist" -- never "wrong
-    type". Both ends of the config-to-wire path check it, since a caller that
-    skips the config dataclass reaches the wrapper directly."""
+    Neither fails on its own: a float `3.0` passes every range check, and a
+    bool is an `int` to `isinstance`, so either would travel on as a
+    plausible integer."""
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValueError(f"{name} must be a plain int; got {value!r}")
 
@@ -102,6 +100,13 @@ class VenuePerpPosition:
     # None when the venue reports no liquidation price (a legitimate state, e.g.
     # excess cross-margin equity -- not an error)
     liquidation_px: Decimal | None
+    # The leverage the venue holds the position at; Core's default unless set
+    # on the account. The bot never sets it, so it behaves the same on a
+    # vault's Core account, where CoreWriter has no action for it.
+    leverage: int
+    # Cross margin: the whole account backs the position. False is isolated,
+    # where only the margin assigned to it does.
+    is_cross: bool
 
     def __post_init__(self) -> None:
         if self.szi == 0:
@@ -115,6 +120,9 @@ class VenuePerpPosition:
         require_positive("entry_px", self.entry_px)
         if self.liquidation_px is not None:
             require_positive("liquidation_px", self.liquidation_px)
+        require_plain_int("leverage", self.leverage)
+        if self.leverage < 1:
+            raise ValueError(f"leverage must be >= 1; got {self.leverage}")
 
     @property
     def is_short(self) -> bool:
@@ -212,13 +220,6 @@ class CoreVenue(Protocol):
         two being different accounts is silent -- reads come back as a flat
         position rather than an error -- and a leg that reads one account while
         trading another never converges, it just keeps stepping."""
-        ...
-
-    def set_leverage(self, coin: str, leverage: int, is_cross: bool = True) -> None:
-        """Set `coin`'s leverage and margin mode on the venue's own account.
-        Defaults to cross: with a single position the whole account balance
-        cushions it against liquidation, and isolated-margin top-up
-        (`adjust_isolated_margin`) is not implemented yet."""
         ...
 
     def order(

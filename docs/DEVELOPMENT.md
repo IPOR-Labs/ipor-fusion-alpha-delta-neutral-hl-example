@@ -254,7 +254,13 @@ When changing how the bot hedges.
   spot leg: call it every tick; each call re-reads the venue.
 - Position: the short held on the master account (`PerpLeg.read_short_btc`,
   a positive size, 0 when flat). A long position raises: this leg only ever
-  holds a short.
+  holds a short. So does one on isolated margin (`VenuePerpPosition.is_cross`
+  false): nothing tops it up, so a rally could liquidate it while the
+  account holds free margin. `read_short_btc(cross_required=False)` skips
+  that check, for reads that send nothing (`vault_admin.read_status`).
+  The margin mode shows only on an open position: on a flat account set to
+  isolated, the first order opens an isolated short, and the check stops
+  the next tick.
 - Orders: immediate-or-cancel, limit price = mid shifted by
   `PerpLegConfig.perp_slippage_bps` (sell below mid to grow the short, buy
   above it to shrink it; buys are `reduce_only`). Price and size are
@@ -265,20 +271,20 @@ When changing how the bot hedges.
     rejects orders under about $10 notional anyway.
 - Order errors are reported, not raised: `PerpStepReport.error`, with
   `uncertain` true when the outcome is unknown. The caller must log them.
-- At startup, once: `PerpLeg.apply_leverage` checks the account is funded,
-  then sets `PerpLegConfig.leverage`.
+- `PerpLeg.read_leverage`: the leverage the venue holds the position at
+  (`VenuePerpPosition.leverage`), None when flat. The bot never sets it, so
+  it behaves the same on a vault's Core account, where CoreWriter has no
+  action for it.
 - `PerpLeg.require_funded`: the account's USD value, or `CoreVenueError`
   when it is not funded. Meant for every tick: it also catches an account
   drained mid-run.
 - `PerpLegConfig.address` must be the account the venue writes on (the
   master, not the agent wallet); the constructor checks it.
-- Integer settings must be `int`: a float leverage signs for the wrong
-  address.
 - `PerpLeg.funding_received(since_ms)`: the funding payments on the leg's
   coin and account since `since_ms` (epoch milliseconds, inclusive), as
   `FundingEntry` values. The tick does not read it.
-- `AlphaBot.tick` calls it every tick; `AlphaBot.start` calls
-  `apply_leverage`.
+- `AlphaBot.tick` calls `require_funded` and `read_short_btc` every tick;
+  `AlphaBot.start` calls both once and logs `read_leverage`.
 
 ## The Hyper Core venue
 
@@ -291,7 +297,7 @@ perp leg asks of it.
   the exchange API.
 - Callers use only the `CoreVenue` protocol: reads (`account_value`,
   `venue_position`, `mid`, `sz_decimals`, `funding_since`) and writes
-  (`set_leverage`, `order`). A test stub (`tests/core_stubs.py`) or the real exchange can
+  (`order`). A test stub (`tests/core_stubs.py`) or the real exchange can
   stand behind it.
 - Money is `Decimal` at this boundary, never `float`.
 - One venue position per (account, coin): `venue_position` returns it as a
@@ -325,9 +331,7 @@ perp leg asks of it.
 - Errors: a venue failure raises `CoreVenueError`; a write whose outcome is
   unknown (5xx, timeout, transport) raises its subclass
   `CoreVenueUncertainError`. Caller bugs (non-positive size, off-grid
-  price, leverage below 1 or not a plain `int`) raise `ValueError` before
-  anything is sent. A float leverage would sign for the wrong address
-  (`core_venue.require_plain_int`; `PerpLegConfig` checks it too).
+  price) raise `ValueError` before anything is sent.
 - Funding: Hyper Core pays or charges funding on a perp position every
   hour. `funding_since(address, since_ms)` reads the account's payments,
   all coins, from the `userFunding` ledger, as `FundingEntry` values

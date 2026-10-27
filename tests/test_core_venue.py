@@ -39,6 +39,7 @@ def _position(
     entry_px: Decimal = Decimal("97000"),
     margin_used: Decimal = Decimal("100"),
     position_value: Decimal = Decimal("970"),
+    leverage: int = 20,
 ) -> VenuePerpPosition:
     return VenuePerpPosition(
         coin="BTC",
@@ -47,6 +48,8 @@ def _position(
         margin_used=margin_used,
         position_value=position_value,
         liquidation_px=liquidation_px,
+        leverage=leverage,
+        is_cross=True,
     )
 
 
@@ -89,6 +92,19 @@ def test_venue_perp_position_rejects_bad_prices() -> None:
         _position("-0.01", liquidation_px=Decimal("0"))
     with pytest.raises(ValueError):
         _position("-0.01", liquidation_px=Decimal("-1"))
+
+
+def test_venue_perp_position_accepts_leverage_one() -> None:
+    # The valid side of the boundary: 1x is the lowest real leverage.
+    assert _position("-0.01", leverage=1).leverage == 1
+
+
+@pytest.mark.parametrize("leverage", [0, -1, 20.0, True])
+def test_venue_perp_position_rejects_a_bad_leverage(leverage: object) -> None:
+    # A position on the venue is held at 1x or more, as a plain integer; anything
+    # else is a wrapper parse bug.
+    with pytest.raises(ValueError, match="leverage"):
+        _position("-0.01", leverage=leverage)  # type: ignore[arg-type]
 
 
 def test_fill_no_fill_is_size_zero() -> None:

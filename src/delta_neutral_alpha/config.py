@@ -1,11 +1,9 @@
 """Environment to typed configuration, parsed once before the first tick.
 
 Every value the service takes from the environment is parsed and range-checked
-here. A `SCHEDULE_INTERVAL_SECONDS` of `"sixty"` or a `PERP_LEVERAGE` of `"3.0"`
-then fails while the operator is still watching the terminal, rather than deep
-inside a tick that was supposed to hedge -- and the float leverage in
-particular fails *here* rather than as the exchange's "account does not exist",
-which is a signing error message for a typing mistake.
+here. A `SCHEDULE_INTERVAL_SECONDS` of `"sixty"` then fails while the operator
+is still watching the terminal, rather than deep inside a tick that was
+supposed to hedge.
 
 Secrets are deliberately absent from `AppConfig`. A frozen dataclass prints
 every field it holds, and this one lives for the length of the process, so a
@@ -61,7 +59,6 @@ SPOT_MIN_TRADE_USD = 5.0
 PERP_MIN_TRADE_USD = Decimal(10)
 
 DEFAULT_TICK_SECONDS = 60
-DEFAULT_LEVERAGE = 3
 # ~50 bps of offset from mid against a $1-2 BTC spread: wide enough that the
 # IOC crosses, narrow enough that it cannot walk the book far.
 DEFAULT_SLIPPAGE_BPS = 50
@@ -233,8 +230,8 @@ def _parse_int(env: Mapping[str, str], name: str, default: int) -> int:
     try:
         return int(raw)
     except ValueError as exc:
-        # int() rejects "3.0" as well as "three", which is the point: a float
-        # leverage reaches the venue as a float and signs to the wrong address.
+        # int() rejects "3.0" as well as "three": a fraction in a whole-number
+        # setting is a typo, not something to round silently.
         raise ConfigError(f"{name} must be a whole number; got {raw!r}") from exc
 
 
@@ -291,7 +288,6 @@ def _perp_config(env: Mapping[str, str]) -> PerpLegConfig:
             # agent-list mismatch rather than as a config error naming this
             # variable. Checksum casing is harmless -- the leg compares lowered.
             address=_parse_address(env, "HL_MASTER_ADDRESS"),
-            leverage=_parse_int(env, "PERP_LEVERAGE", DEFAULT_LEVERAGE),
             perp_slippage_bps=_parse_int(
                 env, "PERP_SLIPPAGE_BPS", DEFAULT_SLIPPAGE_BPS
             ),
@@ -302,7 +298,7 @@ def _perp_config(env: Mapping[str, str]) -> PerpLegConfig:
         # adds which variables could have carried it, since the dataclass has
         # no idea it was built from an environment.
         raise ConfigError(
-            f"perp configuration rejected (from HL_MASTER_ADDRESS, PERP_LEVERAGE, "
+            f"perp configuration rejected (from HL_MASTER_ADDRESS, "
             f"PERP_SLIPPAGE_BPS): {exc}"
         ) from exc
 

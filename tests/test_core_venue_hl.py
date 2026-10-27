@@ -107,7 +107,6 @@ class FakeExchange:
     ) -> None:
         self._responses = list(responses)
         self.orders: list[tuple[Any, ...]] = []
-        self.leverages: list[tuple[Any, ...]] = []
         self.account_address = account_address
         self.wallet = FakeWallet(signer_address)
 
@@ -131,10 +130,6 @@ class FakeExchange:
         builder: Any = None,
     ) -> Any:
         self.orders.append((name, is_buy, sz, limit_px, order_type, reduce_only))
-        return self._next()
-
-    def update_leverage(self, leverage: int, name: str, is_cross: bool = True) -> Any:
-        self.leverages.append((leverage, name, is_cross))
         return self._next()
 
 
@@ -233,6 +228,7 @@ def test_venue_position_parses_a_short() -> None:
                         "marginUsed": "97.0",
                         "positionValue": "970.0",
                         "liquidationPx": "120000.0",
+                        "leverage": {"type": "cross", "value": 20},
                     }
                 }
             ]
@@ -243,6 +239,67 @@ def test_venue_position_parses_a_short() -> None:
     assert position.is_short
     assert position.size_abs == Decimal("0.01")
     assert position.liquidation_px == Decimal("120000.0")
+    assert position.leverage == 20
+    assert position.is_cross
+
+
+def test_venue_position_parses_isolated_margin() -> None:
+    position = {
+        "coin": "BTC",
+        "szi": "-0.01",
+        "entryPx": "97000.0",
+        "marginUsed": "97.0",
+        "positionValue": "970.0",
+        "liquidationPx": None,
+        "leverage": {"type": "isolated", "value": 5, "rawUsd": "1067.0"},
+    }
+    venue, _, _ = _venue(state={"assetPositions": [{"position": position}]})
+    parsed = venue.venue_position("0xmaster", "BTC")
+    assert parsed is not None
+    assert not parsed.is_cross
+
+
+@pytest.mark.parametrize("leverage", [{"value": 20}, {"type": "Cross", "value": 20}])
+def test_venue_position_raises_on_a_bad_margin_mode(leverage: Any) -> None:
+    position = {
+        "coin": "BTC",
+        "szi": "-0.01",
+        "entryPx": "97000.0",
+        "marginUsed": "97.0",
+        "positionValue": "970.0",
+        "liquidationPx": None,
+        "leverage": leverage,
+    }
+    venue, _, _ = _venue(state={"assetPositions": [{"position": position}]})
+    with pytest.raises(CoreVenueError, match="unparseable leverage|margin mode"):
+        venue.venue_position("0xmaster", "BTC")
+
+
+@pytest.mark.parametrize(
+    "leverage",
+    [
+        None,
+        {"type": "cross"},
+        {"type": "cross", "value": "20"},
+        {"type": "cross", "value": 20.0},
+        {"type": "cross", "value": True},
+        {"type": "cross", "value": 0},
+    ],
+)
+def test_venue_position_raises_on_a_bad_leverage(leverage: Any) -> None:
+    position = {
+        "coin": "BTC",
+        "szi": "-0.01",
+        "entryPx": "97000.0",
+        "marginUsed": "97.0",
+        "positionValue": "970.0",
+        "liquidationPx": None,
+    }
+    if leverage is not None:
+        position["leverage"] = leverage
+    venue, _, _ = _venue(state={"assetPositions": [{"position": position}]})
+    with pytest.raises(CoreVenueError, match="leverage"):
+        venue.venue_position("0xmaster", "BTC")
 
 
 def test_venue_position_accepts_null_liquidation_px() -> None:
@@ -257,6 +314,7 @@ def test_venue_position_accepts_null_liquidation_px() -> None:
                         "marginUsed": "97.0",
                         "positionValue": "970.0",
                         "liquidationPx": None,
+                        "leverage": {"type": "cross", "value": 20},
                     }
                 }
             ]
@@ -450,53 +508,6 @@ def test_second_nonce_collision_raises() -> None:
     assert len(exchange.orders) == 2
 
 
-def test_set_leverage_argument_order() -> None:
-    # The SDK takes (leverage, name); ours takes (coin, leverage). This test is
-    # the tripwire for a future transposition.
-    venue, _, exchange = _venue([{"status": "ok", "response": {"type": "default"}}])
-    venue.set_leverage("BTC", 3, is_cross=True)
-    assert exchange.leverages == [(3, "BTC", True)]
-
-
-def test_set_leverage_rejection_raises() -> None:
-    venue, _, _ = _venue([{"status": "err", "response": "Invalid leverage value"}])
-    with pytest.raises(CoreVenueError):
-        venue.set_leverage("BTC", 50)
-
-
-@pytest.mark.parametrize("leverage", [0, -1, 0.5])
-def test_set_leverage_rejects_sub_one(leverage: float) -> None:
-    # 0.5 cannot arrive from type-correct code, but it can from a config or .env
-    # parse, where no type checker is watching -- and Hyper Core takes integers,
-    # so the venue would reject it anyway. The `< 1` guard rejects 0 and -1;
-    # 0.5 never reaches it, as it is not a plain int.
-    venue, _, exchange = _venue([])
-    with pytest.raises(ValueError):
-        venue.set_leverage("BTC", leverage)  # pyright: ignore[reportArgumentType]
-    assert exchange.leverages == []
-
-
-@pytest.mark.parametrize("leverage", [3.0, True])
-def test_set_leverage_rejects_a_value_that_is_not_a_plain_int(leverage: object) -> None:
-    # A float 3.0 passes `< 1` and then fails in the worst possible way: it is
-    # msgpack-hashed as a float while the venue hashes its own integer parse,
-    # so the signature recovers to the wrong address and the exchange answers
-    # "account does not exist". The config dataclass checks this too; both ends
-    # do, because a caller can reach the wrapper without passing through one.
-    venue, _, exchange = _venue([])
-    with pytest.raises(ValueError, match="plain int"):
-        venue.set_leverage("BTC", leverage)  # pyright: ignore[reportArgumentType]
-    assert exchange.leverages == []
-
-
-def test_set_leverage_accepts_one() -> None:
-    # The boundary on the valid side: 1x is the lowest real leverage, so the
-    # guard must be `< 1` and not `<= 1`.
-    venue, _, exchange = _venue([{"status": "ok", "response": {"type": "default"}}])
-    venue.set_leverage("BTC", 1)
-    assert exchange.leverages == [(1, "BTC", True)]
-
-
 # which account, and what the SDK's exceptions become
 
 
@@ -519,7 +530,7 @@ def test_a_4xx_is_a_refusal_not_an_uncertain_write() -> None:
     # again from the same state rather than re-reading first.
     venue, _, _ = _venue([ClientError(422, 1, "bad request", None, None)])
     with pytest.raises(CoreVenueError) as caught:
-        venue.set_leverage("BTC", 3)
+        venue.order("BTC", True, Decimal("0.001"), Decimal("97120"))
     assert not isinstance(caught.value, CoreVenueUncertainError)
     assert "422" in str(caught.value)
 
@@ -528,7 +539,7 @@ def test_a_5xx_is_an_uncertain_write() -> None:
     # The venue never reported an outcome, so the action may have applied.
     venue, _, _ = _venue([ServerError(503, "unavailable")])
     with pytest.raises(CoreVenueUncertainError):
-        venue.set_leverage("BTC", 3)
+        venue.order("BTC", True, Decimal("0.001"), Decimal("97120"))
 
 
 def test_a_transport_failure_is_an_uncertain_write() -> None:

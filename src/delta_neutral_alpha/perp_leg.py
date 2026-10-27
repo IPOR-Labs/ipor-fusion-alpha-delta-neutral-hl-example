@@ -42,19 +42,17 @@ _BPS_IN_ONE = Decimal(10_000)
 
 @dataclass(frozen=True)
 class PerpLegConfig:
-    """What a `PerpLeg` trades: the coin, the account it hedges on, the leverage
-    to apply before the first order, the IOC limit offset, and the dust floor.
+    """What a `PerpLeg` trades: the coin, the account it hedges on, the IOC
+    limit offset, and the dust floor.
 
     Validated at construction, since every field here is a way to lose money
-    quietly: a float leverage signs to the wrong address, a zero slippage offset
-    never crosses, and a non-positive dust floor reintroduces the livelock it
-    exists to prevent."""
+    quietly: a zero slippage offset never crosses, and a non-positive dust
+    floor reintroduces the livelock it exists to prevent."""
 
     coin: str
     # the holder EOA (the Core *master* account) the reads are about -- not the
     # agent wallet the venue signs with, which carries no position of its own
     address: str
-    leverage: int
     # IOC limit offset from mid: sell below it to increase, buy above it to
     # reduce. Must be wider than one tick (see hl_precision.normalize_px).
     perp_slippage_bps: int
@@ -70,9 +68,6 @@ class PerpLegConfig:
             raise ValueError(
                 f"address must be a 0x-prefixed EVM address; got {self.address!r}"
             )
-        require_plain_int("leverage", self.leverage)
-        if self.leverage < 1:
-            raise ValueError(f"leverage must be >= 1; got {self.leverage}")
         require_plain_int("perp_slippage_bps", self.perp_slippage_bps)
         if not 0 < self.perp_slippage_bps < _BPS_IN_ONE:
             # 0 would place the limit exactly at mid (an IOC that mostly finds
@@ -156,8 +151,8 @@ def _no_trade(
 class PerpLeg:
     """Drives the Core short hedge toward a target size by bounded steps.
 
-    Construct once with a `CoreVenue` and a config; call `apply_leverage` at
-    startup, then `step_towards` each tick until converged."""
+    Construct once with a `CoreVenue` and a config, then call `step_towards`
+    each tick."""
 
     def __init__(self, venue: CoreVenue, config: PerpLegConfig):
         # The account we read must be the account the venue writes on. When
@@ -186,16 +181,11 @@ class PerpLeg:
         a bug in the leg."""
         return require_funded(self._venue, self._config.address)
 
-    def apply_leverage(self) -> None:
-        """Assert the account is funded, then set the configured leverage.
-
-        Leverage is a startup concern, so the tick loop calls this once rather
-        than per tick: it only changes when the config does, and every signed
-        action spends rate limit. The funded check runs first because an
-        unfunded or wrong account answers a leverage write with "does not
-        exist", which reads as a signing bug and is debugged as one."""
-        self.require_funded()
-        self._venue.set_leverage(self._config.coin, self._config.leverage)
+    def read_leverage(self) -> int | None:
+        """The leverage the venue holds this leg's position at, or None when
+        flat."""
+        position = self._venue.venue_position(self._config.address, self._config.coin)
+        return None if position is None else position.leverage
 
     def funding_received(self, since_ms: int) -> list[FundingEntry]:
         """The funding payments on this leg's coin and account since `since_ms`
@@ -206,13 +196,18 @@ class PerpLeg:
             if entry.coin == self._config.coin
         ]
 
-    def read_short_btc(self) -> Decimal:
+    def read_short_btc(self, cross_required: bool = True) -> Decimal:
         """The short currently held, as a positive magnitude (0 when flat).
 
         Raises if the account is *long*: this leg only ever holds a short, the
         buy-back that reduces it is `reduce_only`, and so a long means either
         the wrong account or someone else trading this one. Either way, trading
-        on top of it is the one thing not to do."""
+        on top of it is the one thing not to do.
+
+        Raises too if the position is on isolated margin, unless
+        `cross_required` is False (for reads that send nothing): only its own
+        margin backs it, nothing here adds to that, and so a rally can
+        liquidate the hedge while the account still holds free margin."""
         position = self._venue.venue_position(self._config.address, self._config.coin)
         if position is None:
             return Decimal(0)
@@ -221,6 +216,12 @@ class PerpLeg:
                 f"{self._config.address} is LONG {position.szi} {self._config.coin}; "
                 f"the hedge leg only ever holds a short -- check the account and "
                 f"who else trades it before stepping"
+            )
+        if cross_required and not position.is_cross:
+            raise CoreVenueError(
+                f"{self._config.address} holds its {self._config.coin} short on "
+                f"isolated margin; the hedge needs cross margin, where the whole "
+                f"account backs it"
             )
         return position.size_abs
 

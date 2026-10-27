@@ -35,7 +35,12 @@ from delta_neutral_alpha.alpha_bot import (
     tick_fields,
 )
 from delta_neutral_alpha.config import AppConfig, load_config
-from delta_neutral_alpha.core_venue import CoreVenueError, CoreVenueUncertainError, Fill
+from delta_neutral_alpha.core_venue import (
+    CoreVenueError,
+    CoreVenueUncertainError,
+    Fill,
+    VenuePerpPosition,
+)
 from delta_neutral_alpha.logging_config import get_logger
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
 from delta_neutral_alpha.spot_leg import StepReport
@@ -570,6 +575,63 @@ def test_the_event_says_which_way_the_delta_runs() -> None:
     behind = fields(tick_report(perp_report(), spot_ahead_usd=Fraction(-30)))
     assert ahead["spot_ahead_usd"] == "30.00"
     assert behind["spot_ahead_usd"] == "-30.00"
+
+
+# --- startup ------------------------------------------------------------------
+
+
+def started(venue: StubVenue) -> EventDict:
+    with capture_logs() as logs:
+        bot(StubSpotLeg(), venue).start()
+    [entry] = logs
+    return entry
+
+
+def test_start_logs_the_leverage_of_the_short() -> None:
+    venue = StubVenue(mid=MID, position=short_position("0.0005", leverage=20))
+    entry = started(venue)
+    assert (entry["event"], entry["leverage"]) == ("bot started", 20)
+
+
+def test_start_logs_no_leverage_while_flat() -> None:
+    assert started(StubVenue(mid=MID, position=None))["leverage"] is None
+
+
+def test_start_logs_the_short() -> None:
+    venue = StubVenue(mid=MID, position=short_position("0.0005"))
+    assert started(venue)["short_btc"] == "0.00050000"
+
+
+@pytest.mark.parametrize(
+    "position, match",
+    [
+        (short_position("0.0005", is_cross=False), "isolated margin"),
+        (short_position("-0.0005"), "LONG"),
+    ],
+    ids=["isolated", "long"],
+)
+def test_start_refuses_a_hedge_the_leg_will_not_trade(
+    position: VenuePerpPosition, match: str
+) -> None:
+    with capture_logs() as logs, pytest.raises(CoreVenueError, match=match):
+        bot(StubSpotLeg(), StubVenue(mid=MID, position=position)).start()
+    assert logs == []
+
+
+def test_an_isolated_short_stops_the_tick_before_the_spot_leg_trades() -> None:
+    spot = StubSpotLeg(idle_usdc=100 * _USDC)
+    venue = StubVenue(mid=MID, position=short_position("0.0005", is_cross=False))
+    with pytest.raises(CoreVenueError, match="isolated margin"):
+        bot(spot, venue).tick()
+    assert "step_towards" not in spot.calls
+    assert venue.orders == []
+
+
+def test_start_refuses_an_unfunded_account() -> None:
+    venue = StubVenue(mid=MID, account_value=Decimal(0))
+    with capture_logs() as logs, pytest.raises(CoreVenueError, match="no funded"):
+        bot(StubSpotLeg(), venue).start()
+    assert logs == []
 
 
 # --- the signer's gas, checked once at startup -------------------------------

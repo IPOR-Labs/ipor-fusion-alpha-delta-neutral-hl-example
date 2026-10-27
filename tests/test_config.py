@@ -2,9 +2,8 @@
 
 Every value the service reads from the environment gets a test that a
 malformed string raises *here*, at startup, naming the variable -- because the
-alternative for each of them is a failure far away and wearing a costume: a
-float leverage arrives as the exchange's "account does not exist", an infinite
-step cap as a rebalance that silently ignores its own bound.
+alternative for each of them is a failure far away and wearing a costume: an
+infinite step cap arrives as a rebalance that silently ignores its own bound.
 """
 
 from decimal import Decimal
@@ -12,7 +11,6 @@ from decimal import Decimal
 import pytest
 
 from delta_neutral_alpha.config import (
-    DEFAULT_LEVERAGE,
     DEFAULT_MAX_STEP_USD,
     DEFAULT_SLIPPAGE_BPS,
     DEFAULT_TICK_SECONDS,
@@ -47,7 +45,6 @@ def test_defaults_apply_when_optional_vars_are_absent() -> None:
     config = load_config(env())
     assert config.tick_seconds == DEFAULT_TICK_SECONDS
     assert config.max_step_usd == DEFAULT_MAX_STEP_USD
-    assert config.perp.leverage == DEFAULT_LEVERAGE
     assert config.perp.perp_slippage_bps == DEFAULT_SLIPPAGE_BPS
     # Checksummed on the way through `_parse_address`; the leg compares lowered.
     assert config.perp.address.lower() == MASTER
@@ -58,13 +55,11 @@ def test_optional_vars_are_parsed_when_present() -> None:
         env(
             SCHEDULE_INTERVAL_SECONDS="120",
             MAX_STEP_USD="25.50",
-            PERP_LEVERAGE="5",
             PERP_SLIPPAGE_BPS="75",
         )
     )
     assert config.tick_seconds == 120
     assert config.max_step_usd == Decimal("25.50")
-    assert config.perp.leverage == 5
     assert config.perp.perp_slippage_bps == 75
 
 
@@ -90,10 +85,6 @@ def test_every_missing_var_is_reported_at_once() -> None:
     [
         ("SCHEDULE_INTERVAL_SECONDS", "sixty"),
         ("SCHEDULE_INTERVAL_SECONDS", "60.0"),
-        ("PERP_LEVERAGE", "three"),
-        # The one this check exists for: int() rejects "3.0" too, so a float
-        # leverage can never reach the msgpack hash that signs it.
-        ("PERP_LEVERAGE", "3.0"),
         ("PERP_SLIPPAGE_BPS", "0.5"),
     ],
 )

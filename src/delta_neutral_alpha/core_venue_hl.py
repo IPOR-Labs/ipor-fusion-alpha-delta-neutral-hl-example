@@ -13,9 +13,9 @@ reported; reads do not, because a read changes nothing and so has no uncertain
 outcome -- either we learned the state or we did not.
 
 Argument errors are the deliberate exception and raise `ValueError` before
-anything is sent: a non-positive size, a price off the venue grid, a leverage
-below 1. Those are bugs in the caller, not outcomes at the venue, and a tick
-loop that reported and retried them would retry the same bug forever.
+anything is sent: a non-positive size, a price off the venue grid. Those are
+bugs in the caller, not outcomes at the venue, and a tick loop that reported
+and retried them would retry the same bug forever.
 """
 
 from __future__ import annotations
@@ -126,6 +126,24 @@ def _fill_from_response(result: Any) -> Fill:
         # sitting on the book that nothing in this service tracks or cancels.
         raise CoreVenueError(f"IOC order rested instead of crossing: {status!r}")
     raise CoreVenueError(f"unrecognized order status: {status!r}")
+
+
+def _margin(position: Any) -> tuple[int, bool]:
+    """The leverage of a clearinghouse position and whether it is cross margin.
+
+    Checked whole here, so a bad venue value is a `CoreVenueError` rather than
+    the `ValueError` `VenuePerpPosition` keeps for caller bugs."""
+    try:
+        leverage = position["leverage"]
+        value, mode = leverage["value"], leverage["type"]
+        require_plain_int("leverage.value", value)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CoreVenueError(f"unparseable leverage in {position!r}") from exc
+    if value < 1:
+        raise CoreVenueError(f"leverage.value below 1 in {position!r}")
+    if mode not in ("cross", "isolated"):
+        raise CoreVenueError(f"unknown margin mode {mode!r} in {position!r}")
+    return value, mode == "cross"
 
 
 def _funding_entry(raw: Any) -> FundingEntry:
@@ -305,6 +323,7 @@ class CoreVenueHL:
                 # is flat, and flat is None (see VenuePerpPosition).
                 return None
             liquidation_px = position.get("liquidationPx")
+            leverage, is_cross = _margin(position)
             return VenuePerpPosition(
                 coin=coin,
                 szi=szi,
@@ -318,6 +337,8 @@ class CoreVenueHL:
                     if liquidation_px is None
                     else _to_decimal(liquidation_px, "liquidationPx")
                 ),
+                leverage=leverage,
+                is_cross=is_cross,
             )
         return None
 
@@ -442,20 +463,6 @@ class CoreVenueHL:
         if not isinstance(result, dict) or result.get("status") != "ok":
             raise CoreVenueError(f"Hyper Core rejected the action: {result!r}")
         return result
-
-    def set_leverage(self, coin: str, leverage: int, is_cross: bool = True) -> None:
-        """Set `coin`'s leverage and margin mode on the signing account."""
-        require_plain_int("leverage", leverage)
-        if leverage < 1:
-            raise ValueError(f"leverage must be >= 1; got {leverage}")
-        self._require_ok(
-            # The SDK takes (leverage, name); ours is (coin, leverage). Swapping
-            # them is a TypeError, not a silent mis-set, but keep the order in
-            # view anyway.
-            self._write(
-                lambda: self._exchange.update_leverage(leverage, coin, is_cross)
-            )
-        )
 
     def order(
         self,

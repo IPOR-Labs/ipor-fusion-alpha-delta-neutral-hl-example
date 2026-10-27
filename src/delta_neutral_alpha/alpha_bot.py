@@ -266,12 +266,18 @@ class AlphaBot:
         )
 
     def start(self) -> None:
-        """The once-only startup work, before the scheduler takes over."""
-        self._perp.apply_leverage()
+        """The once-only startup work, before the scheduler takes over.
+
+        Checks the margin account is funded and the hedge is one the perp leg
+        trades (a short on cross margin, or flat), then logs the short and the
+        leverage the venue holds it at, None while flat."""
+        self._perp.require_funded()
+        short_btc = self._perp.read_short_btc()
         self.logger.info(
             "bot started",
             coin=self._config.perp.coin,
-            leverage=self._config.perp.leverage,
+            short_btc=format_btc(short_btc),
+            leverage=self._perp.read_leverage(),
             master=self._config.perp.address,
             max_step_usd=usd_to_str(self._config.max_step_usd),
             tick_s=self._config.tick_seconds,

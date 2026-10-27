@@ -49,9 +49,9 @@ PROBE_NOTIONAL_USD = Decimal(15)
 PROBE_PRICE_FRACTION = Decimal("0.9")
 # These are writes against real money. The burner holds tens of dollars, so an
 # account worth more than this is not the one this test is for -- most likely a
-# real holder EOA, where a stray order or a leverage change is not a free
-# experiment. Just above what the account should ever hold, so a surprise trips
-# it rather than sailing under it.
+# real holder EOA, where a stray order is not a free experiment. Just above
+# what the account should ever hold, so a surprise trips it rather than sailing
+# under it.
 BURNER_CEILING_USD = Decimal(200)
 
 pytestmark = pytest.mark.skipif(
@@ -94,8 +94,7 @@ def burner(venue: CoreVenueHL, master_address: str) -> str:
         f"ceiling; this test writes to mainnet and will not touch it"
     )
     assert venue.venue_position(master_address, COIN) is None, (
-        f"account already holds a {COIN} position; this test changes leverage "
-        f"and would move the margin under it"
+        f"account already holds a {COIN} position; this test sends orders on it"
     )
     return master_address
 
@@ -115,16 +114,6 @@ def test_metadata_reads(venue: CoreVenueHL) -> None:
     # it is the mainnet value only because this client talks to mainnet.
     assert 0 <= sz_decimals <= 8
     assert venue.mid(COIN) > 0
-
-
-@pytest.mark.usefixtures("burner")
-def test_set_leverage_round_trip(venue: CoreVenueHL) -> None:
-    # The cheapest signed write there is: no order, no position, but the same
-    # signing path as one. Not raising IS the assertion: set_leverage routes
-    # through _require_ok, which turns any non-ok response into CoreVenueError.
-    # What it does not prove is that the value took effect -- a silently
-    # no-op'd update passes, and reading it back needs an open position.
-    venue.set_leverage(COIN, 3, is_cross=True)
 
 
 @pytest.mark.usefixtures("burner")

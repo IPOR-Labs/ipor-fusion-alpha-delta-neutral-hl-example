@@ -33,6 +33,8 @@ def short_position(
     margin_used: Decimal = Decimal("100"),
     position_value: Decimal = Decimal("970"),
     liquidation_px: Decimal | None = Decimal("120000"),
+    leverage: int = 20,
+    is_cross: bool = True,
 ) -> VenuePerpPosition:
     """A short of `size` (a positive magnitude; the sign is applied here)."""
     return VenuePerpPosition(
@@ -42,6 +44,8 @@ def short_position(
         margin_used=margin_used,
         position_value=position_value,
         liquidation_px=liquidation_px,
+        leverage=leverage,
+        is_cross=is_cross,
     )
 
 
@@ -102,7 +106,6 @@ class StubVenue:
         self._account_address = account_address
         self._funding = funding or []
         self.orders: list[SentOrder] = []
-        self.leverages: list[tuple[str, int, bool]] = []
         self.reads: list[ReadCall] = []
 
     @property
@@ -134,9 +137,6 @@ class StubVenue:
     def funding_since(self, address: str, since_ms: int) -> list[FundingEntry]:
         self.reads.append(ReadCall("funding_since", address, None))
         return [entry for entry in self._funding if entry.time_ms >= since_ms]
-
-    def set_leverage(self, coin: str, leverage: int, is_cross: bool = True) -> None:
-        self.leverages.append((coin, leverage, is_cross))
 
     def order(
         self,

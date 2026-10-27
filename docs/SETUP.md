@@ -71,7 +71,6 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 | `HL_MASTER_ADDRESS` | the Hyper Core account holding the margin and the short | yes |
 | `SCHEDULE_INTERVAL_SECONDS` | seconds between ticks, at least 1 | no (default 60) |
 | `MAX_STEP_USD` | largest USD notional either leg moves in one tick; also sizes the vault's per-order cap (see [The Hyper Core market](#the-hyper-core-market)) | no (default 25) |
-| `PERP_LEVERAGE` | cross-margin leverage of the short; a whole number | no (default 3) |
 | `PERP_SLIPPAGE_BPS` | limit price distance from mid of the perp's orders, 1-9999 bps | no (default 50) |
 | `LOG_FORMAT` | `json` (one object per line) or `console` (for a person) | no (default: `console` when stderr is a terminal, else `json`) |
 | `LOG_LEVEL` | `debug`, `info`, `warning`, `error` or `critical` | no (default `info`) |
@@ -88,7 +87,6 @@ Refused at startup:
 - `MAX_STEP_USD` below `PERP_MIN_TRADE_USD` ($10), the larger of the two
   legs' minimum trades (spot: `SPOT_MIN_TRADE_USD`, $5): every step would
   be too small to send, and nothing would ever trade.
-- A `PERP_LEVERAGE` like `3.0`: a float signs for the wrong address.
 
 ### Hyper Core: master account and agent wallet
 
@@ -108,7 +106,16 @@ Refused at startup:
 - The alpha bot does not move funds from the vault to Hyper Core: deposit
   the margin yourself before the first run. The short's notional follows
   the vault's spot position (see [Running](#running)); it needs at least
-  notional / `PERP_LEVERAGE` of margin, plus room for BTC to rise.
+  notional / leverage of margin, plus room for BTC to rise. The alpha bot
+  does not set the leverage: it is whatever the master account holds for
+  BTC on Hyper Core (Core's default unless you change it there). `bot
+  started` logs it as `leverage` (null while the short is flat).
+- Keep BTC on cross margin (Core's default) on the master account. On
+  isolated margin only the position's own margin backs it, and the alpha
+  bot does not top that up. Startup and every tick stop with an error on
+  an isolated short. Core shows the mode only on an open position: on a
+  flat account set to isolated, the first order opens an isolated short,
+  and the next tick stops. `vault-admin status` still shows the short.
 
 ### The keys
 
@@ -427,8 +434,10 @@ Start the alpha bot; what startup checks; what a tick does and logs.
      (`GAS_PER_BATCH` (1.6M) x gas price, at least `MIN_GAS_PRICE_WEI`,
      0.1 gwei). It logs `signer gas`, or `signer gas low, top it up` below
      the threshold, with `balance_hype` and `batches_left`;
-  4. check the margin account is funded; set `PERP_LEVERAGE`; log
-     `bot started`.
+  4. check the margin account is funded, and that the BTC position is a
+     short on cross margin, or flat; log `bot started`, with the short
+     (`short_btc`) and the leverage it is held at (`leverage`, null while
+     flat).
 - One tick at start, then one every `SCHEDULE_INTERVAL_SECONDS`.
 - A tick, in `src/delta_neutral_alpha/alpha_bot.py` (`AlphaBot.tick`):
   1. check the margin account is funded;
