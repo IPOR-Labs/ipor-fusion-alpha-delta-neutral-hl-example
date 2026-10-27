@@ -70,8 +70,7 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   the fork), the big-block flag handling and the `status` output, over stubs.
 - `provisioning.verify` reads a vault back and lists every difference from
   what `provision` sets up (a failed read included); the sandbox tests
-  assert it finds none. Not checked: balance fuses (their only SDK read
-  replays events from block 0) and price feed freshness (the USDC feed
+  assert it finds none. Not checked: price feed freshness (the USDC feed
   reports `updatedAt` 0).
 - Hyper Core guards (`provisioning.HyperCoreGuards`): two numbers, `V`
   and the order cap, determine the whole market-55 substrate set

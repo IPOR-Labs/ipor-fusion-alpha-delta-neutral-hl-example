@@ -140,6 +140,17 @@ def test_verify_names_a_missing_dependency(
     ]
 
 
+def test_verify_names_a_missing_balance_fuse(
+    alpha_ctx: Web3Context, sandbox: Sandbox, restore_chain: None
+):
+    sandbox.vault.remove_balance_fuse(ERC20_MARKET, hyperevm.ERC20_BALANCE_FUSE).send(
+        alpha_ctx
+    )
+    assert sandbox_problems(alpha_ctx, sandbox) == [
+        f"ERC20 market's balance fuse is not {hyperevm.ERC20_BALANCE_FUSE}"
+    ]
+
+
 def test_verify_names_a_guard_out_of_line_with_v(
     alpha_ctx: Web3Context, sandbox: Sandbox, restore_chain: None
 ):

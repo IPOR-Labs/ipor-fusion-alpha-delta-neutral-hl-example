@@ -485,10 +485,9 @@ def verify(
     on them (the USDC spot token) is compared.
 
     A failed read is a problem too, not an exception, so the caller gets the
-    whole picture rather than the first miss. Balance fuses are not checked:
-    their only SDK read replays events from block 0, past what public RPCs
-    serve. Feed freshness is not checked either: the mainnet USDC feed is a
-    hardcoded $1 that reports `updatedAt` 0, and no Fusion contract reads it.
+    whole picture rather than the first miss. Feed freshness is not checked:
+    the mainnet USDC feed is a hardcoded $1 that reports `updatedAt` 0, and no
+    Fusion contract reads it.
     """
     owner = ctx.signer
     if owner is None:
@@ -581,6 +580,18 @@ def verify(
                     f" {ORDER_CAP_STEPS} x MAX_STEP_USD ({required} USD6)"
                 )
             compare_substrates("Hyper Core", hypercore_granted, guards.substrates())
+
+    for name, market in (
+        ("swapper", SWAPPER_MARKET),
+        ("ERC20", ERC20_MARKET),
+        ("Hyper Core", HYPERCORE_MARKET),
+    ):
+        fuse = BALANCE_FUSES[market]
+        supported = read_or_report(
+            f"{name} balance fuse", vault.is_balance_fuse_supported(market, fuse)
+        )
+        if supported is not None and not supported:
+            problems.append(f"{name} market's balance fuse is not {fuse}")
 
     for name, market, expected_dependencies in (
         ("swapper", SWAPPER_MARKET, SWAPPER_DEPENDENCIES),
