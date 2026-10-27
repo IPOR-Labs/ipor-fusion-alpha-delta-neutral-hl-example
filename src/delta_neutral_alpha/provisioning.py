@@ -44,6 +44,7 @@ from ipor_fusion import (
     AccessManagerAddress,
     Call,
     FusionFactory,
+    FuseAddress,
     FusionInstance,
     IporFusionMarkets,
     MarketId,
@@ -124,6 +125,13 @@ HYPERCORE_PRE_HOOKS = HyperCorePreHookWiring(
 # Market 55 values the Core account only; the USDC it moves leaves or reaches
 # the vault's EVM balance, which market 7 holds.
 HYPERCORE_DEPENDENCIES = (ERC20_MARKET,)
+# Each market's balance fuse: what `configure_vault` adds, and what
+# `vault-admin` values a market by.
+BALANCE_FUSES: dict[MarketId, FuseAddress] = {
+    SWAPPER_MARKET: hyperevm.SWAPPER_BALANCE_FUSE,
+    ERC20_MARKET: hyperevm.ERC20_BALANCE_FUSE,
+    HYPERCORE_MARKET: hyperevm.HYPERCORE_BALANCE_FUSE,
+}
 
 USD_DECIMALS = 6
 USD6 = 10**USD_DECIMALS
@@ -369,19 +377,19 @@ def configure_vault(
     _send(
         ctx,
         "add swapper balance fuse",
-        vault.add_balance_fuse(SWAPPER_MARKET, hyperevm.SWAPPER_BALANCE_FUSE),
+        vault.add_balance_fuse(SWAPPER_MARKET, BALANCE_FUSES[SWAPPER_MARKET]),
         gas_used,
     )
     _send(
         ctx,
         "add ERC20 balance fuse",
-        vault.add_balance_fuse(ERC20_MARKET, hyperevm.ERC20_BALANCE_FUSE),
+        vault.add_balance_fuse(ERC20_MARKET, BALANCE_FUSES[ERC20_MARKET]),
         gas_used,
     )
     _send(
         ctx,
         "add Hyper Core balance fuse",
-        vault.add_balance_fuse(HYPERCORE_MARKET, hyperevm.HYPERCORE_BALANCE_FUSE),
+        vault.add_balance_fuse(HYPERCORE_MARKET, BALANCE_FUSES[HYPERCORE_MARKET]),
         gas_used,
     )
     _send(

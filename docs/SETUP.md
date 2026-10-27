@@ -155,18 +155,29 @@ and the rest at any time.
     them yourself. Every command that runs `verify` prints them.
   - `deposit --vault ADDRESS --price-manager ADDRESS --usdc AMOUNT`:
     `verify`, then deposit the alpha bot signer's USDC. Refuses a vault that
-    fails `verify`. The shares are priced at the vault's total assets, so
-    the prompt shows how far that price may be off; neither value refuses,
-    however large (a UBTC price source that cannot be read does):
-    - the cache drift (`status`, below);
+    fails `verify`. The deposit runs the capital-flow pre-hook, which
+    refreshes the Hyper Core market and the spot market first (see [The
+    Hyper Core market](#the-hyper-core-market)), so the shares are priced
+    at their value now, not at the cached total assets. The prompt shows:
+    - the shares the deposit mints and one share's value, both at that
+      refreshed price (`vault_admin.read_fresh_quote`), fees not counted;
+      beside it, one share's value at the cached total assets (`status`'s
+      `share price`);
     - the UBTC price's age: the time since the UBTC price source the price
       manager names last updated, against the latest block. The source is
       a push feed, which publishes a new price only when the price moves
       far enough or a heartbeat passes, so an age of hours is normal; the
-      vault values UBTC at that price, however old.
+      refresh values UBTC at that price, however old. The age never
+      refuses; a UBTC price source that cannot be read does.
 
-    `--vault` must be `PLASMA_VAULT_ADDRESS`: the drift is read through the
-    alpha bot's spot leg.
+    `deposit` refuses an amount that buys no share unit. After the prompt,
+    the shares are quoted again; `deposit` refuses when they moved by more
+    than `QUOTE_TOLERANCE_BPS` (10 bps, 0.1 %) meanwhile. The quote reads
+    everything at one block, and refuses where it would not be the vault's
+    price: a dependency graph reaching other markets from market 55 than
+    the spot market (7), a refreshed market whose balance fuse is not the
+    one `provision` adds (`provisioning.BALANCE_FUSES`), a USDC price of 0,
+    or total assets at or below 0 while shares exist.
   - `request-withdraw --vault ADDRESS --price-manager ADDRESS --shares N`:
     request `N` of the alpha bot signer's shares for withdrawal
     ([Withdrawing](#withdrawing)).
@@ -191,21 +202,23 @@ and the rest at any time.
       of payments and the local time of the first one; `none` without
       payments.
     - `vault`'s totals: total assets with its parts, the share supply, one
-      share's value (`convertToAssets`: what `redeem` pays while no exit fee
-      is set) and the cache drift. `totalAssets` sums idle USDC and the
-      market balances as the vault last cached them (`spot`: the spot
-      market), and `deposit` and `redeem` price off it. The parts sum to it
-      exactly; a remainder (a read landing mid-trade, a market not listed)
-      shows as `other`, signed even below a cent. The cache ages while the
-      alpha bot is stopped (each swap refreshes it). The
-      drift is the spot market's cached balance minus the spot leg's value
-      now: positive when `totalAssets` overstates the spot leg. The reads
+      share's value at them (`convertToAssets`) and the cache drift.
+      `totalAssets` sums idle USDC and the market balances as the vault
+      last cached them (`spot`: the spot market); `deposit` and `redeem`
+      are priced after a refresh instead (`deposit`, above). The parts sum
+      to it exactly; a remainder (a read landing mid-trade, a market not
+      listed) shows as `other`, signed even below a cent. The cache ages
+      while the alpha bot is stopped (each swap refreshes it). The drift is
+      the spot market's cached balance minus the spot leg's value now:
+      positive when `totalAssets` overstates the spot leg. The reads
       are not pinned to one block, so a tick trading while `status` reads
       can show as drift.
     - `withdrawal`: the alpha bot signer's withdrawal request at the vault's
-      WithdrawManager (shares, what they would receive now, when its window
-      ends in local time, whether it is redeemable) and the shares released
-      for redemption, which a release sets for all requests at once. The
+      WithdrawManager and the shares released for redemption, which a
+      release sets for all requests at once. The request shows its shares
+      and what `redeem` would pay for them now (at the refreshed price,
+      fees not counted, or why the quote is refused), when its window ends
+      in local time, and whether it is redeemable. The
       WithdrawManager is the one the vault names (read from its storage);
       a vault without one shows the single line `not configured`.
     - `--since`: count funding from this date or date-time (ISO format,
@@ -223,17 +236,19 @@ and the rest at any time.
       `funding_usdc` (the exact signed sum), `funding_payments` and
       `funding_since` (RFC 3339 UTC, `null` without payments), then
       `withdraw_manager_configured`, `withdraw_request_shares`,
-      `withdraw_request_usdc`, `withdraw_window_ends_at` (RFC 3339 UTC),
+      `withdraw_request_usdc` (`null` too when the quote is refused),
+      `withdraw_quote_refused` (why; `null` otherwise),
+      `withdraw_window_ends_at` (RFC 3339 UTC),
       `withdraw_can_redeem` (`null` without a request) and
       `withdraw_shares_to_release` (`null` without a WithdrawManager).
       Every key is always present.
-- `provision`, `verify`, `request-withdraw`, `release` and `big-blocks-off`
-  read `PROVIDER_URL` and `PRIVATE_KEY` only (environment or `.env`), plus
-  the optional `MAX_STEP_USD` for all but `big-blocks-off` (`verify` runs
-  inside the others).
-  `deposit`, `redeem` and `status` read the alpha bot's whole
-  configuration ([Configuration](#configuration)), `HL_AGENT_KEY` included:
-  the configuration requires it, and `status` builds the Hyper Core client
+- `provision`, `verify`, `deposit`, the withdrawal commands and
+  `big-blocks-off` read `PROVIDER_URL` and `PRIVATE_KEY` only (environment
+  or `.env`), plus the optional `MAX_STEP_USD` for all but `big-blocks-off`
+  (`verify` runs inside the others).
+  `status` reads the alpha bot's whole configuration
+  ([Configuration](#configuration)), `HL_AGENT_KEY` included: the
+  configuration requires it, and `status` builds the Hyper Core client
   from the agent wallet, though nothing is signed with it. `status`
   refuses an `HL_NETWORK` other than mainnet: a mainnet vault beside a
   testnet short would print a plausible delta.
@@ -288,8 +303,11 @@ is its own Hyper Core account. For anyone choosing `V` or changing
     transfer is pending, while an order sent in the current Core block is
     unprocessed, and while a perp market with an open position has its
     mark price more than `MaxMarkOracleDeviationBps` (5 %, default) off
-    Core's oracle price. Then it refreshes market 55, so shares are priced
-    at the Core account's value now, not at the last refresh.
+    Core's oracle price. Then it refreshes market 55 and, through the
+    dependency graph, the spot market (7), so shares are priced at the
+    Core account's and the spot leg's value now, not at the last refresh.
+    The refresh also takes the performance fee, if one is set, on any
+    gain it finds.
   - pending action (`HYPERCORE_PENDING_ACTION_PRE_HOOK`), on `execute` and
     `updateMarketsBalances`: both revert, for every caller, while a Core
     transfer is pending.
@@ -362,15 +380,17 @@ against the WithdrawManager the vault names. Each runs `verify` first, as
     `--drop-released` releases anyway, for a release whose redeem never
     came;
   - idle USDC short of the payout.
-- `redeem` pays the whole released request out of idle USDC at the share
-  price now, to the signer. Like `deposit`, it is priced at the vault's
-  cached total assets, so its prompt shows the cache drift and the UBTC
-  price's age, and `--vault` must be `PLASMA_VAULT_ADDRESS`. Refused unless
-  the request is redeemable, the signer still holds its shares and idle
-  USDC pays it.
+- `redeem` pays the whole released request out of idle USDC, to the
+  signer. Like `deposit`, it is priced after the refresh, so its prompt
+  shows the payout at the refreshed price, fees not counted (they only
+  lower it: the performance fee on a gain the refresh finds), and the UBTC
+  price's age. Refused unless the request is redeemable, the signer still
+  holds its shares and idle USDC pays that payout, and where the quote is
+  refused (`deposit`, above). `release` checks idle USDC against the same
+  payout.
 - `release` and `redeem` read everything again after their prompt and
   refuse when it changed; `redeem` also refuses when the payout moved by
-  more than `PAYOUT_TOLERANCE_BPS` (10 bps, 0.1 %) meanwhile.
+  more than `QUOTE_TOLERANCE_BPS` (10 bps, 0.1 %) meanwhile.
 - Run `redeem` right after `release`: nothing reserves the released USDC,
   and the alpha bot may deploy it in the meantime.
 - Limit of the current code: a withdrawal is paid from idle USDC only.

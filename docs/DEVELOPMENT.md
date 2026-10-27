@@ -92,8 +92,9 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
 - Every deposit and exit runs market 55's capital-flow pre-hook, which
   reads `0x810` (does the vault have a Core account?) first. The `sandbox`
   fixture stubs it as false, the answer mainnet gives a new vault; a test
-  that deposits with a Core account stubs the rest
-  (`test_a_deposit_refreshes_the_hypercore_market`).
+  that deposits or exits with a Core account stubs the rest
+  (`test_a_deposit_refreshes_the_hypercore_market`,
+  `test_request_release_and_redeem`).
 - `FORK_CACHE_DIR` (optional): makes repeated runs much faster. Unset,
   every run forks the latest block and fetches all the state it reads from
   `FORK_PROVIDER_URL` again. Set, the first run pins the latest block in
@@ -183,6 +184,19 @@ changing the strategy. What a tick does, step by step, is in
 - `vault-admin status` shares the tick's wiring: `spot_leg_from_config`
   builds the spot leg for both. `read_status` makes the tick's reads in the
   tick's order; a change to what the tick reads belongs in both.
+- `vault-admin` quotes deposits and exits at the price the capital-flow
+  pre-hook's refresh sets (`read_fresh_quote`): `totalAssets` with each
+  market of `REFRESHED_MARKETS` (55 and its dependencies) revalued by its
+  balance fuse, converted as `updateMarketsBalances` stores it, the
+  quote's reads at one block (`VaultQuoteReads`, through `ctx.at_block`).
+  `read_withdrawal` records a refused quote rather than raising, so
+  `status` and `request-withdraw` go on; `redeem` refuses through
+  `WithdrawalStatus.payout_usdc`. The balance fuses come from
+  `provisioning.BALANCE_FUSES`, which `configure_vault` adds too: a new
+  market goes there once. Fees are not modeled: the sandbox clone's
+  performance fee makes a redeem pay less than the quote after a gain.
+  `test_the_quote_is_the_total_the_vault_s_refresh_stores` holds the
+  quote to the vault's own refresh.
 - Spot target: `target_ubtc`, `SPOT_SHARE` of idle USDC plus the spot's
   value. A fixed point, not a ratchet: a swap moves value between the two
   terms and leaves the sum alone. The share is a parameter; change it at

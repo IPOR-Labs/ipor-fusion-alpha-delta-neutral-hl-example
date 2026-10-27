@@ -35,7 +35,7 @@ from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import Protocol, TypeVar
+from typing import Literal, Protocol, TypeVar
 
 from dotenv import load_dotenv
 from eth_account import Account
@@ -45,15 +45,20 @@ from hyperliquid.utils.constants import MAINNET_API_URL
 from ipor_fusion import (
     ERC20,
     Amount,
+    FuseAddress,
     FusionInstance,
+    MarketId,
     OracleMappingReader,
     PlasmaVault,
+    Price,
     PriceOracleMiddlewareManager,
     Shares,
     Web3Context,
     WithdrawManager,
     WithdrawRequestInfo,
 )
+from ipor_fusion.hypercore import HYPERCORE_MARKET
+from ipor_fusion.readers.oracle_mapping import WAD_DECIMALS
 from web3 import Web3
 from web3.constants import ADDRESS_ZERO
 from web3.exceptions import TimeExhausted
@@ -68,7 +73,6 @@ from delta_neutral_alpha.alpha_bot import (
     target_ubtc,
 )
 from delta_neutral_alpha.config import (
-    AppConfig,
     ConfigError,
     is_local_rpc,
     load_config,
@@ -80,7 +84,9 @@ from delta_neutral_alpha.core_venue_hl import CoreVenueHL
 from delta_neutral_alpha.logging_config import units_to_str, usd_to_str
 from delta_neutral_alpha.perp_leg import PerpLeg
 from delta_neutral_alpha.provisioning import (
+    BALANCE_FUSES,
     ERC20_MARKET,
+    HYPERCORE_DEPENDENCIES,
     USD6,
     USD_DECIMALS,
     HyperCoreGuards,
@@ -112,10 +118,11 @@ CORE_TIMEOUT_S = 10.0
 # Of the request's window, what a release must leave for the redeem after it:
 # a redeem lands a block or more later and must land within the window.
 REDEEM_MARGIN_S = 60
-# How far the payout may move between `redeem`'s prompt and its send: a
-# rebalance in between refreshes the cached `totalAssets` and reprices it,
-# while the fee accrual between blocks moves it a few units only.
-PAYOUT_TOLERANCE_BPS = 10
+# How far a quote may move between the prompt and the send (`deposit`'s
+# shares, `redeem`'s payout): a tick trading in between, a new UBTC price or
+# the Core account's PnL reprice it, while the fee accrual between blocks
+# moves it a few units only.
+QUOTE_TOLERANCE_BPS = 10
 BPS_IN_ONE = 10_000
 # What HyperEVM's own node answers to web3_clientVersion ("hyperliquid evm
 # Mainnet"); anvil answers "anvil/v...".
@@ -438,40 +445,13 @@ def verify_from_args(
     return verify_vault(ctx, _read_stack(ctx, args), parse_max_step_usd(env))
 
 
-def read_vault_drift(
-    ctx: Web3Context, config: AppConfig, vault: ChecksumAddress
-) -> Fraction:
-    """`read_cache_drift` over the bot's spot leg; `ConfigError` unless
-    `vault` is `PLASMA_VAULT_ADDRESS`, the vault that leg is built on."""
-    if config.plasma_vault != vault:
-        raise ConfigError(
-            f"{vault} is not PLASMA_VAULT_ADDRESS ({config.plasma_vault}),"
-            f" whose spot leg the cache drift is read from"
-        )
-    spot, totals = vault_reads(ctx, config)
-    return read_cache_drift(
-        spot,
-        totals,
-        usdc_decimals=config.spot.usdc_decimals,
-        ubtc_decimals=config.spot.ubtc_decimals,
-    )
-
-
-def vault_reads(
-    ctx: Web3Context, config: AppConfig
-) -> tuple[SpotLegProtocol, TotalsReads]:
-    """The configured vault's spot leg and its totals, as `status` and
-    `read_vault_drift` read them."""
-    vault = PlasmaVault(config.plasma_vault)
-    return spot_leg_from_config(ctx, config), VaultTotalsReads(ctx, vault)
-
-
 def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
     """Verify the vault first: the approval goes to whatever `--vault` says,
     and a mistyped address would get the allowance.
 
-    The shares are priced at the cached `totalAssets`, so the prompt is
-    `confirm_at_cached_nav`'s."""
+    The shares are priced after the capital-flow pre-hook's refresh, so the
+    prompt quotes them at `read_fresh_quote`'s price, with the cached one
+    beside it; quoted again after the prompt, as `redeem` does."""
     signer = _signer(ctx)
     amount = parse_usdc(args.usdc)
     if report(verify_from_args(ctx, args, env)):
@@ -481,16 +461,30 @@ def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
     held = usdc.balance_of(signer).call(ctx)
     if held < amount:
         raise ConfigError(f"{signer} holds {held} USDC units, less than {amount}")
+    vault = PlasmaVault(args.vault)
+    reads = VaultQuoteReads(ctx, vault)
+    share_decimals = reads.share_decimals()
+    quote = read_fresh_quote(reads)
+    shares = quote.shares_of(amount)
+    if shares == 0:
+        raise ConfigError(f"{args.usdc} USDC buys no share unit at the refreshed price")
+    fresh_price = share_price_str(quote.assets_of(10**share_decimals))
+    cached_price = share_price_str(reads.share_price(share_decimals))
     usdc_amount = Decimal(int(amount)).scaleb(-hyperevm.USDC_DECIMALS)
-    if not confirm_at_cached_nav(
+    if not confirm_with_price_age(
         ctx,
-        env,
-        args.vault,
         args.price_manager,
-        f"Deposit {usdc_amount} USDC ({amount} units) from {signer} into {args.vault}",
+        f"Deposit {usdc_amount} USDC ({amount} units) from {signer} into"
+        f" {args.vault} for {units_to_str(shares, share_decimals)} shares at"
+        f" {fresh_price} a share ({cached_price} cached), fees not counted",
     ):
         return 1
-    vault = PlasmaVault(args.vault)
+    refuse_if_quote_moved(
+        "shares",
+        shares,
+        read_fresh_quote(VaultQuoteReads(ctx, vault)).shares_of(amount),
+        lambda units: f"{units_to_str(units, share_decimals)} shares",
+    )
     usdc.approve(args.vault, amount).send(ctx)
     vault.deposit(amount, signer).send(ctx)
     print(f"shares held by {signer}: {vault.balance_of(signer).call(ctx)}")
@@ -498,25 +492,34 @@ def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, st
     return 0
 
 
-def confirm_at_cached_nav(
-    ctx: Web3Context,
-    env: Mapping[str, str],
-    vault: ChecksumAddress,
-    price_manager: ChecksumAddress,
-    prompt: str,
+def confirm_with_price_age(
+    ctx: Web3Context, price_manager: ChecksumAddress, prompt: str
 ) -> bool:
-    """`confirm(prompt)` for a command priced at the vault's cached
-    `totalAssets`: the prompt ends with the spot market's cache drift and the
-    age of the UBTC price. Neither value refuses, however large; a UBTC
-    source that cannot be read does (`read_ubtc_price_age`). The drift is
-    read through the bot's config, so `vault` must be `PLASMA_VAULT_ADDRESS`
-    and the bot's whole environment must be set, `HL_AGENT_KEY` included."""
-    drift = read_vault_drift(ctx, load_config(env), vault)
+    """`confirm(prompt)` ending with the age of the UBTC price, at which the
+    refresh values the spot leg, however old. The age never refuses; a UBTC
+    source that cannot be read does (`read_ubtc_price_age`)."""
     age = read_ubtc_price_age(ctx, price_manager)
-    return confirm(
-        f"{prompt} (cache drift {format_signed_usd(drift)},"
-        f" UBTC price {format_age(age)} old)."
-    )
+    return confirm(f"{prompt} (UBTC price {format_age(age)} old).")
+
+
+def share_price_str(
+    usdc_units: int, usdc_decimals: int = hyperevm.USDC_DECIMALS
+) -> str:
+    """A whole share's value, to four decimals: `deposit`'s prompt and
+    `status`."""
+    return format_usd(Fraction(usdc_units, 10**usdc_decimals), places=4)
+
+
+def refuse_if_quote_moved(
+    what: str, prompted: int, now: int, show: Callable[[int], str]
+) -> None:
+    """`deposit` and `redeem` quote again after their prompt: `ConfigError`
+    if the quote moved by more than `QUOTE_TOLERANCE_BPS` while it waited."""
+    if abs(now - prompted) * BPS_IN_ONE > prompted * QUOTE_TOLERANCE_BPS:
+        raise ConfigError(
+            f"the {what} moved from {show(prompted)} to {show(now)} while the"
+            f" prompt waited; run again"
+        )
 
 
 def read_ubtc_price_age(ctx: Web3Context, price_manager: ChecksumAddress) -> int:
@@ -786,15 +789,15 @@ def refuse_unless_redeemable(
             f"the signer holds {held_shares} share units, fewer than the"
             f" {withdrawal.request_shares} requested; request again"
         )
-    refuse_unless_idle_pays(idle_usdc, withdrawal.request_usdc)
+    refuse_unless_idle_pays(idle_usdc, withdrawal.payout_usdc())
 
 
 def cmd_redeem(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
     """Redeem the signer's whole released request, to the signer.
 
-    Paid at the cached `totalAssets`, as `deposit` is priced, so the prompt
-    is `confirm_at_cached_nav`'s; the request is read and checked again after
-    it."""
+    Paid after the capital-flow pre-hook's refresh, so the request is quoted,
+    and checked against idle USDC, at `read_fresh_quote`'s price; read and
+    checked again after the prompt."""
     signer = _signer(ctx)
     stack = withdraw_stack(ctx, args, env)
     if stack is None:
@@ -816,26 +819,24 @@ def cmd_redeem(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
 
     prompted = read_redeemable()
     shares = units_to_str(prompted.request_shares, vault.decimals().call(ctx))
-    if not confirm_at_cached_nav(
+    if not confirm_with_price_age(
         ctx,
-        env,
-        args.vault,
         args.price_manager,
         f"Redeem {shares} shares of {signer} from {args.vault} for"
-        f" {usdc_str(prompted.request_usdc)} USDC at today's price",
+        f" {usdc_str(prompted.payout_usdc())} USDC at the share price after the"
+        f" refresh, fees not counted, which only lower it",
     ):
         return 1
     # Again: the window, the released shares and idle USDC (a tick may spend
     # it) can all change while the prompt waits.
     withdrawal = read_redeemable()
     refuse_if_request_changed(prompted.request_shares, withdrawal.request_shares)
-    moved = abs(withdrawal.request_usdc - prompted.request_usdc)
-    if moved * BPS_IN_ONE > prompted.request_usdc * PAYOUT_TOLERANCE_BPS:
-        raise ConfigError(
-            f"the payout moved from {usdc_str(prompted.request_usdc)} to"
-            f" {usdc_str(withdrawal.request_usdc)} USDC while the prompt waited;"
-            f" run again"
-        )
+    refuse_if_quote_moved(
+        "payout",
+        prompted.payout_usdc(),
+        withdrawal.payout_usdc(),
+        lambda units: f"{usdc_str(units)} USDC",
+    )
     usdc_ante = usdc.balance_of(signer).call(ctx)
     vault.redeem_from_request(Shares(withdrawal.request_shares), signer, signer).send(
         ctx
@@ -868,8 +869,9 @@ class TotalsReads(Protocol):
     def share_decimals(self) -> int: ...
 
     def share_price(self, share_decimals: int) -> int:
-        """One whole share's value (`convertToAssets`): what `redeem` pays
-        while no exit fee is set."""
+        """One whole share's value at the cached `totalAssets`
+        (`convertToAssets`); a deposit or an exit is priced after a refresh
+        (`read_fresh_quote`)."""
         ...
 
     def spot_market_assets(self) -> int:
@@ -878,7 +880,8 @@ class TotalsReads(Protocol):
 
 
 class VaultTotalsReads:
-    """The real `TotalsReads`, over the SDK's `PlasmaVault`."""
+    """The real `TotalsReads`, over the SDK's `PlasmaVault`, at `ctx`'s
+    default block."""
 
     def __init__(self, ctx: Web3Context, vault: PlasmaVault):
         self._ctx = ctx
@@ -915,17 +918,19 @@ class VaultTotals:
 
 
 class WithdrawReads(Protocol):
-    """What `status`, `release` and `redeem` read of the WithdrawManager,
-    without sending; like `TotalsReads`, with `VaultWithdrawReads` the real
-    one. Only per-account reads, never event replay: the signer's own request
-    is all they need."""
+    """What `status`, `release` and `redeem` read of the WithdrawManager, and
+    the vault's quote for a payout, without sending; like `TotalsReads`, with
+    `VaultWithdrawReads` the real one. Only per-account reads, never event
+    replay: the signer's own request is all they need. The quote is pinned to
+    a block of its own, not to the request's."""
 
     def request(self, account: ChecksumAddress) -> WithdrawRequestInfo: ...
 
     def shares_to_release(self) -> int: ...
 
     def assets_of(self, shares: int) -> int:
-        """What redeeming `shares` pays now (`convertToAssets`)."""
+        """What redeeming `shares` pays now, fees not counted
+        (`FreshQuote.assets_of`)."""
         ...
 
 
@@ -945,7 +950,169 @@ class VaultWithdrawReads:
         return self._manager.get_shares_to_release().call(self._ctx)
 
     def assets_of(self, shares: int) -> int:
-        return self._vault.convert_to_assets(Shares(shares)).call(self._ctx)
+        return read_fresh_quote(VaultQuoteReads(self._ctx, self._vault)).assets_of(
+            shares
+        )
+
+
+# What the capital-flow pre-hook refreshes before a deposit or an exit is
+# priced: market 55 and, through the dependency graph, its dependencies.
+REFRESHED_MARKETS = (HYPERCORE_MARKET, *HYPERCORE_DEPENDENCIES)
+
+
+class QuoteReads(TotalsReads, Protocol):
+    """What `read_fresh_quote` reads, without sending: `TotalsReads` and the
+    refreshed markets' inputs; `VaultQuoteReads` is the real one."""
+
+    def asset_decimals(self) -> int: ...
+
+    def asset_price(self) -> Price:
+        """The vault's asset in USD, from the vault's own price manager."""
+        ...
+
+    def cached_market_assets(self, market: MarketId) -> int: ...
+
+    def dependencies(self, market: MarketId) -> list[MarketId]:
+        """`market`'s dependency balance graph: the markets its refresh
+        refreshes too."""
+        ...
+
+    def is_balance_fuse(self, market: MarketId, fuse: FuseAddress) -> bool: ...
+
+    def balance_fuse_usd_wad(self, fuse: FuseAddress) -> int:
+        """`fuse`'s `balanceOf()` in the vault's context: its market's value
+        now, in USD with 18 decimals."""
+        ...
+
+
+class VaultQuoteReads(VaultTotalsReads):
+    """The real `QuoteReads`, every read at the latest block when built: a
+    tick refreshing a market between unpinned reads would count its change
+    twice, or not at all."""
+
+    def __init__(self, ctx: Web3Context, vault: PlasmaVault):
+        super().__init__(ctx.at_block(latest_block_number(ctx)), vault)
+
+    def asset_decimals(self) -> int:
+        return ERC20(self._asset()).decimals().call(self._ctx)
+
+    def asset_price(self) -> Price:
+        manager = self._vault.get_price_oracle_middleware_address().call(self._ctx)
+        return (
+            PriceOracleMiddlewareManager(manager)
+            .get_asset_price(self._asset())
+            .call(self._ctx)
+        )
+
+    def cached_market_assets(self, market: MarketId) -> int:
+        return self._vault.total_assets_in_market(market).call(self._ctx)
+
+    def dependencies(self, market: MarketId) -> list[MarketId]:
+        return self._vault.get_dependency_balance_graph(market).call(self._ctx)
+
+    def is_balance_fuse(self, market: MarketId, fuse: FuseAddress) -> bool:
+        return self._vault.is_balance_fuse_supported(market, fuse).call(self._ctx)
+
+    def balance_fuse_usd_wad(self, fuse: FuseAddress) -> int:
+        # The SDK decodes it as `Amount`, but it is the fuse's USD value.
+        return self._vault.balance_fuse_value(fuse).call(self._ctx)
+
+    def _asset(self) -> ChecksumAddress:
+        return self._vault.underlying_asset_address().call(self._ctx)
+
+
+@dataclass(frozen=True)
+class FreshQuote:
+    """The vault's accounting as a deposit or an exit prices it: after the
+    capital-flow pre-hook's refresh. Converts as the vault's ERC4626 does,
+    rounding down. Fees not counted: the performance fee the refresh takes
+    on a gain it finds, if one is set, lowers what an exit pays."""
+
+    total_assets: int
+    total_supply: int
+    # share decimals minus asset decimals: the vault's `_decimalsOffset()`,
+    # which no getter exposes
+    decimals_offset: int
+
+    def assets_of(self, shares: int) -> int:
+        if self.total_supply == 0:
+            return shares // 10**self.decimals_offset
+        return (
+            shares
+            * (self.total_assets + 1)
+            // (self.total_supply + 10**self.decimals_offset)
+        )
+
+    def shares_of(self, assets: int) -> int:
+        if self.total_supply == 0:
+            return assets * 10**self.decimals_offset
+        return (
+            assets
+            * (self.total_supply + 10**self.decimals_offset)
+            // (self.total_assets + 1)
+        )
+
+
+def read_fresh_quote(reads: QuoteReads) -> FreshQuote:
+    """`totalAssets` with each of `REFRESHED_MARKETS` revalued: its cached
+    balance swapped for what its balance fuse reads now, as the refresh would
+    store it.
+
+    `ConfigError` where the quote would not be the vault's: a dependency
+    graph whose reach from market 55 is not `REFRESHED_MARKETS`, a market
+    whose balance fuse is not the one in `BALANCE_FUSES`, a zero asset price
+    (the refresh reverts on it), and a total at or below zero while shares
+    exist."""
+    reach = dependency_reach(reads, HYPERCORE_MARKET)
+    if reach != set(REFRESHED_MARKETS):
+        raise ConfigError(
+            f"market {HYPERCORE_MARKET}'s refresh reaches markets"
+            f" {sorted(reach)}, not {sorted(REFRESHED_MARKETS)}"
+        )
+    price = reads.asset_price()
+    if price.amount == 0:
+        raise ConfigError("the vault's price manager prices its asset at 0")
+    asset_decimals = reads.asset_decimals()
+    total = reads.total_assets()
+    for market in REFRESHED_MARKETS:
+        fuse = BALANCE_FUSES[market]
+        if not reads.is_balance_fuse(market, fuse):
+            raise ConfigError(
+                f"market {market}'s balance fuse is not {fuse}, the one the"
+                f" quote values it by"
+            )
+        total += market_assets(reads.balance_fuse_usd_wad(fuse), price, asset_decimals)
+        total -= reads.cached_market_assets(market)
+    supply = reads.total_supply()
+    if total <= 0 and supply > 0:
+        raise ConfigError(
+            f"the refreshed total assets come to {total} units for {supply} share units"
+        )
+    return FreshQuote(
+        total_assets=total,
+        total_supply=supply,
+        decimals_offset=reads.share_decimals() - asset_decimals,
+    )
+
+
+def dependency_reach(reads: QuoteReads, market: MarketId) -> set[MarketId]:
+    """`market` and every market its dependency graph reaches, as the
+    vault's refresh follows it: transitively."""
+    reach = {market}
+    pending = [market]
+    while pending:
+        for dependency in reads.dependencies(pending.pop()):
+            if dependency not in reach:
+                reach.add(dependency)
+                pending.append(dependency)
+    return reach
+
+
+def market_assets(usd_wad: int, price: Price, asset_decimals: int) -> int:
+    """A market's USD value in the vault's asset units, as
+    `updateMarketsBalances` stores it: both divisions round down."""
+    asset_wad = usd_wad * 10**price.decimals // price.amount
+    return asset_wad // 10 ** (WAD_DECIMALS - asset_decimals)
 
 
 def withdraw_manager(ctx: Web3Context, vault: PlasmaVault) -> WithdrawManager | None:
@@ -969,17 +1136,25 @@ class WithdrawalStatus:
 
     # 0 if there is no request; a redeem decreases it by the shares redeemed
     request_shares: int
-    # what redeeming the request pays now, at today's share price
-    request_usdc: int
+    # what redeeming the request pays now, fees not counted (`FreshQuote`);
+    # `None` when the quote is refused, `quote_refused` saying why
+    request_usdc: int | None
     # block timestamp, seconds
     window_ends_at: int
     # released, within its window, and covered by `shares_to_release`
     can_redeem: bool
     shares_to_release: int
+    quote_refused: str | None = None
 
     @property
     def has_request(self) -> bool:
         return self.request_shares != 0
+
+    def payout_usdc(self) -> int:
+        """`request_usdc`; `ConfigError` with the reason if it was refused."""
+        if self.request_usdc is None:
+            raise ConfigError(f"the payout cannot be quoted: {self.quote_refused}")
+        return self.request_usdc
 
 
 @dataclass(frozen=True)
@@ -1113,38 +1288,30 @@ def cache_drift_usd(
     return Fraction(spot_market, 10**usdc_decimals) - held_btc * usdc_per_ubtc
 
 
-def read_cache_drift(
-    spot: SpotLegProtocol,
-    totals: TotalsReads,
-    *,
-    usdc_decimals: int,
-    ubtc_decimals: int,
-) -> Fraction:
-    """`cache_drift_usd` read afresh, the spot leg first, as `read_status`
-    reads it."""
-    held_ubtc = spot.read_position_ubtc()
-    usdc_per_ubtc = spot.usdc_per_ubtc()
-    return cache_drift_usd(
-        totals.spot_market_assets(),
-        held_ubtc,
-        usdc_per_ubtc,
-        usdc_decimals=usdc_decimals,
-        ubtc_decimals=ubtc_decimals,
-    )
-
-
 def read_withdrawal(
     withdrawal: WithdrawReads, depositor: ChecksumAddress
 ) -> WithdrawalStatus:
     """`canWithdraw` checks the request's window and release time only; a
     redeem also takes its shares off `sharesToRelease` and reverts when that
     is short, so both must hold for the request to be redeemable. A redeemed
-    request keeps its window with 0 shares: nothing to redeem."""
+    request keeps its window with 0 shares: nothing to redeem.
+
+    A refused quote (`read_fresh_quote`) is recorded, not raised: what reads
+    the request without paying it (`status`, `request-withdraw`) goes on,
+    and `redeem` refuses through `WithdrawalStatus.payout_usdc`."""
     request = withdrawal.request(depositor)
     shares_to_release = withdrawal.shares_to_release()
+    request_usdc: int | None = 0
+    quote_refused = None
+    if request.shares:
+        try:
+            request_usdc = withdrawal.assets_of(request.shares)
+        except ConfigError as exc:
+            request_usdc, quote_refused = None, str(exc)
     return WithdrawalStatus(
         request_shares=request.shares,
-        request_usdc=withdrawal.assets_of(request.shares),
+        request_usdc=request_usdc,
+        quote_refused=quote_refused,
         window_ends_at=request.end_withdraw_window_timestamp,
         can_redeem=(
             request.shares > 0
@@ -1206,7 +1373,7 @@ def format_vault(status: Status) -> str:
             format_field("supply", f"{supply:,.4f} shares"),
             format_field(
                 "share price",
-                format_usd(status.usdc_to_usd(totals.share_price), places=4),
+                share_price_str(totals.share_price, status.usdc_decimals),
             ),
         ],
     )
@@ -1287,7 +1454,11 @@ def format_withdrawal(status: Status) -> str:
     decimals = status.totals.share_decimals
     requested = window_ends = redeemable = None
     if withdrawal.has_request:
-        usd = format_usd(status.usdc_to_usd(withdrawal.request_usdc))
+        usd = (
+            f"quote refused: {withdrawal.quote_refused}"
+            if withdrawal.request_usdc is None
+            else format_usd(status.usdc_to_usd(withdrawal.request_usdc))
+        )
         requested = (
             f"{units_to_str(withdrawal.request_shares, decimals)} shares ({usd})"
         )
@@ -1329,15 +1500,15 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
         Account.from_key(read_secret("HL_AGENT_KEY", env)),
         account_address=config.perp.address,
     )
-    spot, totals = vault_reads(ctx, config)
+    vault = PlasmaVault(config.plasma_vault)
     status = read_status(
-        spot,
+        spot_leg_from_config(ctx, config),
         PerpLeg(venue, config.perp),
         usdc_decimals=config.spot.usdc_decimals,
         ubtc_decimals=config.spot.ubtc_decimals,
         since_ms=args.since,
-        totals=totals,
-        withdrawal=withdraw_reads(ctx, PlasmaVault(config.plasma_vault)),
+        totals=VaultTotalsReads(ctx, vault),
+        withdrawal=withdraw_reads(ctx, vault),
         depositor=_signer(ctx),
     )
     as_json = json_output(args.json)
@@ -1393,11 +1564,19 @@ def usdc_str(units: int) -> str:
 
 
 def latest_block_timestamp(ctx: Web3Context) -> int:
-    """`ValueError` if the node leaves the timestamp out."""
-    block = ctx.get_block("latest")
-    if "timestamp" not in block:
-        raise ValueError("the latest block came without a timestamp")
-    return block["timestamp"]
+    return _latest_block_field(ctx, "timestamp")
+
+
+def latest_block_number(ctx: Web3Context) -> int:
+    return _latest_block_field(ctx, "number")
+
+
+def _latest_block_field(ctx: Web3Context, field: Literal["number", "timestamp"]) -> int:
+    """`ValueError` if the node leaves `field` out."""
+    value = ctx.get_block("latest").get(field)
+    if value is None:
+        raise ValueError(f"the latest block came without a {field}")
+    return value
 
 
 def utc_time(seconds: int) -> str:
@@ -1445,9 +1624,13 @@ def status_fields(status: Status) -> dict[str, object]:
         ),
         "withdraw_request_usdc": (
             None
-            if requested is None
+            if requested is None or requested.request_usdc is None
             else units_to_str(requested.request_usdc, status.usdc_decimals)
         ),
+        # Why `withdraw_request_usdc` is null for a request.
+        "withdraw_quote_refused": None
+        if requested is None
+        else requested.quote_refused,
         "withdraw_window_ends_at": (
             None if requested is None else utc_time(requested.window_ends_at)
         ),

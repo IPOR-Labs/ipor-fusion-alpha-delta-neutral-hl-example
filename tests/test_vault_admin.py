@@ -20,22 +20,30 @@ from eth_typing import ChecksumAddress
 from ipor_fusion import (
     ERC20,
     Amount,
+    Decimals,
+    FuseAddress,
+    MarketId,
     Period,
     PlasmaVault,
+    Price,
     Shares,
     Web3Context,
     WithdrawManager,
     WithdrawRequestInfo,
+)
+from ipor_fusion.hypercore import (
+    HYPERCORE_MARKET,
+    HyperCoreAccountMarginSummary,
 )
 from web3 import Web3
 from web3.exceptions import TimeExhausted
 from web3.types import RPCEndpoint, Timestamp
 
 from delta_neutral_alpha import hyperevm
-from delta_neutral_alpha.config import ConfigError, load_config
+from delta_neutral_alpha.config import ConfigError
 from delta_neutral_alpha.core_venue import FundingEntry
 from delta_neutral_alpha.perp_leg import PerpLeg
-from tests import price_feed
+from tests import core_precompiles, price_feed
 from tests.anvil import AnvilForkContainer
 from tests.conftest import (
     SANDBOX_PRICE_SOURCES,
@@ -47,14 +55,28 @@ from tests.conftest import (
 from tests.constants import TEST_WALLET
 from tests.core_stubs import StubVenue, funding_entry, short_position
 from tests.test_config import env
+from tests.test_sandbox import (
+    CORE_ACCOUNT_USDC,
+    CORE_PERP_ACCOUNT_VALUE_USDC,
+    install_flat_core_account,
+)
 from tests.test_tick import _UBTC, _USDC, MID, StubSpotLeg, bot
 from tests.test_tick import config as tick_config
-from delta_neutral_alpha.logging_config import usd_to_str
-from delta_neutral_alpha.provisioning import HyperCoreGuards, Verification, scrub_urls
+from delta_neutral_alpha.logging_config import units_to_str, usd_to_str
+from delta_neutral_alpha.provisioning import (
+    BALANCE_FUSES,
+    ERC20_MARKET,
+    HyperCoreGuards,
+    Verification,
+    scrub_urls,
+)
 from delta_neutral_alpha.spot_leg import SpotLeg
 from delta_neutral_alpha.vault_admin import (
+    REFRESHED_MARKETS,
+    FreshQuote,
     Status,
     VaultTotals,
+    VaultQuoteReads,
     VaultTotalsReads,
     VaultWithdrawReads,
     WithdrawalStatus,
@@ -76,23 +98,27 @@ from delta_neutral_alpha.vault_admin import (
     format_usd,
     format_withdrawal,
     json_output,
+    market_assets,
     _parser,
     parse_since,
     provision_guards,
     parse_units,
     parse_usdc,
-    read_cache_drift,
+    read_fresh_quote,
     read_status,
     read_totals,
     read_ubtc_price_age,
-    read_vault_drift,
     read_withdrawal,
     release_time,
     status_fields,
+    usdc_str,
+    refuse_if_quote_moved,
+    refuse_unless_idle_pays,
     refuse_unless_mainnet,
     refuse_unless_redeemable,
     report,
     set_big_blocks,
+    share_price_str,
     with_big_blocks,
     withdraw_manager,
     withdraw_reads,
@@ -465,13 +491,14 @@ def test_deposit_refuses_more_than_the_signer_holds(
 
 
 @pytest.mark.usefixtures("restore_chain")  # the whale's USDC and the feed
-def test_deposit_shows_the_cache_drift_and_the_price_age_in_the_prompt(
+def test_deposit_quotes_the_shares_and_the_price_age_in_the_prompt(
     anvil: AnvilForkContainer,
     alpha_ctx: Web3Context,
     sandbox: Sandbox,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Declined at the prompt, so nothing is sent."""
+    """Declined at the prompt, so nothing is sent. Without the bot's
+    configuration: nothing in `deposit` reads it."""
     monkeypatch.setattr(
         "delta_neutral_alpha.vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES
     )
@@ -485,9 +512,141 @@ def test_deposit_shows_the_cache_drift_and_the_price_age_in_the_prompt(
     vault = sandbox.instance.plasma_vault
     allowed = allowance_to(alpha_ctx, vault)
     args = deposit_args(vault, sandbox.instance.price_manager)
-    assert cmd_deposit(args, alpha_ctx, env(PLASMA_VAULT_ADDRESS=vault)) == 1
-    # The sandbox holds no UBTC and has cached none.
-    assert "(cache drift $0.00, UBTC price 1h00m old)" in prompts[0]
+    assert cmd_deposit(args, alpha_ctx, {}) == 1
+    # Nothing to refresh (no UBTC, no Core account), so the quote is the
+    # vault's own conversion, and the fresh price the cached one.
+    shares = sandbox.vault.convert_to_shares(Amount(10**6)).call(alpha_ctx)
+    price = format_usd(
+        Fraction(sandbox.vault.convert_to_assets(Shares(10**8)).call(alpha_ctx), 10**6),
+        places=4,
+    )
+    assert shares > 0
+    assert (
+        f" for {units_to_str(shares, 8)} shares at {price} a share ({price} cached),"
+        f" fees not counted (UBTC price 1h00m old)."
+    ) in prompts[0]
+    assert allowance_to(alpha_ctx, vault) == allowed
+
+
+@pytest.mark.usefixtures("restore_chain")  # the Core account stubs
+def test_the_quote_is_the_total_the_vault_s_refresh_stores(
+    anvil: AnvilForkContainer, alpha_ctx: Web3Context, funded_sandbox: Sandbox
+):
+    """A Core account the vault has not cached: the quote's total is the one
+    `updateMarketsBalances` stores, through the vault's own balance fuses and
+    price, and above the cached one."""
+    install_flat_core_account(anvil)
+    vault = funded_sandbox.vault
+    quote = read_fresh_quote(VaultQuoteReads(alpha_ctx, vault))
+    cached = vault.total_assets().call(alpha_ctx)
+    snapshot_id = anvil.snapshot()
+    receipt = vault.update_markets_balances([HYPERCORE_MARKET]).send(alpha_ctx)
+    refreshed = vault.total_assets().call(alpha_ctx)
+    anvil.revert(snapshot_id)
+    assert_fits_small_block(receipt["gasUsed"])
+    assert quote.total_assets == refreshed == cached + CORE_ACCOUNT_USDC
+
+
+@pytest.mark.usefixtures("restore_chain")  # the swap, the feed and the Core account
+def test_the_quote_revalues_the_spot_leg_as_the_vault_s_refresh_does(
+    anvil: AnvilForkContainer,
+    alpha_ctx: Web3Context,
+    spot_leg: SpotLeg,
+    funded_sandbox: Sandbox,
+):
+    """UBTC bought (the swap refreshes market 7), then the UBTC feed up 5 %
+    and a Core account the vault has not cached: both refreshed markets are
+    stale, and the quote's total is still the one the refresh stores."""
+    vault = funded_sandbox.vault
+    target = Amount(int(Fraction(1_000) / spot_leg.usdc_per_ubtc() * 10**8))
+    assert_fits_small_block(spot_leg.step_towards(target, max_step_usd=None).gas_used)
+    price_feed.install_fixed_feed(
+        anvil,
+        price_feed.UBTC_FEED,
+        funded_sandbox.ubtc_feed_answer * 105 // 100,
+        latest_timestamp(alpha_ctx),
+    )
+    install_flat_core_account(anvil)
+    spot_cached = vault.total_assets_in_market(ERC20_MARKET).call(alpha_ctx)
+    cached = vault.total_assets().call(alpha_ctx)
+    quote = read_fresh_quote(VaultQuoteReads(alpha_ctx, vault))
+    receipt = vault.update_markets_balances([HYPERCORE_MARKET]).send(alpha_ctx)
+    assert_fits_small_block(receipt["gasUsed"])
+    spot_now = vault.total_assets_in_market(ERC20_MARKET).call(alpha_ctx)
+    refreshed = vault.total_assets().call(alpha_ctx)
+    # About $1,000 cached; 5 % more now, each side floored once.
+    assert spot_cached > 900 * 10**6
+    assert abs(spot_now - spot_cached * 105 // 100) <= 2
+    assert quote.total_assets == refreshed
+    assert refreshed == cached + CORE_ACCOUNT_USDC + spot_now - spot_cached
+
+
+@pytest.mark.usefixtures("restore_chain")  # the whale's USDC and the Core account
+def test_deposit_quotes_the_refreshed_price_beside_the_cached_one(
+    anvil: AnvilForkContainer,
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Declined at the prompt. The Core account makes a share dearer after
+    the refresh, so the two prices differ and cannot be swapped unnoticed."""
+    sandbox = funded_sandbox
+    monkeypatch.setattr(
+        "delta_neutral_alpha.vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES
+    )
+    prompts: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "")
+    give_usdc(anvil, Amount(10**6))
+    install_flat_core_account(anvil)
+    quote = read_fresh_quote(VaultQuoteReads(alpha_ctx, sandbox.vault))
+    fresh = quote.assets_of(10**8)
+    cached = sandbox.vault.convert_to_assets(Shares(10**8)).call(alpha_ctx)
+    assert fresh > cached
+    args = deposit_args(sandbox.instance.plasma_vault, sandbox.instance.price_manager)
+    assert cmd_deposit(args, alpha_ctx, {}) == 1
+    shares = units_to_str(quote.shares_of(Amount(10**6)), 8)
+    assert (
+        f" for {shares} shares at {share_price_str(fresh)} a share"
+        f" ({share_price_str(cached)} cached), fees not counted"
+    ) in prompts[0]
+
+
+@pytest.mark.usefixtures("restore_chain")  # the whale's USDC and the Core account
+def test_deposit_refuses_a_quote_that_moved_while_the_prompt_waited(
+    anvil: AnvilForkContainer,
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The Core account gains $250 while the prompt waits: 0.25 % of the
+    vault, past `QUOTE_TOLERANCE_BPS`. Nothing is sent."""
+    sandbox = funded_sandbox
+    monkeypatch.setattr(
+        "delta_neutral_alpha.vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES
+    )
+    give_usdc(anvil, Amount(10**6))
+    install_flat_core_account(anvil)
+
+    def gain_then_confirm(prompt: str) -> str:
+        core_precompiles.install_account_margin_summary(
+            anvil,
+            HyperCoreAccountMarginSummary(
+                account_value=CORE_PERP_ACCOUNT_VALUE_USDC + 250 * 10**6,
+                margin_used=0,
+                ntl_pos=0,
+                raw_usd=0,
+            ),
+        )
+        return "yes"
+
+    monkeypatch.setattr("builtins.input", gain_then_confirm)
+    vault = sandbox.instance.plasma_vault
+    allowed = allowance_to(alpha_ctx, vault)
+    head = alpha_ctx.web3.eth.block_number
+    args = deposit_args(vault, sandbox.instance.price_manager)
+    with pytest.raises(ConfigError, match="the shares moved from"):
+        cmd_deposit(args, alpha_ctx, {})
+    assert alpha_ctx.web3.eth.block_number == head
     assert allowance_to(alpha_ctx, vault) == allowed
 
 
@@ -532,20 +691,29 @@ def test_deposit_deposits(
     sandbox: Sandbox,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """`yes`: both transactions sent."""
+    """`yes`: both transactions sent. With a Core account the vault has not
+    cached, so the refresh prices the deposit: at least the shares quoted
+    (the performance fee on the gain dilutes a share, if anything), fewer
+    than the cached price would mint."""
     monkeypatch.setattr(
         "delta_neutral_alpha.vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES
     )
     monkeypatch.setattr("builtins.input", lambda prompt: "yes")
     give_usdc(anvil, Amount(10**6))
+    install_flat_core_account(anvil)
+    quoted = read_fresh_quote(VaultQuoteReads(alpha_ctx, sandbox.vault)).shares_of(
+        Amount(10**6)
+    )
+    at_cached = sandbox.vault.convert_to_shares(Amount(10**6)).call(alpha_ctx)
     vault = sandbox.instance.plasma_vault
     shares_before = sandbox.vault.balance_of(TEST_WALLET).call(alpha_ctx)
     usdc_before = sandbox.usdc.balance_of(TEST_WALLET).call(alpha_ctx)
     head = alpha_ctx.web3.eth.block_number
     args = deposit_args(vault, sandbox.instance.price_manager)
-    assert cmd_deposit(args, alpha_ctx, env(PLASMA_VAULT_ADDRESS=vault)) == 0
+    assert cmd_deposit(args, alpha_ctx, {}) == 0
     assert sandbox.usdc.balance_of(TEST_WALLET).call(alpha_ctx) == usdc_before - 10**6
-    assert sandbox.vault.balance_of(TEST_WALLET).call(alpha_ctx) > shares_before
+    minted = sandbox.vault.balance_of(TEST_WALLET).call(alpha_ctx) - shares_before
+    assert quoted <= minted < at_cached
     # anvil mines each transaction in a block of its own.
     blocks = [
         alpha_ctx.web3.eth.get_block(number)
@@ -706,7 +874,7 @@ class FakeWithdraws:
         if shares == 0:
             return 0
         assert shares == self._request.request_shares
-        return self._request.request_usdc
+        return self._request.payout_usdc()
 
 
 def status(
@@ -843,6 +1011,7 @@ def test_the_status_fields_of_a_converged_vault(warsaw: None):
         "withdraw_manager_configured": False,
         "withdraw_request_shares": None,
         "withdraw_request_usdc": None,
+        "withdraw_quote_refused": None,
         "withdraw_window_ends_at": None,
         "withdraw_can_redeem": None,
         "withdraw_shares_to_release": None,
@@ -874,6 +1043,8 @@ FIELD_LABELS: dict[str, str | None] = {
     "withdraw_manager_configured": None,
     "withdraw_request_shares": "requested",
     "withdraw_request_usdc": "requested",
+    # Null unless the quote is refused (`test_a_refused_quote_is_shown_...`).
+    "withdraw_quote_refused": "requested",
     "withdraw_window_ends_at": "window ends",
     "withdraw_can_redeem": "redeemable",
     "withdraw_shares_to_release": "released",
@@ -900,20 +1071,21 @@ def shown_as(value: object) -> list[str]:
 
 
 def test_the_text_and_the_json_carry_the_same_fields(warsaw: None):
-    """Over a status with no null field: the text's lines are the table's,
-    and each JSON key's value is on its line."""
+    """Over a status with no null field but the quote's refusal: the text's
+    lines are the table's, and each JSON key's value is on its line."""
     read = status(
         51664, "0.00051", idle=43501931, funding=DEMO_FUNDING, withdrawal=RELEASED
     )
     fields = status_fields(read)
     assert set(fields) == set(FIELD_LABELS)
-    assert None not in fields.values()
+    assert [k for k, v in fields.items() if v is None] == ["withdraw_quote_refused"]
+    del fields["withdraw_quote_refused"]
     pairs = status_lines(format_status(read))
     lines = dict(pairs)
     assert len(lines) == len(pairs), "a label on two lines"
     assert set(lines) == {label for label in FIELD_LABELS.values() if label}
     for key, label in FIELD_LABELS.items():
-        if label is not None:
+        if label is not None and key in fields:
             shown = shown_as(fields[key])
             assert any(on_its_own(form, lines[label]) for form in shown), (key, shown)
 
@@ -935,6 +1107,7 @@ def test_status_fields_are_null_where_there_is_nothing():
     absent = (
         "withdraw_request_shares",
         "withdraw_request_usdc",
+        "withdraw_quote_refused",
         "withdraw_window_ends_at",
         "withdraw_can_redeem",
         "withdraw_shares_to_release",
@@ -1465,28 +1638,220 @@ def test_since_defaults_to_the_whole_ledger():
     assert _parser().parse_args(["status"]).since == 0
 
 
-# --- the deposit's cache drift ---------------------------------------------
+# --- the quote at the refreshed NAV ------------------------------------------
+
+USD_WAD = 10**18
+# The vault's USDC price, from its price manager: $1, normalized to WAD.
+ONE_DOLLAR = Price(asset=hyperevm.USDC, amount=Amount(USD_WAD), decimals=Decimals(18))
+# The Core account the converged vault holds now: $10.25 (a fraction of a unit
+# beyond it, which the refresh drops), cached at 0.
+CORE_USD_WAD = 10_250_000 * 10**12 + 123_456_789_012
+# `status`'s spot leg now, $43.5123869...: 17,614 units and a fraction
+# below the $43.53 cached.
+SPOT_USD_WAD = 43_512_386 * 10**12 + 999_999_999_999
 
 
-def test_the_drift_is_read_only_for_the_configured_vault():
-    """Refused before any read: the context answers nothing."""
-    with pytest.raises(ConfigError, match="is not PLASMA_VAULT_ADDRESS"):
-        read_vault_drift(cast(Web3Context, None), load_config(env()), VAULT)
+class FakeQuoteReads(FakeTotals):
+    """`QuoteReads` over `totals`, the Core account cached at 0, with the
+    balance fuses reading `values`; every market's balance fuse is the one
+    in `BALANCE_FUSES` unless the vault names `foreign` instead, and the
+    dependency graph is `provision`'s unless `graph` replaces it."""
+
+    def __init__(
+        self,
+        values: dict[FuseAddress, int],
+        price: Price = ONE_DOLLAR,
+        totals: VaultTotals = TOTALS,
+        foreign: tuple[FuseAddress, ...] = (),
+        graph: dict[MarketId, list[MarketId]] | None = None,
+    ):
+        super().__init__(totals)
+        self._values = values
+        self._price = price
+        self._foreign = foreign
+        self._graph = {HYPERCORE_MARKET: [ERC20_MARKET]} if graph is None else graph
+
+    def asset_decimals(self) -> int:
+        return hyperevm.USDC_DECIMALS
+
+    def asset_price(self) -> Price:
+        return self._price
+
+    def cached_market_assets(self, market: MarketId) -> int:
+        return {ERC20_MARKET: self._totals.spot_market, HYPERCORE_MARKET: 0}[market]
+
+    def dependencies(self, market: MarketId) -> list[MarketId]:
+        return self._graph.get(market, [])
+
+    def is_balance_fuse(self, market: MarketId, fuse: FuseAddress) -> bool:
+        return BALANCE_FUSES[market] == fuse and fuse not in self._foreign
+
+    def balance_fuse_usd_wad(self, fuse: FuseAddress) -> int:
+        return self._values[fuse]
 
 
-def test_deposit_reads_the_same_drift_as_status():
-    """`status`'s converged vault: its leg, its price, its cached $43.53."""
-    drift = read_cache_drift(
-        StubSpotLeg(position=51664, price=Fraction("84221.87")),
-        FakeTotals(),
-        usdc_decimals=hyperevm.USDC_DECIMALS,
-        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+CONVERGED_NOW = {
+    hyperevm.ERC20_BALANCE_FUSE: SPOT_USD_WAD,
+    hyperevm.HYPERCORE_BALANCE_FUSE: CORE_USD_WAD,
+}
+
+
+def test_the_quote_revalues_market_55_and_its_dependency():
+    """Both refreshed markets swap their cached balance for their value now:
+    the Core account added, the spot leg $0.017614 below its cache."""
+    assert set(REFRESHED_MARKETS) == {HYPERCORE_MARKET, ERC20_MARKET}
+    quote = read_fresh_quote(FakeQuoteReads(CONVERGED_NOW))
+    assert quote == FreshQuote(
+        total_assets=87_031_931 - 43_530_000 + 43_512_386 + 10_250_000,
+        total_supply=TOTALS.total_supply,
+        decimals_offset=2,
     )
-    assert (
-        drift
-        == status(51664, "0.00051").cache_drift_usd
-        == Fraction(43_530_000, 10**6) - Fraction(51664, 10**8) * Fraction("84221.87")
+
+
+def test_every_refreshed_market_has_its_balance_fuse():
+    assert set(REFRESHED_MARKETS) <= BALANCE_FUSES.keys()
+
+
+@pytest.mark.parametrize(
+    ("reads", "reason"),
+    [
+        (
+            FakeQuoteReads(CONVERGED_NOW, price=replace(ONE_DOLLAR, amount=Amount(0))),
+            "prices its asset at 0",
+        ),
+        (
+            FakeQuoteReads(CONVERGED_NOW, foreign=(hyperevm.HYPERCORE_BALANCE_FUSE,)),
+            f"market 55's balance fuse is not {hyperevm.HYPERCORE_BALANCE_FUSE}",
+        ),
+        # The spot leg cached at $43.53, worth nothing now, beside $1 of total
+        # assets: a total no vault holds, as a mid-trade read could make.
+        (
+            FakeQuoteReads(
+                dict.fromkeys(CONVERGED_NOW, 0),
+                totals=replace(TOTALS, total_assets=10**6),
+            ),
+            "come to -42530000 units for 8600000000 share units",
+        ),
+        (
+            FakeQuoteReads(
+                dict.fromkeys(CONVERGED_NOW, 0),
+                totals=replace(TOTALS, total_assets=TOTALS.spot_market),
+            ),
+            "come to 0 units for 8600000000 share units",
+        ),
+        # A dependency under market 7: the refresh would revalue market 1,
+        # which the quote does not.
+        (
+            FakeQuoteReads(
+                CONVERGED_NOW,
+                graph={HYPERCORE_MARKET: [ERC20_MARKET], ERC20_MARKET: [MarketId(1)]},
+            ),
+            r"reaches markets \[1, 7, 55\], not \[7, 55\]",
+        ),
+    ],
+    ids=[
+        "zero price",
+        "another balance fuse",
+        "total below zero",
+        "total zero",
+        "a dependency of the dependency",
+    ],
+)
+def test_a_quote_the_vault_would_not_make_is_refused(
+    reads: FakeQuoteReads, reason: str
+):
+    with pytest.raises(ConfigError, match=reason):
+        read_fresh_quote(reads)
+
+
+def test_an_empty_vault_worth_nothing_is_quoted():
+    """No shares, so a total of 0 is the vault's own state, not a misread."""
+    empty = replace(TOTALS, total_assets=TOTALS.spot_market, total_supply=0)
+    reads = FakeQuoteReads(dict.fromkeys(CONVERGED_NOW, 0), totals=empty)
+    assert read_fresh_quote(reads).shares_of(10**6) == 10**8
+
+
+@pytest.mark.parametrize("now", [10_010_000, 9_990_000], ids=["up", "down"])
+def test_a_quote_may_move_by_the_tolerance_while_the_prompt_waits(now: int):
+    refuse_if_quote_moved("payout", 10_000_000, now, usdc_str)
+
+
+@pytest.mark.parametrize("now", [10_010_001, 9_989_999], ids=["up", "down"])
+def test_a_quote_moved_past_the_tolerance_is_refused(now: int):
+    with pytest.raises(ConfigError, match="the payout moved from 10.000000 to"):
+        refuse_if_quote_moved("payout", 10_000_000, now, usdc_str)
+
+
+class RefusingWithdraws(FakeWithdraws):
+    """`FakeWithdraws` whose quote is refused, as `read_fresh_quote` refuses."""
+
+    def assets_of(self, shares: int) -> int:
+        raise ConfigError("the vault's price manager prices its asset at 0")
+
+
+def test_a_refused_quote_is_shown_and_refuses_the_redeem(warsaw: None):
+    """`status` shows why there is no payout; `redeem` refuses with it."""
+    read = read_withdrawal(RefusingWithdraws(DEPOSITOR), DEPOSITOR)
+    assert read == replace(
+        RELEASED,
+        request_usdc=None,
+        quote_refused="the vault's price manager prices its asset at 0",
     )
+    shown = status(51664, "0.00051", withdrawal=read)
+    assert field(format_status(shown), "requested") == (
+        "10.00000000 shares (quote refused: the vault's price manager prices its"
+        " asset at 0)"
+    )
+    fields = status_fields(shown)
+    assert fields["withdraw_request_usdc"] is None
+    assert fields["withdraw_quote_refused"] == read.quote_refused
+    with pytest.raises(ConfigError, match="the payout cannot be quoted: the vault"):
+        redeemable(read)
+
+
+def test_no_request_is_not_quoted():
+    """Nothing to pay: the quote, and any refusal of it, is never read."""
+    assert read_withdrawal(RefusingWithdraws(SIGNER), DEPOSITOR) == replace(
+        NO_REQUEST, shares_to_release=RELEASED.shares_to_release
+    )
+
+
+def test_a_market_s_value_rounds_down_twice_as_the_vault_stores_it():
+    """$1 at $0.9999 a USDC: 1.0001000100010001 USDC in WAD, rounded down,
+    then to 6 decimals, rounded down again."""
+    price = replace(ONE_DOLLAR, amount=Amount(999_900_000_000_000_000))
+    assert market_assets(USD_WAD, price, hyperevm.USDC_DECIMALS) == 1_000_100
+    # A price at other decimals is scaled by them, not assumed WAD.
+    price_8 = Price(asset=hyperevm.USDC, amount=Amount(10**8), decimals=Decimals(8))
+    assert market_assets(USD_WAD - 1, price_8, hyperevm.USDC_DECIMALS) == 999_999
+
+
+def test_the_quote_converts_as_the_vault_does():
+    """`convertToAssets` and `convertToShares` with the vault's offset of 2,
+    rounded down: `RELEASED`'s 10 shares at the cached total are its
+    10.119991 USDC."""
+    cached = FreshQuote(
+        total_assets=TOTALS.total_assets,
+        total_supply=TOTALS.total_supply,
+        decimals_offset=2,
+    )
+    assert cached.assets_of(RELEASED.request_shares) == RELEASED.request_usdc
+    fresh = read_fresh_quote(FakeQuoteReads(CONVERGED_NOW))
+    assert fresh.assets_of(10 * 10**8) == 11_309_804
+    assert fresh.shares_of(87 * 10**6) == 7_692_440_805
+    # An empty vault: shares at the offset's scale, either way.
+    empty = FreshQuote(total_assets=0, total_supply=0, decimals_offset=2)
+    assert (empty.shares_of(10**6), empty.assets_of(10**8 + 99)) == (10**8, 10**6)
+
+
+def test_a_redeem_paid_above_idle_only_at_the_fresh_price_is_refused():
+    """Idle USDC that pays the request at the cached price, but not after the
+    refresh adds the Core account."""
+    fresh = read_fresh_quote(FakeQuoteReads(CONVERGED_NOW))
+    idle = RELEASED.payout_usdc()
+    refuse_unless_idle_pays(idle, idle)
+    with pytest.raises(ConfigError, match="less than the 11.309804 USDC"):
+        refuse_unless_idle_pays(idle, fresh.assets_of(RELEASED.request_shares))
 
 
 # --- withdrawal commands -----------------------------------------------------
@@ -1602,7 +1967,7 @@ def test_a_release_the_contract_would_refuse_is_refused(
 def redeemable(
     withdrawal: WithdrawalStatus = RELEASED,
     held_shares: int = RELEASED.request_shares,
-    idle_usdc: int = RELEASED.request_usdc,
+    idle_usdc: int = RELEASED.payout_usdc(),
 ) -> None:
     refuse_unless_redeemable(withdrawal, held_shares=held_shares, idle_usdc=idle_usdc)
 
@@ -1615,7 +1980,7 @@ def redeemable(
         (RELEASED, {"held_shares": RELEASED.request_shares - 1}, "fewer than the"),
         (
             RELEASED,
-            {"idle_usdc": RELEASED.request_usdc - 1},
+            {"idle_usdc": RELEASED.payout_usdc() - 1},
             "less than the 10.119991 USDC",
         ),
     ],
@@ -1678,6 +2043,7 @@ def assert_one_small_batch_since(ctx: Web3Context, head: int) -> None:
 
 @pytest.mark.usefixtures("restore_chain")  # the request, release and redeem
 def test_request_release_and_redeem(
+    anvil: AnvilForkContainer,
     alpha_ctx: Web3Context,
     funded_sandbox: Sandbox,
     monkeypatch: pytest.MonkeyPatch,
@@ -1707,7 +2073,7 @@ def test_request_release_and_redeem(
     assert requested.request_shares == one_share
     assert requested.window_ends_at == latest_timestamp(alpha_ctx) + window
     assert (requested.can_redeem, requested.shares_to_release) == (False, 0)
-    assert 0 < requested.request_usdc == reads.assets_of(one_share)
+    assert 0 < requested.payout_usdc() == reads.assets_of(one_share)
 
     # The release names now - 1, which must postdate the request: advance 2 s.
     web3.provider.make_request(RPCEndpoint("evm_increaseTime"), [2])
@@ -1721,21 +2087,27 @@ def test_request_release_and_redeem(
     with pytest.raises(ConfigError, match="is released: redeem it first"):
         cmd_request_withdraw(withdraw_args(sandbox, shares="1"), alpha_ctx, {})
 
+    # A Core account the vault has not cached: the redeem's refresh values it,
+    # so the payout is above the cached price's.
+    install_flat_core_account(anvil)
     usdc_before = sandbox.usdc.balance_of(TEST_WALLET).call(alpha_ctx)
     payout = reads.assets_of(one_share)
+    cached = sandbox.vault.convert_to_assets(Shares(one_share)).call(alpha_ctx)
+    assert payout > cached
     head = web3.eth.block_number
-    vault = sandbox.instance.plasma_vault
-    args = withdraw_args(sandbox)
-    assert cmd_redeem(args, alpha_ctx, env(PLASMA_VAULT_ADDRESS=vault)) == 0
+    assert cmd_redeem(withdraw_args(sandbox), alpha_ctx, {}) == 0
     assert_one_small_batch_since(alpha_ctx, head)
     # The feed's age depends on the earlier tests' time travel: its shape only.
     assert re.search(
-        r"\(cache drift [+-]?\$\d+\.\d\d, UBTC price \w+ old\)\.", prompts[-1]
+        rf"for {usdc_str(payout)} USDC at the share price after the refresh,"
+        r" fees not counted, which only lower it \(UBTC price \w+ old\)\.",
+        prompts[-1],
     )
-    # Paid at redeem time, a block after `payout` was quoted: rounding or the
-    # management fee accrued since costs a unit (0.999999 for 1.000000).
+    # Paid at the refreshed price, so above the cached one; at most the quote,
+    # since the clone's performance fee takes its share of the gain the
+    # refresh finds (90 % of it reaches the depositor).
     received = sandbox.usdc.balance_of(TEST_WALLET).call(alpha_ctx) - usdc_before
-    assert payout - 1 <= received <= payout
+    assert cached < received <= payout
     redeemed = read_withdrawal(reads, TEST_WALLET)
     assert (redeemed.request_shares, redeemed.shares_to_release) == (0, 0)
     assert not redeemed.can_redeem
@@ -1744,3 +2116,48 @@ def test_request_release_and_redeem(
     head = web3.eth.block_number
     assert cmd_request_withdraw(withdraw_args(sandbox, shares="1"), alpha_ctx, {}) == 0
     assert_one_small_batch_since(alpha_ctx, head)
+
+
+@pytest.mark.usefixtures("restore_chain")  # the request, release and Core account
+def test_redeem_refuses_a_payout_that_moved_while_the_prompt_waited(
+    anvil: AnvilForkContainer,
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The Core account gains $250 while `redeem`'s prompt waits: 0.25 % of
+    the vault, past `QUOTE_TOLERANCE_BPS`. Nothing is sent."""
+    sandbox = funded_sandbox
+    monkeypatch.setattr(
+        "delta_neutral_alpha.vault_admin.MAINNET_PRICE_SOURCES", SANDBOX_PRICE_SOURCES
+    )
+    install_flat_core_account(anvil)
+
+    def answer(prompt: str) -> str:
+        if prompt.startswith("Redeem"):
+            core_precompiles.install_account_margin_summary(
+                anvil,
+                HyperCoreAccountMarginSummary(
+                    account_value=CORE_PERP_ACCOUNT_VALUE_USDC + 250 * 10**6,
+                    margin_used=0,
+                    ntl_pos=0,
+                    raw_usd=0,
+                ),
+            )
+        return "yes"
+
+    monkeypatch.setattr("builtins.input", answer)
+    manager = WithdrawManager(sandbox.instance.withdraw_manager)
+    if manager.get_withdraw_window().call(alpha_ctx) == 0:
+        manager.update_withdraw_window(Period(WITHDRAW_WINDOW_S)).send(alpha_ctx)
+    web3 = alpha_ctx.web3
+    assert cmd_request_withdraw(withdraw_args(sandbox, shares="1"), alpha_ctx, {}) == 0
+    web3.provider.make_request(RPCEndpoint("evm_increaseTime"), [2])
+    web3.provider.make_request(RPCEndpoint("evm_mine"), [])
+    assert cmd_release(withdraw_args(sandbox, drop_released=False), alpha_ctx, {}) == 0
+    usdc_before = sandbox.usdc.balance_of(TEST_WALLET).call(alpha_ctx)
+    head = web3.eth.block_number
+    with pytest.raises(ConfigError, match="the payout moved from"):
+        cmd_redeem(withdraw_args(sandbox), alpha_ctx, {})
+    assert web3.eth.block_number == head
+    assert sandbox.usdc.balance_of(TEST_WALLET).call(alpha_ctx) == usdc_before

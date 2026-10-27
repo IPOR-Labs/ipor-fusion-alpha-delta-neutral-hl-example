@@ -305,6 +305,18 @@ def install_core_account(anvil: AnvilForkContainer) -> None:
     )
 
 
+def install_flat_core_account(anvil: AnvilForkContainer) -> None:
+    """`install_core_account` with no position, so the capital-flow
+    pre-hook's mark/oracle band check reads no prices."""
+    install_core_account(anvil)
+    core_precompiles.install_position(
+        anvil,
+        HyperCorePosition(
+            szi=0, entry_ntl=0, isolated_raw_usd=0, leverage=0, is_isolated=False
+        ),
+    )
+
+
 def test_the_hypercore_market_values_the_core_account(
     anvil: AnvilForkContainer,
     alpha_ctx: Web3Context,
@@ -334,14 +346,7 @@ def test_a_deposit_refreshes_the_hypercore_market(
     after an explicit refresh."""
     vault = funded_sandbox.vault
     assert vault.total_assets_in_market(HYPERCORE_MARKET).call(alpha_ctx) == 0
-    install_core_account(anvil)
-    # Flat, so the hook's mark/oracle band check reads no prices.
-    core_precompiles.install_position(
-        anvil,
-        HyperCorePosition(
-            szi=0, entry_ntl=0, isolated_raw_usd=0, leverage=0, is_isolated=False
-        ),
-    )
+    install_flat_core_account(anvil)
     amount = Amount(1_000 * 10**hyperevm.USDC_DECIMALS)
     stale_shares = vault.preview_deposit(amount).call(alpha_ctx)
     snapshot_id = anvil.snapshot()
