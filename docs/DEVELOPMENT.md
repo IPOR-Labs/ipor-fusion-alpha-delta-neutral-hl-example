@@ -301,8 +301,9 @@ perp leg asks of it.
   must match. A mismatch signs for the wrong address, and the exchange
   reports "account does not exist", not a signing error.
 - Order grid: the exchange rejects a price or size off its grid, and the SDK
-  does not round. Round with `hl_precision.normalize_sz` / `normalize_px`
-  first:
+  does not round. `CoreVenue.order` raises `ValueError` on an off-grid value
+  before sending, so it never reaches the exchange. Round with
+  `hl_precision.normalize_sz` / `normalize_px` first:
   - size: floored to `sz_decimals` places (per coin, from the exchange);
   - price: at most 5 significant figures and at most
     6 - `sz_decimals` decimals for perps (8 - `sz_decimals` for spot);

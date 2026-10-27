@@ -130,8 +130,8 @@ class Fill:
     """The outcome of an order. `size == 0` means the IOC crossed nothing (the
     market moved away) -- a benign, expected outcome the convergent leg re-reads
     and steps past next tick. A venue *rejection* is a different thing and the
-    wrapper raises on it (a rejection usually means a bug, e.g. an off-grid
-    price), so it is never silently returned as an empty Fill."""
+    wrapper raises on it (a rejection usually means a bug), so it is never
+    silently returned as an empty Fill."""
 
     avg_px: Decimal
     size: Decimal
@@ -230,10 +230,11 @@ class CoreVenue(Protocol):
         reduce_only: bool = False,
     ) -> Fill:
         """`size` and `limit_px` must already be on the venue grid
-        (`hl_precision.normalize_sz` / `normalize_px`): the SDK does not
-        pre-validate the grid, so an off-grid value reaches the venue and is
-        rejected -- which the wrapper surfaces as a raise (see `Fill`), never a
-        silent empty result. Pre-round to avoid it."""
+        (`hl_precision.normalize_sz` / `normalize_px`). An implementation
+        raises `ValueError` on an off-grid value before sending anything, so
+        it never reaches the venue: rounding there would send an order the
+        caller did not ask for, and where orders are asynchronous the venue's
+        rejection arrives after the send succeeded, seen by nobody."""
         ...
 
     # deferred -- declared, not implemented yet:

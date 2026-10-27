@@ -284,8 +284,8 @@ class PerpLeg:
                 step = max_step_btc
                 clamped_by = "max_step"
 
-        # Floor to the lot grid: the venue rejects an off-grid size, and the
-        # wrapper refuses to round on our behalf (rounding there would send an
+        # Floor to the lot grid: `CoreVenue.order` raises on an off-grid size
+        # rather than rounding on our behalf (rounding there would send an
         # order the caller did not ask for). Floor never grows the step past the
         # gap; a sub-lot step floors to 0 and is handled as dust below.
         sz_decimals = self._venue.sz_decimals(self._config.coin)
