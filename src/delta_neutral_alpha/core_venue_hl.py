@@ -29,13 +29,14 @@ from hyperliquid.exchange import Exchange
 from hyperliquid.info import Info
 from hyperliquid.utils.error import ClientError, ServerError
 from hyperliquid.utils.signing import OrderType
+from hyperliquid.utils.types import Cloid
 
 from delta_neutral_alpha.core_venue import (
     CoreVenueError,
     CoreVenueUncertainError,
-    Fill,
     FundingEntry,
     NetworkConfig,
+    SentOrder,
     VenuePerpPosition,
     require_plain_int,
     require_positive,
@@ -44,7 +45,7 @@ from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz, to_deci
 
 
 # The venue's wording for an IOC that found nothing to cross. Benign and
-# expected, unlike every other `error` status, so it maps to an empty Fill.
+# expected, unlike every other `error` status, so it passes as sent.
 # Matching on prose is fragile (Hyper Core returns no error codes), but it
 # fails in the safe direction: a reworded message raises rather than silently
 # reading as "no fill".
@@ -87,9 +88,9 @@ def _to_decimal(raw: Any, field: str) -> Decimal:
     return value
 
 
-def _fill_from_response(result: Any) -> Fill:
-    """Normalize an `order` response into a `Fill`, raising on anything that is
-    not a fill or a clean no-cross."""
+def _check_order_response(result: Any) -> None:
+    """Raise unless an `order` response is a fill or a clean no-cross. The two
+    are not told apart: `CoreVenue.order` reports what was sent."""
     try:
         statuses = result["response"]["data"]["statuses"]
     except (KeyError, TypeError) as exc:
@@ -104,21 +105,13 @@ def _fill_from_response(result: Any) -> Fill:
         # never should.
         raise CoreVenueError(f"unexpected order status: {status!r}")
 
-    filled = status.get("filled")
-    if filled:
-        try:
-            return Fill(
-                avg_px=_to_decimal(filled["avgPx"], "avgPx"),
-                size=_to_decimal(filled["totalSz"], "totalSz"),
-                ref_id=int(filled["oid"]),
-            )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise CoreVenueError(f"unparseable fill: {filled!r}") from exc
+    if status.get("filled"):
+        return
 
     error = status.get("error")
     if error:
         if _NO_CROSS_MESSAGE in error:
-            return Fill(avg_px=Decimal(0), size=Decimal(0), ref_id=None)
+            return
         raise CoreVenueError(f"Hyper Core rejected the order: {error}")
 
     if status.get("resting"):
@@ -487,8 +480,13 @@ class CoreVenueHL:
         size: Decimal,
         limit_px: Decimal,
         reduce_only: bool = False,
-    ) -> Fill:
-        """Send one IOC order and return what it filled.
+        *,
+        cloid: int,
+    ) -> SentOrder:
+        """Send one IOC order carrying `cloid`.
+
+        Returns a `SentOrder` with no transaction (Core is reached off-chain),
+        whether the order filled or crossed nothing; a rejection raises.
 
         `size` and `limit_px` must already be on the venue grid: they are
         re-rounded here and a value that *moves* raises, rather than being
@@ -508,6 +506,8 @@ class CoreVenueHL:
                 f"limit_px {limit_px} is off the tick grid for {coin} "
                 f"(szDecimals={sz_decimals}); normalize_px gives {rounded_px}"
             )
+        # Built first, so an invalid cloid raises before anything is sent.
+        sent = SentOrder(cloid=cloid, tx_hash=None, gas_used=None)
         result = self._write(
             # float() is safe only because the values are already quantized: the
             # SDK's float_to_wire rejects anything past 8 decimal places, and a
@@ -519,7 +519,9 @@ class CoreVenueHL:
                 float(rounded_px),
                 _IOC,
                 reduce_only=reduce_only,
+                cloid=Cloid.from_int(cloid),
             )
         )
         self._require_ok(result)
-        return _fill_from_response(result)
+        _check_order_response(result)
+        return sent

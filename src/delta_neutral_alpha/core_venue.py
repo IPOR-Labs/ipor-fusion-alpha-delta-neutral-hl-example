@@ -133,26 +133,35 @@ class VenuePerpPosition:
         return abs(self.szi)
 
 
-@dataclass(frozen=True)
-class Fill:
-    """The outcome of an order. `size == 0` means the IOC crossed nothing (the
-    market moved away) -- a benign, expected outcome the convergent leg re-reads
-    and steps past next tick. A venue *rejection* is a different thing and the
-    wrapper raises on it (a rejection usually means a bug), so it is never
-    silently returned as an empty Fill."""
+# `HyperCoreOrderFuse` takes the cloid as a uint128 and refuses 0, which it
+# reads as "no cloid".
+_UINT128_END = 2**128
 
-    avg_px: Decimal
-    size: Decimal
-    ref_id: int | None  # the venue order id (oid, an int), when one came back
+
+def cloid_hex(cloid: int) -> str:
+    """A cloid as Hyper Core shows it: `0x` and 32 hex digits."""
+    return f"{cloid:#034x}"
+
+
+@dataclass(frozen=True)
+class SentOrder:
+    """An order the venue accepted for sending. Says nothing about the fill:
+    the order executes after the send returns, so only the next read of the
+    venue position shows what it did -- possibly nothing, when the IOC crossed
+    nothing."""
+
+    cloid: int  # the client order id the order carries
+    tx_hash: str | None  # the EVM transaction that sent it; None off-chain
+    gas_used: int | None  # that transaction's gas; None off-chain
 
     def __post_init__(self) -> None:
-        # Non-negative magnitudes; a negative is a wrapper parse bug -- fail loud,
-        # consistent with VenuePerpPosition.
-        require_nonneg("Fill.size", self.size)
-        require_nonneg("Fill.avg_px", self.avg_px)
-        # A real fill (size > 0) has a real price; size 0 (no cross) carries 0.
-        if self.size > 0 and self.avg_px == 0:
-            raise ValueError("Fill.avg_px must be > 0 when size > 0")
+        require_plain_int("SentOrder.cloid", self.cloid)
+        if not 0 < self.cloid < _UINT128_END:
+            raise ValueError(
+                f"SentOrder.cloid must be in 1..2**128-1; got {self.cloid}"
+            )
+        if self.gas_used is not None:
+            require_plain_int("SentOrder.gas_used", self.gas_used)
 
 
 @dataclass(frozen=True)
@@ -230,8 +239,14 @@ class CoreVenue(Protocol):
         size: Decimal,
         limit_px: Decimal,
         reduce_only: bool = False,
-    ) -> Fill:
-        """`size` and `limit_px` must already be on the venue grid
+        *,
+        cloid: int,
+    ) -> SentOrder:
+        """Send one IOC order carrying `cloid` and return once it is sent. The
+        fill is unknown here: the next read of the venue position is the only
+        outcome check.
+
+        `size` and `limit_px` must already be on the venue grid
         (`hl_precision.normalize_sz` / `normalize_px`). An implementation
         raises `ValueError` on an off-grid value before sending anything, so
         it never reaches the venue: rounding there would send an order the
@@ -247,8 +262,8 @@ class CoreVenue(Protocol):
 class CoreVenueError(RuntimeError):
     """A Hyper Core call the venue refused, or a response we cannot parse.
 
-    Both are bugs or outages, never routine. The one routine "nothing happened"
-    outcome -- an IOC that crossed nothing -- is a `Fill` of size 0, not this.
+    Both are bugs or outages, never routine. An IOC that crossed nothing is not
+    this: it shows only as a venue position the next read finds unchanged.
 
     Raising this for a write asserts the write did **not** apply: the venue
     answered, and its answer was no. When that cannot be asserted, the write

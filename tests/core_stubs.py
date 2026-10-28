@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from delta_neutral_alpha.core_venue import (
-    Fill,
     FundingEntry,
+    SentOrder,
     VenuePerpPosition,
     require_positive,
 )
@@ -22,6 +22,12 @@ from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
 BTC_SZ_DECIMALS = 5
 # The mark price the stub venue quotes unless a test passes its own.
 MARK_PX = Decimal("100000")
+
+# A cloid for tests that build an order by hand; and the transaction and gas
+# every StubVenue order reports.
+STUB_CLOID = 0x1234
+STUB_TX_HASH = "0x" + "cd" * 32
+STUB_GAS_USED = 400_000
 
 # The account a StubVenue writes on, and so the address a PerpLeg config must
 # carry to construct against it.
@@ -52,7 +58,7 @@ def short_position(
 
 
 @dataclass(frozen=True)
-class SentOrder:
+class OrderCall:
     """What `StubVenue.order` was asked to send."""
 
     coin: str
@@ -60,6 +66,7 @@ class SentOrder:
     size: Decimal
     limit_px: Decimal
     reduce_only: bool
+    cloid: int
 
 
 @dataclass(frozen=True)
@@ -78,10 +85,9 @@ class ReadCall:
 class StubVenue:
     """A `CoreVenue` answering with fixed values and recording every write.
 
-    `order` returns `fill` when one is given, otherwise a full fill at the limit
-    price, so a test that cares only about *what was sent* need not describe a
-    response. `order_raises`, when set, is raised instead -- the uncertain-send
-    branch.
+    `order` returns a `SentOrder` with `STUB_TX_HASH` and `STUB_GAS_USED`.
+    `order_raises`, when set, is raised instead -- the refused and the
+    uncertain-send branches.
 
     `order` enforces the size and price grids before recording, as the venue
     and the real wrapper do: a stub that accepted an off-grid order would let
@@ -94,7 +100,6 @@ class StubVenue:
         position: VenuePerpPosition | None = None,
         account_value: Decimal = Decimal("1000"),
         sz_decimals: int = BTC_SZ_DECIMALS,
-        fill: Fill | None = None,
         order_raises: Exception | None = None,
         account_address: str = MASTER_ADDRESS,
         funding: list[FundingEntry] | None = None,
@@ -103,11 +108,10 @@ class StubVenue:
         self._position = position
         self._account_value = account_value
         self._sz_decimals = sz_decimals
-        self._fill = fill
         self._order_raises = order_raises
         self._account_address = account_address
         self._funding = funding or []
-        self.orders: list[SentOrder] = []
+        self.orders: list[OrderCall] = []
         self.reads: list[ReadCall] = []
 
     @property
@@ -147,7 +151,9 @@ class StubVenue:
         size: Decimal,
         limit_px: Decimal,
         reduce_only: bool = False,
-    ) -> Fill:
+        *,
+        cloid: int,
+    ) -> SentOrder:
         require_positive("order size", size)
         if normalize_sz(size, self._sz_decimals) != size:
             raise ValueError(
@@ -159,20 +165,20 @@ class StubVenue:
                 f"limit price {limit_px} is off the price grid "
                 f"(szDecimals={self._sz_decimals})"
             )
+        sent = SentOrder(cloid=cloid, tx_hash=STUB_TX_HASH, gas_used=STUB_GAS_USED)
         self.orders.append(
-            SentOrder(
+            OrderCall(
                 coin=coin,
                 is_buy=is_buy,
                 size=size,
                 limit_px=limit_px,
                 reduce_only=reduce_only,
+                cloid=cloid,
             )
         )
         if self._order_raises is not None:
             raise self._order_raises
-        if self._fill is not None:
-            return self._fill
-        return Fill(avg_px=limit_px, size=size, ref_id=1)
+        return sent
 
 
 def funding_entry(

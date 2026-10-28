@@ -28,6 +28,7 @@ from ipor_fusion import Amount, PlasmaVault, PriceOracleMiddlewareManager, Web3C
 from structlog.typing import FilteringBoundLogger
 
 from delta_neutral_alpha.config import AppConfig
+from delta_neutral_alpha.core_venue import cloid_hex
 from delta_neutral_alpha.logging_config import get_logger, units_to_str, usd_to_str
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
 from delta_neutral_alpha.spot_leg import OnChainCapOnlyGuard, SpotLeg, StepReport
@@ -147,14 +148,14 @@ def _spot_fields(
 
 
 def _perp_fields(report: PerpStepReport) -> dict[str, object]:
-    sent = report.direction != "none"
-    fill = report.fill
+    attempted = report.direction != "none"
+    sent = report.sent
     return {
         "perp_short_btc": format_btc(report.short_btc_before),
         "perp_target_btc": format_btc(report.target_btc),
         "perp_direction": report.direction,
         "perp_clamped_by": report.clamped_by,
-        "perp_step_btc": format_btc(report.step_btc) if sent else None,
+        "perp_step_btc": format_btc(report.step_btc) if attempted else None,
         # Never silently dropped. The leg reports a rejected order rather than
         # raising, so a failed send costs one tick instead of the whole run;
         # the price of that choice is that the report of a tick that was
@@ -164,14 +165,12 @@ def _perp_fields(report: PerpStepReport) -> dict[str, object]:
         # order may have applied.
         "perp_error": report.error,
         "perp_uncertain": report.uncertain if report.error is not None else None,
-        # A fill of 0 is an IOC whose limit landed inside the spread: it
-        # crosses nothing and comes back with every other field looking like
-        # a trade. Repeated, that is a silent livelock, and the fill size is
-        # the only tell. None: no fill reported.
-        "perp_fill_btc": format_btc(fill.size) if fill is not None else None,
-        "perp_fill_px_usd": (
-            usd_to_str(fill.avg_px) if fill is not None and fill.size > 0 else None
-        ),
+        # What was sent; the fill is unknown at send time. An IOC whose limit
+        # crosses nothing looks exactly like a trade here; the tell is
+        # `perp_short_btc` unchanged on the next tick. The cloid is set on a
+        # failed send too: after an uncertain one, it finds the order.
+        "perp_cloid": cloid_hex(report.cloid) if report.cloid is not None else None,
+        "perp_tx_hash": sent.tx_hash if sent is not None else None,
     }
 
 

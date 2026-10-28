@@ -497,6 +497,8 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `spot_clamped_by`, `perp_clamped_by` | why a step was smaller or skipped: `max_step`, `dust`, or (spot only) `usdc_available`; `null` with no trade: at target. |
 | `perp_error` | set: the exchange refused the order; the tick goes on. Repeated: a real problem. |
 | `perp_uncertain` | `true`: the outcome of the failed order is unknown; it may have applied. The next tick re-reads the venue. |
-| `perp_fill_btc` | `0` tick after tick: the order's limit does not cross the spread, so nothing trades. |
+| `perp_short_btc` | the short held at the top of the tick. The fill of an order is not known when the tick logs, so this is where it shows, one tick later. Unchanged tick after tick while `perp_direction` is not `none`: the order's limit does not cross the spread, so nothing trades. |
+| `perp_cloid` | the order's client order id: `0x` and 32 hex digits, as Hyper Core shows it. Set on every order the bot attempts, a failed one too: with `perp_uncertain` `true`, it finds the order on Hyper Core. |
+| `perp_tx_hash` | the transaction that sent the order, `0x`-prefixed; `null`: the bot trades through the Hyperliquid API, which has no transaction. |
 | `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |

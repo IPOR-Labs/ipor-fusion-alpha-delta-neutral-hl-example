@@ -7,9 +7,10 @@ import pytest
 from delta_neutral_alpha.core_venue import (
     MAINNET_API_URL,
     TESTNET_API_URL,
-    Fill,
     NetworkConfig,
+    SentOrder,
     VenuePerpPosition,
+    cloid_hex,
 )
 
 
@@ -107,20 +108,21 @@ def test_venue_perp_position_rejects_a_bad_leverage(leverage: object) -> None:
         _position("-0.01", leverage=leverage)  # type: ignore[arg-type]
 
 
-def test_fill_no_fill_is_size_zero() -> None:
-    fill = Fill(avg_px=Decimal("0"), size=Decimal("0"), ref_id=None)
-    assert fill.size == 0
+@pytest.mark.parametrize(
+    ("cloid", "expected"),
+    [(1, "0x" + "0" * 31 + "1"), (2**128 - 1, "0x" + "f" * 32)],
+)
+def test_cloid_hex_is_how_core_shows_a_cloid(cloid: int, expected: str) -> None:
+    assert cloid_hex(cloid) == expected
 
 
-def test_fill_rejects_negative() -> None:
-    # A negative size or avg_px is a wrapper parse bug -- fail loud.
-    with pytest.raises(ValueError):
-        Fill(avg_px=Decimal("100"), size=Decimal("-0.01"), ref_id=None)
-    with pytest.raises(ValueError):
-        Fill(avg_px=Decimal("-100"), size=Decimal("0.01"), ref_id=1)
+@pytest.mark.parametrize("cloid", [0, -1, 2**128, 1.0, True])
+def test_sent_order_rejects_a_cloid_the_fuse_refuses(cloid: object) -> None:
+    # The fuse takes a uint128 and reads 0 as "no cloid".
+    with pytest.raises(ValueError, match="cloid"):
+        SentOrder(cloid=cloid, tx_hash=None, gas_used=None)  # type: ignore[arg-type]
 
 
-def test_fill_rejects_priced_zero_with_size() -> None:
-    # A real fill (size > 0) must have a price; only a no-cross (size 0) is 0/0.
-    with pytest.raises(ValueError):
-        Fill(avg_px=Decimal("0"), size=Decimal("0.01"), ref_id=1)
+def test_sent_order_rejects_a_float_gas() -> None:
+    with pytest.raises(ValueError, match="gas_used"):
+        SentOrder(cloid=1, tx_hash="0x01", gas_used=400_000.0)  # type: ignore[arg-type]

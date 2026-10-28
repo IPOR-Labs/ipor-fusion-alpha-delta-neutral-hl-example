@@ -27,6 +27,7 @@ account rather than the intended one.
 """
 
 import os
+import time
 from decimal import Decimal
 
 import pytest
@@ -116,11 +117,10 @@ def test_metadata_reads(venue: CoreVenueHL) -> None:
     assert venue.mark_px(COIN) > 0
 
 
-@pytest.mark.usefixtures("burner")
-def test_non_crossing_ioc_round_trip(venue: CoreVenueHL) -> None:
+def test_non_crossing_ioc_round_trip(venue: CoreVenueHL, burner: str) -> None:
     """The signing proof: a real signed order the venue accepts and then
-    declines to match. Reaching "could not immediately match" means the
-    signature verified and the order parsed -- and nothing was traded."""
+    declines to match. Accepted means the signature verified and the order
+    parsed; the account still flat after it means nothing was traded."""
     mark_px = venue.mark_px(COIN)
     sz_decimals = venue.sz_decimals(COIN)
     size = normalize_sz(PROBE_NOTIONAL_USD / mark_px, sz_decimals)
@@ -129,9 +129,12 @@ def test_non_crossing_ioc_round_trip(venue: CoreVenueHL) -> None:
     # Rounding must not have walked the price back up into the book.
     assert limit_px < mark_px
 
-    fill = venue.order(COIN, is_buy=True, size=size, limit_px=limit_px)
+    cloid = time.time_ns()
+    sent = venue.order(COIN, is_buy=True, size=size, limit_px=limit_px, cloid=cloid)
 
-    # A bid 10% under the mark cannot cross, so a fill here means the price or
-    # the side is not what this test thinks it is.
-    assert fill.size == 0
-    assert fill.ref_id is None
+    assert sent.cloid == cloid
+    # `order` does not report the fill, so the position is the check: a bid
+    # 10% under the mark cannot cross, and an IOC fills at once or never.
+    assert venue.venue_position(burner, COIN) is None, (
+        f"the probe filled: {COIN} position opened on {burner}; close it by hand"
+    )

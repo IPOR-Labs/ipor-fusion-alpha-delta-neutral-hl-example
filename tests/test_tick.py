@@ -4,8 +4,8 @@ Two things are pinned here that nothing else can pin. First the *order* of the
 tick: the funded check before anything is signed, and the hedge sized from the
 spot position re-read after the swap rather than from the one asked for.
 Second the tick's log event, which is the operator's whole view of the
-strategy -- a perp rejection and a zero fill exist nowhere else, so a refactor
-that drops either from the event loses them entirely.
+strategy -- a perp rejection and the sent order's cloid exist nowhere else, so
+a refactor that drops either from the event loses them entirely.
 
 The perp leg is the real one over a `StubVenue`; only the spot leg is stubbed,
 since constructing a `SpotLeg` needs four SDK objects and a faked vault is
@@ -38,13 +38,22 @@ from delta_neutral_alpha.config import AppConfig, load_config
 from delta_neutral_alpha.core_venue import (
     CoreVenueError,
     CoreVenueUncertainError,
-    Fill,
+    SentOrder,
     VenuePerpPosition,
+    cloid_hex,
 )
 from delta_neutral_alpha.logging_config import get_logger
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
 from delta_neutral_alpha.spot_leg import StepReport
-from tests.core_stubs import MARK_PX, MASTER_ADDRESS, StubVenue, short_position
+from tests.core_stubs import (
+    MARK_PX,
+    MASTER_ADDRESS,
+    STUB_CLOID,
+    STUB_GAS_USED,
+    STUB_TX_HASH,
+    StubVenue,
+    short_position,
+)
 from tests.test_config import env
 
 _USDC = 10**hyperevm.USDC_DECIMALS
@@ -346,6 +355,11 @@ def tick_report(
     )
 
 
+SENT = SentOrder(cloid=STUB_CLOID, tx_hash=STUB_TX_HASH, gas_used=STUB_GAS_USED)
+# The same order sent off-chain: no transaction, as on the Hyperliquid API.
+SENT_OFF_CHAIN = SentOrder(cloid=STUB_CLOID, tx_hash=None, gas_used=None)
+
+
 def perp_report(**overrides) -> PerpStepReport:
     fields = {
         "target_btc": Decimal("0.0005"),
@@ -354,7 +368,8 @@ def perp_report(**overrides) -> PerpStepReport:
         "direction": "increase",
         "step_btc": Decimal("0.0005"),
         "limit_px": Decimal("99950"),
-        "fill": Fill(avg_px=Decimal("99960"), size=Decimal("0.0005"), ref_id=7),
+        "cloid": SENT.cloid,
+        "sent": SENT,
         "clamped_by": None,
         "error": None,
         "uncertain": False,
@@ -366,7 +381,8 @@ def perp_report(**overrides) -> PerpStepReport:
 NO_PERP_TRADE = {
     "direction": "none",
     "step_btc": Decimal(0),
-    "fill": None,
+    "cloid": None,
+    "sent": None,
     "limit_px": None,
     "clamped_by": "dust",
 }
@@ -385,38 +401,43 @@ def test_the_event_carries_a_perp_rejection() -> None:
     costs one tick rather than the run. The price of that is that an unlogged
     rejection is indistinguishable from a quiet tick."""
     logged = fields(
-        tick_report(perp_report(error="order rejected: bad price", fill=None))
+        tick_report(perp_report(error="order rejected: bad price", sent=None))
     )
     assert logged["perp_error"] == "order rejected: bad price"
     assert logged["perp_uncertain"] is False
+    assert logged["perp_cloid"] == cloid_hex(STUB_CLOID)
+    assert logged["perp_tx_hash"] is None
 
 
 def test_the_event_marks_an_uncertain_send_differently() -> None:
     # A refusal means nothing applied; an uncertain send may have.
     logged = fields(
-        tick_report(perp_report(error="502 from gateway", fill=None, uncertain=True))
+        tick_report(perp_report(error="502 from gateway", sent=None, uncertain=True))
     )
     assert logged["perp_error"] == "502 from gateway"
     assert logged["perp_uncertain"] is True
+    # The order may have applied, and the cloid is how to find it.
+    assert logged["perp_cloid"] == cloid_hex(STUB_CLOID)
+    assert logged["perp_tx_hash"] is None
 
 
-def test_the_event_carries_the_fill_size_not_only_the_step() -> None:
+def test_the_event_carries_what_was_sent() -> None:
     logged = fields(tick_report(perp_report()))
     assert logged["perp_step_btc"] == "0.00050000"
-    assert logged["perp_fill_btc"] == "0.00050000"
-    assert logged["perp_fill_px_usd"] == "99960.00"
+    assert logged["perp_cloid"] == cloid_hex(STUB_CLOID)
+    assert logged["perp_tx_hash"] == STUB_TX_HASH
 
 
-def test_the_event_flags_an_order_that_crossed_nothing() -> None:
-    """The silent-livelock tell. An IOC whose limit lands inside the spread
-    comes back with error=None, direction="increase", step_btc set and an
-    *empty* fill -- the shape of a tick that traded. Only the fill size
-    distinguishes them, so it must not read as "no fill reported"."""
-    empty = Fill(avg_px=Decimal(0), size=Decimal(0), ref_id=None)
-    logged = fields(tick_report(perp_report(fill=empty)))
-    assert logged["perp_fill_btc"] == "0.00000000"
-    assert logged["perp_fill_px_usd"] is None
-    assert fields(tick_report(perp_report(fill=None)))["perp_fill_btc"] is None
+def test_the_event_carries_an_off_chain_send() -> None:
+    logged = fields(tick_report(perp_report(sent=SENT_OFF_CHAIN)))
+    assert logged["perp_cloid"] == cloid_hex(STUB_CLOID)
+    assert logged["perp_tx_hash"] is None
+
+
+def test_the_event_carries_no_order_when_none_was_sent() -> None:
+    logged = fields(tick_report(perp_report(**NO_PERP_TRADE)))
+    assert logged["perp_cloid"] is None
+    assert logged["perp_tx_hash"] is None
 
 
 def test_the_event_names_what_capped_a_step() -> None:
@@ -453,11 +474,11 @@ def test_the_event_flags_a_held_spot_leg() -> None:
     "perp",
     [
         {},
-        {"error": "order rejected: bad price", "fill": None},
-        {"fill": None},
+        {"error": "order rejected: bad price", "sent": None},
+        {"sent": SENT_OFF_CHAIN},
         NO_PERP_TRADE,
     ],
-    ids=["filled", "rejected", "no fill", "no trade"],
+    ids=["sent", "rejected", "off-chain", "no trade"],
 )
 def test_the_event_is_flat(perp: dict[str, object]) -> None:
     # Log stores flatten nesting into a_b_c when they parse JSON, and a value

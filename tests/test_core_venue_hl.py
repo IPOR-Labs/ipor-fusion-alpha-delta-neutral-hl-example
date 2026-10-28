@@ -20,11 +20,15 @@ from delta_neutral_alpha.core_venue import (
     CoreVenue,
     CoreVenueError,
     CoreVenueUncertainError,
-    Fill,
+    SentOrder,
+    cloid_hex,
     require_funded,
 )
 from delta_neutral_alpha.core_venue_hl import FUNDING_PAGE_SIZE, CoreVenueHL
-from tests.core_stubs import funding_entry
+from tests.core_stubs import STUB_CLOID, funding_entry
+
+# The cloid every order here carries.
+CLOID = STUB_CLOID
 
 BTC_SZ_DECIMALS = 5
 MASTER_ADDRESS = "0x" + "ab" * 20
@@ -133,7 +137,7 @@ class FakeExchange:
         cloid: Any = None,
         builder: Any = None,
     ) -> Any:
-        self.orders.append((name, is_buy, sz, limit_px, order_type, reduce_only))
+        self.orders.append((name, is_buy, sz, limit_px, order_type, reduce_only, cloid))
         return self._next()
 
 
@@ -420,21 +424,25 @@ def test_a_mark_px_that_is_not_a_price_raises(raw: Any) -> None:
         venue.mark_px("BTC")
 
 
-def test_order_sends_ioc_and_returns_the_fill() -> None:
+def test_order_sends_ioc_with_the_cloid() -> None:
     venue, _, exchange = _venue([_order_response(_filled())])
-    fill = venue.order(
+    sent = venue.order(
         "BTC",
         is_buy=False,
         size=Decimal("0.001"),
         limit_px=Decimal("97120"),
         reduce_only=False,
+        cloid=CLOID,
     )
-    assert fill == Fill(avg_px=Decimal("97120.0"), size=Decimal("0.001"), ref_id=77)
-    name, is_buy, sz, limit_px, order_type, reduce_only = exchange.orders[0]
+    # Off-chain: no transaction, and nothing about the fill.
+    assert sent == SentOrder(cloid=CLOID, tx_hash=None, gas_used=None)
+    name, is_buy, sz, limit_px, order_type, reduce_only, cloid = exchange.orders[0]
     assert (name, is_buy, reduce_only) == ("BTC", False, False)
     # Floats only at the wire boundary, and only for already-quantized values.
     assert (sz, limit_px) == (0.001, 97120.0)
     assert order_type == {"limit": {"tif": "Ioc"}}
+    # The venue sees the cloid the caller passed, as Core writes it.
+    assert str(cloid) == cloid_hex(CLOID)
 
 
 def test_order_reduce_only_is_forwarded() -> None:
@@ -445,11 +453,12 @@ def test_order_reduce_only_is_forwarded() -> None:
         size=Decimal("0.001"),
         limit_px=Decimal("97130"),
         reduce_only=True,
+        cloid=CLOID,
     )
-    assert exchange.orders[0][-1] is True
+    assert exchange.orders[0][5] is True
 
 
-def test_order_that_crosses_nothing_is_an_empty_fill() -> None:
+def test_order_that_crosses_nothing_is_sent_not_raised() -> None:
     # The one benign `error` status: an IOC priced away from the book. The leg
     # re-reads and steps again next tick, so this must not raise.
     venue, _, _ = _venue(
@@ -462,17 +471,39 @@ def test_order_that_crosses_nothing_is_an_empty_fill() -> None:
             )
         ]
     )
-    fill = venue.order(
-        "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("90000")
+    sent = venue.order(
+        "BTC",
+        is_buy=False,
+        size=Decimal("0.001"),
+        limit_px=Decimal("90000"),
+        cloid=CLOID,
     )
-    assert fill == Fill(avg_px=Decimal(0), size=Decimal(0), ref_id=None)
+    assert sent == SentOrder(cloid=CLOID, tx_hash=None, gas_used=None)
 
 
 def test_order_rejection_raises() -> None:
     venue, _, _ = _venue([_order_response({"error": "Order has invalid price."})])
     with pytest.raises(CoreVenueError, match="invalid price"):
         venue.order(
-            "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120")
+            "BTC",
+            is_buy=False,
+            size=Decimal("0.001"),
+            limit_px=Decimal("97120"),
+            cloid=CLOID,
+        )
+
+
+def test_order_filled_without_fields_raises() -> None:
+    # A fill is recognized by a non-empty `filled`; an empty one is no status
+    # we know, and passing it would report an order nothing describes.
+    venue, _, _ = _venue([_order_response({"filled": {}})])
+    with pytest.raises(CoreVenueError, match="unrecognized"):
+        venue.order(
+            "BTC",
+            is_buy=False,
+            size=Decimal("0.001"),
+            limit_px=Decimal("97120"),
+            cloid=CLOID,
         )
 
 
@@ -482,7 +513,11 @@ def test_order_resting_raises() -> None:
     venue, _, _ = _venue([_order_response({"resting": {"oid": 5}})])
     with pytest.raises(CoreVenueError):
         venue.order(
-            "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120")
+            "BTC",
+            is_buy=False,
+            size=Decimal("0.001"),
+            limit_px=Decimal("97120"),
+            cloid=CLOID,
         )
 
 
@@ -490,7 +525,11 @@ def test_order_action_level_error_raises() -> None:
     venue, _, _ = _venue([{"status": "err", "response": "Insufficient margin."}])
     with pytest.raises(CoreVenueError, match="Insufficient margin"):
         venue.order(
-            "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120")
+            "BTC",
+            is_buy=False,
+            size=Decimal("0.001"),
+            limit_px=Decimal("97120"),
+            cloid=CLOID,
         )
 
 
@@ -500,11 +539,19 @@ def test_order_rejects_off_grid_values() -> None:
     venue, _, exchange = _venue([])
     with pytest.raises(ValueError, match="lot grid"):
         venue.order(
-            "BTC", is_buy=False, size=Decimal("0.0000123"), limit_px=Decimal("97120")
+            "BTC",
+            is_buy=False,
+            size=Decimal("0.0000123"),
+            limit_px=Decimal("97120"),
+            cloid=CLOID,
         )
     with pytest.raises(ValueError, match="tick grid"):
         venue.order(
-            "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120.55")
+            "BTC",
+            is_buy=False,
+            size=Decimal("0.001"),
+            limit_px=Decimal("97120.55"),
+            cloid=CLOID,
         )
     assert exchange.orders == []
 
@@ -512,8 +559,23 @@ def test_order_rejects_off_grid_values() -> None:
 def test_order_rejects_non_positive_size() -> None:
     venue, _, exchange = _venue([])
     with pytest.raises(ValueError):
-        venue.order("BTC", is_buy=False, size=Decimal(0), limit_px=Decimal("97120"))
+        venue.order(
+            "BTC", is_buy=False, size=Decimal(0), limit_px=Decimal("97120"), cloid=CLOID
+        )
     # Rejected before the wire, not by the venue.
+    assert exchange.orders == []
+
+
+def test_order_rejects_a_zero_cloid_before_sending() -> None:
+    venue, _, exchange = _venue([])
+    with pytest.raises(ValueError, match="cloid"):
+        venue.order(
+            "BTC",
+            is_buy=False,
+            size=Decimal("0.001"),
+            limit_px=Decimal("97120"),
+            cloid=0,
+        )
     assert exchange.orders == []
 
 
@@ -522,7 +584,11 @@ def test_order_trailing_zeros_are_still_on_grid() -> None:
     # so a value carrying trailing zeros is not mistaken for an off-grid one.
     venue, _, exchange = _venue([_order_response(_filled())])
     venue.order(
-        "BTC", is_buy=False, size=Decimal("0.00100"), limit_px=Decimal("97120.0")
+        "BTC",
+        is_buy=False,
+        size=Decimal("0.00100"),
+        limit_px=Decimal("97120.0"),
+        cloid=CLOID,
     )
     assert exchange.orders[0][2] == 0.001
 
@@ -534,11 +600,18 @@ def test_nonce_collision_is_resent_once() -> None:
             _order_response(_filled()),
         ]
     )
-    fill = venue.order(
-        "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120")
+    sent = venue.order(
+        "BTC",
+        is_buy=False,
+        size=Decimal("0.001"),
+        limit_px=Decimal("97120"),
+        cloid=CLOID,
     )
-    assert fill.size == Decimal("0.001")
+    assert sent.cloid == CLOID
     assert len(exchange.orders) == 2
+    # The re-send is the same order: the first was refused, so the cloid is
+    # free.
+    assert [str(order[6]) for order in exchange.orders] == [cloid_hex(CLOID)] * 2
 
 
 def test_second_nonce_collision_raises() -> None:
@@ -546,7 +619,11 @@ def test_second_nonce_collision_raises() -> None:
     venue, _, exchange = _venue([collision, collision])
     with pytest.raises(CoreVenueError, match="nonce"):
         venue.order(
-            "BTC", is_buy=False, size=Decimal("0.001"), limit_px=Decimal("97120")
+            "BTC",
+            is_buy=False,
+            size=Decimal("0.001"),
+            limit_px=Decimal("97120"),
+            cloid=CLOID,
         )
     assert len(exchange.orders) == 2
 
@@ -573,7 +650,7 @@ def test_a_4xx_is_a_refusal_not_an_uncertain_write() -> None:
     # again from the same state rather than re-reading first.
     venue, _, _ = _venue([ClientError(422, 1, "bad request", None, None)])
     with pytest.raises(CoreVenueError) as caught:
-        venue.order("BTC", True, Decimal("0.001"), Decimal("97120"))
+        venue.order("BTC", True, Decimal("0.001"), Decimal("97120"), cloid=CLOID)
     assert not isinstance(caught.value, CoreVenueUncertainError)
     assert "422" in str(caught.value)
 
@@ -582,7 +659,7 @@ def test_a_5xx_is_an_uncertain_write() -> None:
     # The venue never reported an outcome, so the action may have applied.
     venue, _, _ = _venue([ServerError(503, "unavailable")])
     with pytest.raises(CoreVenueUncertainError):
-        venue.order("BTC", True, Decimal("0.001"), Decimal("97120"))
+        venue.order("BTC", True, Decimal("0.001"), Decimal("97120"), cloid=CLOID)
 
 
 def test_a_transport_failure_is_an_uncertain_write() -> None:
@@ -595,7 +672,7 @@ def test_a_transport_failure_is_an_uncertain_write() -> None:
         sz_decimals=BTC_SZ_DECIMALS,
     )
     with pytest.raises(CoreVenueUncertainError):
-        venue.order("BTC", True, Decimal("0.001"), Decimal("97120"))
+        venue.order("BTC", True, Decimal("0.001"), Decimal("97120"), cloid=CLOID)
 
 
 def test_a_timeout_after_the_post_is_an_uncertain_write() -> None:
@@ -603,7 +680,7 @@ def test_a_timeout_after_the_post_is_an_uncertain_write() -> None:
     # only a dead socket.
     venue, _, _ = _venue([requests.exceptions.ReadTimeout("timed out")])
     with pytest.raises(CoreVenueUncertainError):
-        venue.order("BTC", False, Decimal("0.001"), Decimal("97120"))
+        venue.order("BTC", False, Decimal("0.001"), Decimal("97120"), cloid=CLOID)
 
 
 # reads fail as plainly as writes refuse

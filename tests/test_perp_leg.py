@@ -14,14 +14,16 @@ from delta_neutral_alpha.core_venue import (
     CoreVenue,
     CoreVenueError,
     CoreVenueUncertainError,
-    Fill,
+    SentOrder,
 )
 from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
-from delta_neutral_alpha.perp_leg import PerpLeg, PerpLegConfig
+from delta_neutral_alpha.perp_leg import PerpLeg, PerpLegConfig, PerpStepReport
 from tests.core_stubs import (
     BTC_SZ_DECIMALS,
     MARK_PX,
     MASTER_ADDRESS,
+    STUB_GAS_USED,
+    STUB_TX_HASH,
     StubVenue,
     funding_entry,
     short_position,
@@ -142,7 +144,7 @@ def test_at_target_sends_nothing() -> None:
 
     assert report.direction == "none"
     assert report.clamped_by is None
-    assert report.fill is None
+    assert report.sent is None
     assert report.limit_px is None
     assert venue.orders == []
 
@@ -218,36 +220,73 @@ def test_step_towards_rejects_a_cap_that_cannot_bound(max_step: Decimal) -> None
     assert venue.orders == []
 
 
-# fills and failures
+# sent orders and failures
 
 
-def test_partial_fill_is_reported_and_nothing_is_re_sent() -> None:
-    # The residue is left to the next tick, which re-reads the venue; the leg
-    # never chases a fill within one call.
-    venue = StubVenue(
-        position=None,
-        fill=Fill(avg_px=Decimal("99500"), size=Decimal("0.0004"), ref_id=7),
+def test_the_order_carries_the_clock_as_its_cloid() -> None:
+    venue = StubVenue(position=None)
+    now_ns = 1_761_640_000_123_456_789
+    leg = PerpLeg(venue, _config(), clock_ns=lambda: now_ns)
+    report = leg.step_towards(Decimal("0.001"))
+
+    (sent,) = venue.orders
+    assert sent.cloid == now_ns
+    assert report.cloid == now_ns
+    assert report.sent == SentOrder(
+        cloid=now_ns, tx_hash=STUB_TX_HASH, gas_used=STUB_GAS_USED
     )
-    report = _leg(venue).step_towards(Decimal("0.001"))
-
-    assert report.step_btc == Decimal("0.001")
-    assert report.fill is not None
-    assert report.fill.size == Decimal("0.0004")
-    assert report.fill.ref_id == 7
-    assert len(venue.orders) == 1
+    assert report.error is None
 
 
-def test_no_cross_is_a_zero_fill_not_an_error() -> None:
-    # An IOC that crossed nothing is the venue's routine answer, not a failure:
-    # the report is clean and the next tick tries again from a fresh mark.
-    venue = StubVenue(
-        position=None, fill=Fill(avg_px=Decimal(0), size=Decimal(0), ref_id=None)
-    )
-    report = _leg(venue).step_towards(Decimal("0.001"))
+def test_each_order_reads_the_clock_anew() -> None:
+    # A cloid reused across ticks would make two orders indistinguishable on
+    # the venue.
+    venue = StubVenue(position=None)
+    ticks = iter([1_000, 2_000])
+    leg = PerpLeg(venue, _config(), clock_ns=lambda: next(ticks))
+    leg.step_towards(Decimal("0.001"))
+    leg.step_towards(Decimal("0.001"))
 
-    assert not report.uncertain
-    assert report.fill is not None
-    assert report.fill.size == 0
+    assert [order.cloid for order in venue.orders] == [1_000, 2_000]
+
+
+def test_cloids_grow_when_the_clock_does_not() -> None:
+    # The wall clock can stand still or step back between ticks.
+    venue = StubVenue(position=None)
+    ticks = iter([2_000, 2_000, 1_000])
+    leg = PerpLeg(venue, _config(), clock_ns=lambda: next(ticks))
+    for _ in range(3):
+        leg.step_towards(Decimal("0.001"))
+
+    assert [order.cloid for order in venue.orders] == [2_000, 2_001, 2_002]
+
+
+def test_no_order_leaves_the_cloid_unset() -> None:
+    venue = StubVenue(position=short_position("0.001"))
+    leg = PerpLeg(venue, _config(), clock_ns=lambda: 1_000)
+    report = leg.step_towards(Decimal("0.001"))
+
+    assert report.direction == "none"
+    assert report.cloid is None
+
+
+def test_a_report_refuses_a_receipt_for_another_cloid() -> None:
+    # The log takes the cloid from the report and the transaction from the
+    # receipt; they must describe one order.
+    with pytest.raises(ValueError, match="cloid"):
+        PerpStepReport(
+            target_btc=Decimal("0.001"),
+            short_btc_before=Decimal(0),
+            gap_btc_before=Decimal("0.001"),
+            direction="increase",
+            step_btc=Decimal("0.001"),
+            limit_px=Decimal("99500"),
+            cloid=1_000,
+            sent=SentOrder(cloid=2_000, tx_hash=STUB_TX_HASH, gas_used=STUB_GAS_USED),
+            clamped_by=None,
+            error=None,
+            uncertain=False,
+        )
 
 
 def test_order_rejection_is_reported_but_not_uncertain() -> None:
@@ -262,7 +301,9 @@ def test_order_rejection_is_reported_but_not_uncertain() -> None:
 
     assert report.error is not None and "rejected" in report.error
     assert not report.uncertain  # a refusal is a certainty
-    assert report.fill is None
+    assert report.sent is None
+    assert report.cloid is not None
+    assert report.cloid == venue.orders[0].cloid
     assert report.direction == "increase"  # what was attempted stays visible
     assert report.step_btc == Decimal("0.001")
     assert len(venue.orders) == 1  # attempted once, never re-sent blind
@@ -280,7 +321,10 @@ def test_unreported_outcome_is_flagged_uncertain() -> None:
 
     assert report.uncertain
     assert report.error is not None and "did not report" in report.error
-    assert report.fill is None
+    assert report.sent is None
+    # The order may have landed; its cloid is the handle to look it up.
+    assert report.cloid is not None
+    assert report.cloid == venue.orders[0].cloid
 
 
 def test_reduce_only_race_is_reported_not_raised() -> None:

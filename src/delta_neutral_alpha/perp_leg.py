@@ -15,16 +15,17 @@ price, not a pool-depth quote, so there is no `SlippageGuard` here.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
+from typing import Callable, Literal
 
 from delta_neutral_alpha.core_venue import (
     CoreVenue,
     CoreVenueError,
     CoreVenueUncertainError,
-    Fill,
     FundingEntry,
+    SentOrder,
     require_funded,
     require_plain_int,
 )
@@ -94,7 +95,7 @@ class PerpLegConfig:
 class PerpStepReport:
     """The outcome of one `step_towards` call.
 
-    `direction == "none"` with `fill is None` means nothing was sent (at target,
+    `direction == "none"` with `sent is None` means nothing was sent (at target,
     within the dust floor, or a clamp starved the step); `clamped_by` says what,
     if anything, limited the step below the full gap.
 
@@ -114,11 +115,26 @@ class PerpStepReport:
     direction: Literal["increase", "decrease", "none"]
     step_btc: Decimal  # size actually sent, after clamps and lot rounding
     limit_px: Decimal | None  # None when no order was sent
-    fill: Fill | None  # None when no order was sent, or when one raised
+    # The cloid of the order attempted, set on a failed send too: after an
+    # uncertain one it is the handle to look the order up on the venue. None
+    # when no order was attempted.
+    cloid: int | None
+    # The receipt of a send that returned; None when no order was sent, or
+    # when sending raised. It carries no fill: the next tick's read of the
+    # venue position is the only outcome check.
+    sent: SentOrder | None
     clamped_by: Literal["max_step", "dust"] | None
     error: str | None
     # True only when the venue never reported the outcome; a refusal is False
     uncertain: bool
+
+    def __post_init__(self) -> None:
+        # `perp_cloid` and `perp_tx_hash` are logged from the two fields; a
+        # mismatch would pair one order's cloid with another's transaction.
+        if self.sent is not None and self.sent.cloid != self.cloid:
+            raise ValueError(
+                f"sent.cloid {self.sent.cloid} is not the report's cloid {self.cloid}"
+            )
 
 
 def _no_trade(
@@ -141,7 +157,8 @@ def _no_trade(
         direction="none",
         step_btc=Decimal(0),
         limit_px=None,
-        fill=None,
+        cloid=None,
+        sent=None,
         clamped_by=clamped_by,
         error=None,
         uncertain=False,
@@ -152,9 +169,18 @@ class PerpLeg:
     """Drives the Core short hedge toward a target size by bounded steps.
 
     Construct once with a `CoreVenue` and a config, then call `step_towards`
-    each tick."""
+    each tick. `clock_ns` gives each order its cloid: nanoseconds since the
+    epoch, raised to one past the previous cloid when the clock has not moved
+    on, so cloids are unique and grow within one run of one leg. Across a
+    restart they rely on a clock that moves forward, and on one bot for each
+    account."""
 
-    def __init__(self, venue: CoreVenue, config: PerpLegConfig):
+    def __init__(
+        self,
+        venue: CoreVenue,
+        config: PerpLegConfig,
+        clock_ns: Callable[[], int] = time.time_ns,
+    ):
         # The account we read must be the account the venue writes on. When
         # they differ -- the agent wallet configured as `address`, a stale
         # master, a config from another environment -- the read comes back flat
@@ -170,6 +196,14 @@ class PerpLeg:
             )
         self._venue = venue
         self._config = config
+        self._clock_ns = clock_ns
+        self._last_cloid = 0
+
+    def _next_cloid(self) -> int:
+        # The wall clock can step back (NTP, a manual change); a repeated
+        # cloid would make two orders indistinguishable on the venue.
+        self._last_cloid = max(self._clock_ns(), self._last_cloid + 1)
+        return self._last_cloid
 
     def require_funded(self) -> Decimal:
         """Assert the hedge account is funded, returning its USD value.
@@ -333,7 +367,7 @@ class PerpLeg:
         # perp_slippage_bps rounds back onto, or past, the anchor. Fail loudly:
         # that is a configuration error. Passing says nothing about the book:
         # with the mark more than perp_slippage_bps off it, the IOC crosses
-        # nothing and reports a clean zero fill.
+        # nothing, and only the next tick's unchanged venue position shows it.
         if (is_buy and limit_px <= anchor_px) or (not is_buy and limit_px >= anchor_px):
             raise ValueError(
                 f"limit {limit_px} does not cross for a "
@@ -341,8 +375,9 @@ class PerpLeg:
                 f"perp_slippage_bps={self._config.perp_slippage_bps} is under one tick"
             )
 
+        cloid = self._next_cloid()
         try:
-            fill = self._venue.order(
+            sent = self._venue.order(
                 self._config.coin,
                 is_buy=is_buy,
                 size=step,
@@ -351,6 +386,7 @@ class PerpLeg:
                 # shrank in the meantime is rejected rather than flipping the
                 # hedge net long. The rejection surfaces as `error` below.
                 reduce_only=is_buy,
+                cloid=cloid,
             )
         except CoreVenueError as exc:
             return PerpStepReport(
@@ -360,7 +396,8 @@ class PerpLeg:
                 direction=direction,
                 step_btc=step,
                 limit_px=limit_px,
-                fill=None,
+                cloid=cloid,
+                sent=None,
                 clamped_by=clamped_by,
                 error=str(exc),
                 uncertain=isinstance(exc, CoreVenueUncertainError),
@@ -373,7 +410,8 @@ class PerpLeg:
             direction=direction,
             step_btc=step,
             limit_px=limit_px,
-            fill=fill,
+            cloid=cloid,
+            sent=sent,
             clamped_by=clamped_by,
             error=None,
             uncertain=False,

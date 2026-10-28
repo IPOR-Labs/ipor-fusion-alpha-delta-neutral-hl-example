@@ -265,6 +265,18 @@ When changing how the bot hedges.
   `PerpLegConfig.perp_slippage_bps` (sell below the mark to grow the short,
   buy above it to shrink it; buys are `reduce_only`). Price and size are
   rounded onto the exchange grid.
+- Each order carries a client order id (cloid): nanoseconds since the
+  epoch, from the clock `PerpLeg` takes (`clock_ns`, default
+  `time.time_ns`; a test passes its own). A clock that stands still or
+  steps back gets one past the previous cloid, so cloids are unique within
+  one run. Across a restart they rely on a clock that moves forward, and on
+  one alpha bot for each Hyper Core account.
+  `PerpStepReport.cloid` holds it for every order attempted, a failed one
+  too.
+- `CoreVenue.order` returns a `SentOrder` (cloid, transaction hash, gas
+  used), reported as `PerpStepReport.sent`. It says nothing about the fill:
+  the order executes after the send. The next tick's read of the venue
+  position is the only outcome check.
 - The mark price is Hyper Core's own price for the perp, derived from its
   oracle price and the order books. It is what Core values a position, its
   margin and its liquidation at. It is not the order-book mid and can sit
