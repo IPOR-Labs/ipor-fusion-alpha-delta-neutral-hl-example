@@ -9,7 +9,8 @@ sending.
 Canonical rules (https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size):
 
 - price: at most 5 significant figures AND at most `MAX_DECIMALS - sz_decimals`
-  decimal places, where `MAX_DECIMALS` is 6 for perps and 8 for spot;
+  decimal places, where `MAX_DECIMALS` is 6 for perps (`PERP_MAX_DECIMALS`)
+  and 8 for spot;
   **integer prices are always valid** regardless of significant figures
   (123456 is valid, 12345.6 is not). Round significant figures FIRST, then
   decimals -- reversing the order is a shipped bug for prices in 1..10
@@ -33,7 +34,7 @@ from decimal import ROUND_DOWN, ROUND_HALF_EVEN, Decimal
 
 Number = Decimal | int | str | float
 
-_PERP_MAX_DECIMALS = 6
+PERP_MAX_DECIMALS = 6
 _SPOT_MAX_DECIMALS = 8
 _PRICE_SIG_FIGS = 5
 
@@ -49,7 +50,7 @@ def lot_step(sz_decimals: int) -> Decimal:
     return Decimal(1).scaleb(-sz_decimals)
 
 
-def _check_sz_decimals(sz_decimals: int, upper: int) -> None:
+def check_sz_decimals(sz_decimals: int, upper: int) -> None:
     """Reject an out-of-range `sz_decimals` (a bad meta read) loudly, rather than
     let it drive `quantize` into a decimal.InvalidOperation or a wrong grid."""
     if not 0 <= sz_decimals <= upper:
@@ -63,7 +64,7 @@ def normalize_sz(size: Number, sz_decimals: int) -> Decimal:
     the margin backing it. A size below one lot floors to 0 -- the caller treats
     that as dust."""
     # size takes no is_spot, so bound by the looser of the two caps (spot's 8).
-    _check_sz_decimals(sz_decimals, _SPOT_MAX_DECIMALS)
+    check_sz_decimals(sz_decimals, _SPOT_MAX_DECIMALS)
     size = to_decimal(size)
     if not size.is_finite():
         # NaN/Infinity would otherwise raise decimal.InvalidOperation from
@@ -90,8 +91,8 @@ def normalize_px(price: Number, sz_decimals: int, is_spot: bool = False) -> Deci
     the result as a marketable limit price should keep a slippage buffer wider
     than one tick, so the half-tick rounding can't land on the wrong side of the
     market."""
-    max_total_decimals = _SPOT_MAX_DECIMALS if is_spot else _PERP_MAX_DECIMALS
-    _check_sz_decimals(sz_decimals, max_total_decimals)
+    max_total_decimals = _SPOT_MAX_DECIMALS if is_spot else PERP_MAX_DECIMALS
+    check_sz_decimals(sz_decimals, max_total_decimals)
     px = to_decimal(price)
     if not px.is_finite():
         # Infinity would slip past the checks below (inf > 0, and

@@ -1,0 +1,75 @@
+"""Hyper Core's fixed-point scales as seen from HyperEVM -- `Decimal` to `int`
+and back.
+
+The Core read precompiles (`ipor_fusion.readers.hypercore.HyperCoreReader`)
+and the order fuse (`ipor_fusion.fuses.hypercore.HyperCoreOrderFuse.enter`)
+take and return integers, each on its own scale:
+
+- order `sz` and `limit_px`: 8 decimals (`ORDER_DECIMALS`);
+- perp mark and oracle price: ``PERP_MAX_DECIMALS - sz_decimals`` (6 -
+  `sz_decimals`) decimals (BTC: 1);
+- position `szi`: `sz_decimals` decimals, signed (negative for a short);
+- USD (`accountValue`, `marginUsed`, `entryNtl`): 6 decimals (`USD6_DECIMALS`).
+
+Converting to an integer raises on a value off the scale, never rounds:
+rounding to the venue's grid is `hl_precision`'s job, and every value on that
+grid fits the order scale exactly.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from fractions import Fraction
+
+from ipor_fusion.readers.hypercore import USD6_DECIMALS
+
+from delta_neutral_alpha.hl_precision import PERP_MAX_DECIMALS, check_sz_decimals
+
+ORDER_DECIMALS = 8
+
+
+def _to_order_int(value: Decimal, what: str) -> int:
+    if not value.is_finite() or value <= 0:
+        raise ValueError(f"{what} must be positive and finite; got {value}")
+    # Fraction is exact; Decimal.scaleb would round to the context's precision.
+    scaled = Fraction(value) * 10**ORDER_DECIMALS
+    if scaled.denominator != 1:
+        raise ValueError(
+            f"{what} {value} has more than {ORDER_DECIMALS} decimals; "
+            "round it with hl_precision first"
+        )
+    return int(scaled)
+
+
+def order_sz_int(sz: Decimal) -> int:
+    """An order size (coin units, on the lot grid) as the order fuse's `sz`."""
+    return _to_order_int(sz, "order size")
+
+
+def order_px_int(px: Decimal) -> int:
+    """An order limit price (on the tick grid) as the order fuse's `limit_px`."""
+    return _to_order_int(px, "limit price")
+
+
+def perp_px_from_raw(raw: int, sz_decimals: int) -> Decimal:
+    """A perp mark or oracle price from its precompile integer.
+
+    A non-positive price raises: an empty or unknown market reads as 0, which
+    must not pass for a price."""
+    check_sz_decimals(sz_decimals, PERP_MAX_DECIMALS)
+    if raw <= 0:
+        raise ValueError(f"price must be positive; got raw {raw}")
+    # The same cap that bounds an order price's decimals.
+    return Decimal(raw).scaleb(-(PERP_MAX_DECIMALS - sz_decimals))
+
+
+def szi_from_raw(raw: int, sz_decimals: int) -> Decimal:
+    """A perp position's signed size (coin units) from the precompile's `szi`."""
+    check_sz_decimals(sz_decimals, PERP_MAX_DECIMALS)
+    return Decimal(raw).scaleb(-sz_decimals)
+
+
+def usd_from_raw(raw: int) -> Decimal:
+    """A USD amount from a precompile integer (`USD6_DECIMALS`); keeps the
+    sign."""
+    return Decimal(raw).scaleb(-USD6_DECIMALS)
