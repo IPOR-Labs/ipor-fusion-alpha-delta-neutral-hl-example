@@ -60,7 +60,7 @@ from tests.test_sandbox import (
     CORE_PERP_ACCOUNT_VALUE_USDC,
     install_flat_core_account,
 )
-from tests.test_tick import _UBTC, _USDC, MID, StubSpotLeg, bot
+from tests.test_tick import _UBTC, _USDC, StubSpotLeg, bot
 from tests.test_tick import config as tick_config
 from delta_neutral_alpha.logging_config import units_to_str, usd_to_str
 from delta_neutral_alpha.provisioning import (
@@ -1203,7 +1203,7 @@ def test_status_reads_the_depositor_s_request(
     the released shares are the vault's, whoever requested them."""
     status_read = read_status(
         StubSpotLeg(),
-        PerpLeg(StubVenue(mid=MID), tick_config().perp),
+        PerpLeg(StubVenue(), tick_config().perp),
         usdc_decimals=hyperevm.USDC_DECIMALS,
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
         since_ms=0,
@@ -1248,7 +1248,7 @@ def test_the_vault_s_withdraw_manager_is_read(alpha_ctx: Web3Context, sandbox: S
 def test_status_reads_the_vault_s_totals():
     read = read_status(
         StubSpotLeg(),
-        PerpLeg(StubVenue(mid=MID), tick_config().perp),
+        PerpLeg(StubVenue(), tick_config().perp),
         usdc_decimals=hyperevm.USDC_DECIMALS,
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
         since_ms=0,
@@ -1553,7 +1553,7 @@ def test_usage_names_the_command_not_the_file(monkeypatch: pytest.MonkeyPatch):
 
 def test_status_shows_an_isolated_short_the_tick_refuses():
     # Status sends nothing, so it reports the short the tick will not trade.
-    venue = StubVenue(mid=MID, position=short_position("0.0002", is_cross=False))
+    venue = StubVenue(position=short_position("0.0002", is_cross=False))
     read = read_status(
         StubSpotLeg(idle_usdc=100 * _USDC),
         PerpLeg(venue, tick_config().perp),
@@ -1573,7 +1573,7 @@ def test_status_reads_what_the_tick_reads():
     held = int(Fraction(50, 100_000) * _UBTC)
 
     def legs() -> tuple[StubSpotLeg, StubVenue]:
-        venue = StubVenue(mid=MID, position=short_position("0.0002"))
+        venue = StubVenue(position=short_position("0.0002"))
         return StubSpotLeg(idle_usdc=100 * _USDC, position=held), venue
 
     spot, venue = legs()
@@ -1599,7 +1599,6 @@ def test_status_reads_what_the_tick_reads():
 
 def test_status_reads_the_hedge_s_coin_from_since_on():
     venue = StubVenue(
-        mid=MID,
         funding=[
             funding_entry(1_000, "0.5"),
             funding_entry(2_000, "0.000091"),

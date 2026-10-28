@@ -10,7 +10,7 @@ account.
 
 Mainnet rather than testnet, deliberately: the `source` flag and the asset
 indices are both per network, so a testnet pass proves the testnet envelope and
-nothing about this one. The probe below is a bid 10% under mid -- it cannot
+nothing about this one. The probe below is a bid 10% under the mark -- it cannot
 cross, so it never fills, so it costs nothing on either network. Testnet earns
 its place later, for write-heavy iteration (a convergence loop run forty times),
 not for this.
@@ -44,8 +44,8 @@ COIN = "BTC"
 # Above the venue's ~$10 minimum order value even after the fraction below
 # discounts it, and small enough to simply expense if it ever fills.
 PROBE_NOTIONAL_USD = Decimal(15)
-# Far enough below mid that the buy cannot cross, close enough that the order
-# still clears the minimum-value check.
+# Far enough below the mark that the buy cannot cross, close enough that the
+# order still clears the minimum-value check.
 PROBE_PRICE_FRACTION = Decimal("0.9")
 # These are writes against real money. The burner holds tens of dollars, so an
 # account worth more than this is not the one this test is for -- most likely a
@@ -113,7 +113,7 @@ def test_metadata_reads(venue: CoreVenueHL) -> None:
     # Read, never assumed: this value drives both the lot and the tick grid, and
     # it is the mainnet value only because this client talks to mainnet.
     assert 0 <= sz_decimals <= 8
-    assert venue.mid(COIN) > 0
+    assert venue.mark_px(COIN) > 0
 
 
 @pytest.mark.usefixtures("burner")
@@ -121,17 +121,17 @@ def test_non_crossing_ioc_round_trip(venue: CoreVenueHL) -> None:
     """The signing proof: a real signed order the venue accepts and then
     declines to match. Reaching "could not immediately match" means the
     signature verified and the order parsed -- and nothing was traded."""
-    mid = venue.mid(COIN)
+    mark_px = venue.mark_px(COIN)
     sz_decimals = venue.sz_decimals(COIN)
-    size = normalize_sz(PROBE_NOTIONAL_USD / mid, sz_decimals)
-    assert size > 0, f"{PROBE_NOTIONAL_USD} USD is below one lot at mid {mid}"
-    limit_px = normalize_px(mid * PROBE_PRICE_FRACTION, sz_decimals)
+    size = normalize_sz(PROBE_NOTIONAL_USD / mark_px, sz_decimals)
+    assert size > 0, f"{PROBE_NOTIONAL_USD} USD is below one lot at mark {mark_px}"
+    limit_px = normalize_px(mark_px * PROBE_PRICE_FRACTION, sz_decimals)
     # Rounding must not have walked the price back up into the book.
-    assert limit_px < mid
+    assert limit_px < mark_px
 
     fill = venue.order(COIN, is_buy=True, size=size, limit_px=limit_px)
 
-    # A bid 10% under mid cannot cross, so a fill here means the price or the
-    # side is not what this test thinks it is.
+    # A bid 10% under the mark cannot cross, so a fill here means the price or
+    # the side is not what this test thinks it is.
     assert fill.size == 0
     assert fill.ref_id is None

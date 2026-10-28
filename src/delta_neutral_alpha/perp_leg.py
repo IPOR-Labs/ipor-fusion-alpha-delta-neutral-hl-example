@@ -8,9 +8,9 @@ every call re-reads the venue, so a missed, stale or duplicated call is
 corrected on the next tick rather than needing crash-recovery logic here.
 
 Money and sizes are `Decimal` (the `core_venue` boundary convention), never
-float. Orders are IOC with an explicit limit price derived from the venue mid
-plus `perp_slippage_bps` -- a deep single order book needs a limit price, not a
-pool-depth quote, so there is no `SlippageGuard` here.
+float. Orders are IOC with an explicit limit price derived from the venue's
+mark price plus `perp_slippage_bps` -- a deep single order book needs a limit
+price, not a pool-depth quote, so there is no `SlippageGuard` here.
 """
 
 from __future__ import annotations
@@ -53,8 +53,8 @@ class PerpLegConfig:
     # the holder EOA (the Core *master* account) the reads are about -- not the
     # agent wallet the venue signs with, which carries no position of its own
     address: str
-    # IOC limit offset from mid: sell below it to increase, buy above it to
-    # reduce. Must be wider than one tick (see hl_precision.normalize_px).
+    # IOC limit offset from the mark: sell below it to increase, buy above it
+    # to reduce. Must be wider than one tick (see hl_precision.normalize_px).
     perp_slippage_bps: int
     # below this USD notional, step_towards self-terminates (direction="none")
     # instead of sending a dust order. Hyper Core rejects orders under ~$10
@@ -70,9 +70,9 @@ class PerpLegConfig:
             )
         require_plain_int("perp_slippage_bps", self.perp_slippage_bps)
         if not 0 < self.perp_slippage_bps < _BPS_IN_ONE:
-            # 0 would place the limit exactly at mid (an IOC that mostly finds
-            # nothing to cross); >= 10000 drives the sell-side limit to or below
-            # zero, which normalize_px rejects far from here.
+            # 0 would place the limit exactly at the mark (an IOC that mostly
+            # finds nothing to cross); >= 10000 drives the sell-side limit to or
+            # below zero, which normalize_px rejects far from here.
             raise ValueError(
                 f"perp_slippage_bps must be in 1..9999; got {self.perp_slippage_bps}"
             )
@@ -236,8 +236,8 @@ class PerpLeg:
 
         The tick loop calls this every tick and never stops calling it:
         `direction == "none"` means "nothing to do at this target, at this
-        mid", not "converged, we are done". The target, the position and the
-        mid all move between ticks, so a tick that traded nothing says nothing
+        mark", not "converged, we are done". The target, the position and the
+        mark all move between ticks, so a tick that traded nothing says nothing
         about the next one."""
         max_step = None if max_step_usd is None else to_decimal(max_step_usd)
         # is_finite() first, and not merged into the comparison: Decimal("NaN")
@@ -263,14 +263,16 @@ class PerpLeg:
             # exactly at target -- nothing clamped, nothing to do
             return _no_trade(target, short_btc_before, gap, clamped_by=None)
 
-        mid = self._venue.mid(self._config.coin)
-        if mid <= 0:
-            # The wrapper parses whatever the venue sent; a non-positive mid
+        # The venue's mark price: what it values the short, its margin and its
+        # liquidation at.
+        mark_px = self._venue.mark_px(self._config.coin)
+        if mark_px <= 0:
+            # The wrapper parses whatever the venue sent; a non-positive mark
             # would collapse every notional below the dust floor and read as
             # "converged" forever.
-            raise CoreVenueError(f"mid({self._config.coin}) is {mid}")
+            raise CoreVenueError(f"mark_px({self._config.coin}) is {mark_px}")
 
-        if abs(gap) * mid < self._config.min_trade_usd:
+        if abs(gap) * mark_px < self._config.min_trade_usd:
             # Self-termination: an increase toward an exact target rarely lands
             # on gap == 0 (a partial fill leaves a residue), so without this a
             # caller looping "until direction == 'none'" sends dust orders the
@@ -280,7 +282,7 @@ class PerpLeg:
         step = abs(gap)
         clamped_by: Literal["max_step", "dust"] | None = None
         if max_step is not None:
-            max_step_btc = max_step / mid
+            max_step_btc = max_step / mark_px
             if step > max_step_btc:
                 step = max_step_btc
                 clamped_by = "max_step"
@@ -312,24 +314,30 @@ class PerpLeg:
         # Re-check after the clamp and the floor: a step that cleared the
         # full-gap dust check can still be shrunk to dust, and sending it would
         # only buy a venue rejection.
-        if step * mid < self._config.min_trade_usd:
+        if step * mark_px < self._config.min_trade_usd:
             return _no_trade(
                 target, short_btc_before, gap, clamped_by=clamped_by or "dust"
             )
 
-        limit_px = normalize_px(mid * px_factor_bps / _BPS_IN_ONE, sz_decimals)
+        # The price the limit is offset from, kept apart from the sizing price
+        # above although both are the mark: the IOC crosses the book, and the
+        # mark can sit off it. Planned: the touch (best bid to sell, best ask to
+        # buy, from Core's BBO precompile) once the SDK reads it; the sizing
+        # stays on the mark.
+        anchor_px = mark_px
+        limit_px = normalize_px(anchor_px * px_factor_bps / _BPS_IN_ONE, sz_decimals)
         # The bps factor is nominal; the grid is what the venue sees. At BTC
         # prices one tick is ~0.1 bps (five significant figures binds before
-        # szDecimals does, putting the grid at $1 on a ~$100k mid), but it is
+        # szDecimals does, putting the grid at $1 on a ~$100k price), but it is
         # tens of bps on a cheap coin with a coarse grid -- and there a small
-        # perp_slippage_bps rounds back onto, or past, mid, so the IOC crosses
-        # nothing, every tick, reporting a clean zero fill. Fail loudly
-        # instead: a non-crossing limit is a configuration error, not a market
-        # outcome.
-        if (is_buy and limit_px <= mid) or (not is_buy and limit_px >= mid):
+        # perp_slippage_bps rounds back onto, or past, the anchor. Fail loudly:
+        # that is a configuration error. Passing says nothing about the book:
+        # with the mark more than perp_slippage_bps off it, the IOC crosses
+        # nothing and reports a clean zero fill.
+        if (is_buy and limit_px <= anchor_px) or (not is_buy and limit_px >= anchor_px):
             raise ValueError(
                 f"limit {limit_px} does not cross for a "
-                f"{'buy' if is_buy else 'sell'} at mid {mid}; "
+                f"{'buy' if is_buy else 'sell'} offset from the anchor price {anchor_px}; "
                 f"perp_slippage_bps={self._config.perp_slippage_bps} is under one tick"
             )
 

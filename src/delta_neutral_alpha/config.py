@@ -59,8 +59,9 @@ SPOT_MIN_TRADE_USD = 5.0
 PERP_MIN_TRADE_USD = Decimal(10)
 
 DEFAULT_TICK_SECONDS = 60
-# ~50 bps of offset from mid against a $1-2 BTC spread: wide enough that the
-# IOC crosses, narrow enough that it cannot walk the book far.
+# ~50 bps of offset from the mark against a $1-2 BTC spread, plus however far
+# the mark sits off the book: wide enough that the IOC crosses, narrow enough
+# that it cannot walk the book far.
 DEFAULT_SLIPPAGE_BPS = 50
 DEFAULT_MAX_STEP_USD = Decimal(25)
 

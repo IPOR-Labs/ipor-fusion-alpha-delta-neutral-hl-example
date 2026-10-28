@@ -20,6 +20,8 @@ from delta_neutral_alpha.core_venue import (
 from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
 
 BTC_SZ_DECIMALS = 5
+# The mark price the stub venue quotes unless a test passes its own.
+MARK_PX = Decimal("100000")
 
 # The account a StubVenue writes on, and so the address a PerpLeg config must
 # carry to construct against it.
@@ -88,7 +90,7 @@ class StubVenue:
 
     def __init__(
         self,
-        mid: Decimal = Decimal("100000"),
+        mark_px: Decimal = MARK_PX,
         position: VenuePerpPosition | None = None,
         account_value: Decimal = Decimal("1000"),
         sz_decimals: int = BTC_SZ_DECIMALS,
@@ -97,7 +99,7 @@ class StubVenue:
         account_address: str = MASTER_ADDRESS,
         funding: list[FundingEntry] | None = None,
     ) -> None:
-        self._mid = mid
+        self._mark_px = mark_px
         self._position = position
         self._account_value = account_value
         self._sz_decimals = sz_decimals
@@ -126,9 +128,9 @@ class StubVenue:
         self.reads.append(ReadCall("venue_position", address, coin))
         return self._position
 
-    def mid(self, coin: str) -> Decimal:
-        self.reads.append(ReadCall("mid", None, coin))
-        return self._mid
+    def mark_px(self, coin: str) -> Decimal:
+        self.reads.append(ReadCall("mark_px", None, coin))
+        return self._mark_px
 
     def sz_decimals(self, coin: str) -> int:
         self.reads.append(ReadCall("sz_decimals", None, coin))

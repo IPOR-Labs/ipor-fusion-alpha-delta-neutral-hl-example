@@ -342,12 +342,28 @@ class CoreVenueHL:
             )
         return None
 
-    def mid(self, coin: str) -> Decimal:
-        """Order-book mid for `coin`."""
-        mids = self._read_wrapped(lambda: self._info.all_mids(), "all_mids")
-        if not isinstance(mids, dict) or coin not in mids:
-            raise CoreVenueError(f"no mid for {coin}")
-        return _to_decimal(mids[coin], f"mid({coin})")
+    def mark_px(self, coin: str) -> Decimal:
+        """`markPx` for `coin`, from the asset contexts (`metaAndAssetCtxs`).
+
+        The contexts are a list parallel to the `universe` returned with them;
+        the coin is found by name in that universe, so the read pairs a price
+        with its coin from one response and needs nothing cached."""
+        response = self._read_wrapped(
+            lambda: self._info.meta_and_asset_ctxs(), "meta_and_asset_ctxs"
+        )
+        try:
+            meta, ctxs = response
+            names = [asset["name"] for asset in meta["universe"]]
+            if coin not in names:
+                raise CoreVenueError(f"no mark price for {coin}")
+            raw = ctxs[names.index(coin)]["markPx"]
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            # The type and the error, not the response: that is the whole
+            # universe, logged every tick while it stays malformed.
+            raise CoreVenueError(
+                f"malformed meta_and_asset_ctxs ({type(response).__name__}): {exc!r}"
+            ) from exc
+        return _to_decimal(raw, f"markPx({coin})")
 
     def sz_decimals(self, coin: str) -> int:
         """`szDecimals` from the metadata cached at construction."""

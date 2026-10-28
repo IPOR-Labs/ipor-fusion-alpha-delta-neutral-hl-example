@@ -196,8 +196,9 @@ class CoreVenue(Protocol):
         never one of our slices."""
         ...
 
-    def mid(self, coin: str) -> Decimal:
-        """Order-book mid price (best-bid/best-ask midpoint) for `coin`."""
+    def mark_px(self, coin: str) -> Decimal:
+        """The venue's mark price for `coin`: what it values the position, its
+        margin and its liquidation at -- not the order-book mid."""
         ...
 
     def sz_decimals(self, coin: str) -> int:

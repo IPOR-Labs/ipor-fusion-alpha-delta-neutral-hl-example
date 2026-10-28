@@ -20,15 +20,15 @@ from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpLegConfig
 from tests.core_stubs import (
     BTC_SZ_DECIMALS,
+    MARK_PX,
     MASTER_ADDRESS,
     StubVenue,
     funding_entry,
     short_position,
 )
 
-MID = Decimal("100000")
 SLIPPAGE_BPS = 50
-# one lot is 0.00001 BTC = $1 at MID, so the floor is ten lots
+# one lot is 0.00001 BTC = $1 at MARK_PX, so the floor is ten lots
 DEFAULT_MIN_TRADE_USD = Decimal(10)
 
 
@@ -76,9 +76,9 @@ def test_increase_from_flat_sells_the_whole_gap() -> None:
     assert sent.is_buy is False  # sell to open a short
     assert sent.reduce_only is False  # nothing to reduce
     assert sent.size == Decimal("0.001")
-    # cross the bid: below mid by the configured offset
+    # cross the bid: below the mark by the configured offset
     assert sent.limit_px == Decimal("99500")
-    assert sent.limit_px < MID
+    assert sent.limit_px < MARK_PX
 
 
 def test_increase_from_an_existing_short() -> None:
@@ -94,12 +94,12 @@ def test_increase_from_an_existing_short() -> None:
 def test_limit_price_is_pre_rounded_to_the_tick_grid() -> None:
     # The wrapper refuses an off-grid price (it raises rather than rounding for
     # us), so the leg must land on the grid itself.
-    mid = Decimal("97321.5")
-    venue = StubVenue(mid=mid, position=None)
+    mark_px = Decimal("97321.5")
+    venue = StubVenue(mark_px=mark_px, position=None)
     _leg(venue).step_towards(Decimal("0.001"))
 
     (sent,) = venue.orders
-    expected = normalize_px(mid * (10_000 - SLIPPAGE_BPS) / 10_000, BTC_SZ_DECIMALS)
+    expected = normalize_px(mark_px * (10_000 - SLIPPAGE_BPS) / 10_000, BTC_SZ_DECIMALS)
     assert sent.limit_px == expected
     assert normalize_px(sent.limit_px, BTC_SZ_DECIMALS) == sent.limit_px
 
@@ -118,9 +118,9 @@ def test_reduce_buys_back_reduce_only() -> None:
     assert sent.is_buy is True  # buy back to shrink the short
     assert sent.reduce_only is True  # venue-enforced: never flips net long
     assert sent.size == Decimal("0.0006")
-    # cross the ask: above mid by the configured offset
+    # cross the ask: above the mark by the configured offset
     assert sent.limit_px == Decimal("100500")
-    assert sent.limit_px > MID
+    assert sent.limit_px > MARK_PX
 
 
 def test_reduce_to_flat() -> None:
@@ -239,7 +239,7 @@ def test_partial_fill_is_reported_and_nothing_is_re_sent() -> None:
 
 def test_no_cross_is_a_zero_fill_not_an_error() -> None:
     # An IOC that crossed nothing is the venue's routine answer, not a failure:
-    # the report is clean and the next tick tries again from a fresh mid.
+    # the report is clean and the next tick tries again from a fresh mark.
     venue = StubVenue(
         position=None, fill=Fill(avg_px=Decimal(0), size=Decimal(0), ref_id=None)
     )
@@ -320,11 +320,13 @@ def test_isolated_margin_refuses_to_step() -> None:
     assert venue.orders == []
 
 
-def test_non_positive_mid_raises() -> None:
-    # A zero mid would collapse every notional under the dust floor and read as
-    # "converged" forever.
-    venue = StubVenue(mid=Decimal(0), position=None)
-    with pytest.raises(CoreVenueError, match="mid"):
+@pytest.mark.parametrize("mark_px", [Decimal(0), Decimal(-1)])
+def test_non_positive_mark_px_raises(mark_px: Decimal) -> None:
+    # A zero mark would collapse every notional under the dust floor and read as
+    # "converged" forever. The venue parser lets a negative one through, so this
+    # guard is all that stops it.
+    venue = StubVenue(mark_px=mark_px, position=None)
+    with pytest.raises(CoreVenueError, match="mark_px"):
         _leg(venue).step_towards(Decimal("0.001"))
 
 
@@ -390,9 +392,9 @@ def test_reads_and_orders_use_the_configured_account_and_coin() -> None:
 def test_a_non_crossing_limit_price_raises() -> None:
     # One tick can be wider than the slippage offset for a low-priced coin: at
     # $2.50 with szDecimals=4 the tick is $0.01 and 1 bps is $0.00025, so the
-    # rounded limit lands back on mid and the IOC would cross nothing, silently,
-    # every tick.
-    venue = StubVenue(mid=Decimal("2.5"), sz_decimals=4, position=None)
+    # rounded limit lands back on the mark and the IOC would cross nothing,
+    # silently, every tick.
+    venue = StubVenue(mark_px=Decimal("2.5"), sz_decimals=4, position=None)
     leg = PerpLeg(venue, _config(coin="TOKEN", perp_slippage_bps=1))
     with pytest.raises(ValueError, match="does not cross"):
         leg.step_towards(Decimal(100))

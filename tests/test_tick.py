@@ -44,14 +44,13 @@ from delta_neutral_alpha.core_venue import (
 from delta_neutral_alpha.logging_config import get_logger
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
 from delta_neutral_alpha.spot_leg import StepReport
-from tests.core_stubs import MASTER_ADDRESS, StubVenue, short_position
+from tests.core_stubs import MARK_PX, MASTER_ADDRESS, StubVenue, short_position
 from tests.test_config import env
 
 _USDC = 10**hyperevm.USDC_DECIMALS
 _UBTC = 10**hyperevm.UBTC_DECIMALS
-# What the stub venue quotes, so the two sides of a test agree on the price.
-MID = Decimal("100000")
-PRICE = Fraction(100_000)
+# The stub venue's mark price, so the two sides of a test agree on the price.
+PRICE = Fraction(MARK_PX)
 
 
 class StubSpotLeg:
@@ -123,7 +122,7 @@ def bot(spot: StubSpotLeg, venue: StubVenue | None = None) -> AlphaBot:
     app = config()
     return AlphaBot(
         spot=spot,
-        perp=PerpLeg(venue or StubVenue(mid=MID), app.perp),
+        perp=PerpLeg(venue or StubVenue(), app.perp),
         config=app,
     )
 
@@ -196,7 +195,7 @@ def test_the_tick_aims_the_spot_leg_at_that_target() -> None:
 def test_the_funded_check_runs_before_anything_is_read_or_sent() -> None:
     """Every tick, not only at startup: it catches the margin account being
     drained mid-run, which would otherwise surface as a rejected order."""
-    venue = StubVenue(mid=MID, account_value=Decimal(0))
+    venue = StubVenue(account_value=Decimal(0))
     spot = StubSpotLeg(idle_usdc=100 * _USDC)
     with pytest.raises(CoreVenueError, match="no funded Core account"):
         bot(spot, venue).tick()
@@ -205,7 +204,7 @@ def test_the_funded_check_runs_before_anything_is_read_or_sent() -> None:
 
 
 def test_the_funded_check_runs_on_every_tick_not_just_the_first() -> None:
-    venue = StubVenue(mid=MID)
+    venue = StubVenue()
     spot = StubSpotLeg(idle_usdc=100 * _USDC)
     strategy = bot(spot, venue)
     strategy.tick()
@@ -220,7 +219,7 @@ def test_the_hedge_is_sized_from_the_realized_spot_position() -> None:
     target comes from a read *after* the swap, not from the step requested."""
     wanted = int(Fraction(50, 100_000) * _UBTC)
     realized = wanted - 137  # the swap undershot by a few satoshis
-    venue = StubVenue(mid=MID)
+    venue = StubVenue()
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=0, position_after=realized)
     report = bot(spot, venue).tick()
     assert report.perp.target_btc == Decimal(realized).scaleb(-hyperevm.UBTC_DECIMALS)
@@ -228,7 +227,7 @@ def test_the_hedge_is_sized_from_the_realized_spot_position() -> None:
 
 
 def test_the_hedge_sells_to_open_the_short() -> None:
-    venue = StubVenue(mid=MID)
+    venue = StubVenue()
     spot = StubSpotLeg(
         idle_usdc=100 * _USDC,
         position=0,
@@ -248,7 +247,7 @@ def test_the_hedge_sells_to_open_the_short() -> None:
 
 def test_a_converged_tick_sends_nothing() -> None:
     held = int(Fraction(50, 100_000) * _UBTC)
-    venue = StubVenue(mid=MID, position=short_position(str(Decimal(held).scaleb(-8))))
+    venue = StubVenue(position=short_position(str(Decimal(held).scaleb(-8))))
     spot = StubSpotLeg(idle_usdc=50 * _USDC, position=held)
     report = bot(spot, venue).tick()
     assert report.spot.direction == "none"
@@ -268,7 +267,7 @@ def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
     log nobody is reading. Here the vault already holds 0.0005 BTC ($50) with
     a flat hedge, which is two full $25 steps of exposure."""
     held = int(Fraction(50, 100_000) * _UBTC)
-    venue = StubVenue(mid=MID)  # flat: no short at all
+    venue = StubVenue()  # flat: no short at all
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = bot(spot, venue).tick()
 
@@ -281,7 +280,7 @@ def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
 
 def test_a_held_back_tick_still_lets_the_hedge_catch_up() -> None:
     held = int(Fraction(50, 100_000) * _UBTC)
-    venue = StubVenue(mid=MID)
+    venue = StubVenue()
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = bot(spot, venue).tick()
     # Holding the spot back is pointless if the perp does not then close it.
@@ -295,7 +294,7 @@ def test_a_decrease_is_never_held_back() -> None:
     guard must not block it -- otherwise an unhedged position can never be
     unwound."""
     held = int(Fraction(50, 100_000) * _UBTC)
-    venue = StubVenue(mid=MID)
+    venue = StubVenue()
     # No idle USDC, so the 50/50 target is half the held position: a decrease.
     spot = StubSpotLeg(idle_usdc=0, position=held)
     report = bot(spot, venue).tick()
@@ -308,7 +307,7 @@ def test_a_hedge_lagging_within_tolerance_does_not_hold_the_spot_back() -> None:
     # that floor is the resting state rather than a failure.
     held = int(Fraction(50, 100_000) * _UBTC)
     short = Decimal("0.00045")  # $45 hedged against $50 held: $5 lag
-    venue = StubVenue(mid=MID, position=short_position(str(short)))
+    venue = StubVenue(position=short_position(str(short)))
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = bot(spot, venue).tick()
     assert report.is_spot_held_back is False
@@ -317,7 +316,7 @@ def test_a_hedge_lagging_within_tolerance_does_not_hold_the_spot_back() -> None:
 
 def test_the_unhedged_delta_is_measured_before_either_leg_moves() -> None:
     held = int(Fraction(50, 100_000) * _UBTC)
-    venue = StubVenue(mid=MID, position=short_position("0.0002"))
+    venue = StubVenue(position=short_position("0.0002"))
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = bot(spot, venue).tick()
     # 0.0005 held - 0.0002 short = 0.0003 BTC at $100k = $30.
@@ -505,7 +504,7 @@ def test_a_spot_swap_shows_its_notional_and_transaction() -> None:
 
 def test_an_uncertain_perp_error_does_not_kill_the_tick() -> None:
     # The whole reason the leg reports instead of raising.
-    venue = StubVenue(mid=MID, order_raises=CoreVenueUncertainError("gateway 502"))
+    venue = StubVenue(order_raises=CoreVenueUncertainError("gateway 502"))
     spot = StubSpotLeg(
         idle_usdc=100 * _USDC,
         position=0,
@@ -528,7 +527,7 @@ def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
     # Just under the cap, and far above the dust floors: the case that used to
     # sail through.
     held = int(Fraction(4950, 100_000) * _UBTC)
-    venue = StubVenue(mid=MID)  # flat hedge, so the whole $4,950 is unhedged
+    venue = StubVenue()  # flat hedge, so the whole $4,950 is unhedged
     spot = StubSpotLeg(idle_usdc=100_000 * _USDC, position=held)
     report = AlphaBot(spot=spot, perp=PerpLeg(venue, app.perp), config=app).tick()
 
@@ -558,7 +557,7 @@ def test_an_over_hedged_position_does_not_hold_the_spot_leg_back() -> None:
     increase would block the one trade that fixes it. Comparing magnitudes
     rather than the signed difference gets this backwards."""
     held = int(Fraction(20, 100_000) * _UBTC)  # $20 of spot
-    venue = StubVenue(mid=MID, position=short_position("0.0005"))  # $50 short
+    venue = StubVenue(position=short_position("0.0005"))  # $50 short
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = bot(spot, venue).tick()
 
@@ -588,17 +587,17 @@ def started(venue: StubVenue) -> EventDict:
 
 
 def test_start_logs_the_leverage_of_the_short() -> None:
-    venue = StubVenue(mid=MID, position=short_position("0.0005", leverage=20))
+    venue = StubVenue(position=short_position("0.0005", leverage=20))
     entry = started(venue)
     assert (entry["event"], entry["leverage"]) == ("bot started", 20)
 
 
 def test_start_logs_no_leverage_while_flat() -> None:
-    assert started(StubVenue(mid=MID, position=None))["leverage"] is None
+    assert started(StubVenue(position=None))["leverage"] is None
 
 
 def test_start_logs_the_short() -> None:
-    venue = StubVenue(mid=MID, position=short_position("0.0005"))
+    venue = StubVenue(position=short_position("0.0005"))
     assert started(venue)["short_btc"] == "0.00050000"
 
 
@@ -614,13 +613,13 @@ def test_start_refuses_a_hedge_the_leg_will_not_trade(
     position: VenuePerpPosition, match: str
 ) -> None:
     with capture_logs() as logs, pytest.raises(CoreVenueError, match=match):
-        bot(StubSpotLeg(), StubVenue(mid=MID, position=position)).start()
+        bot(StubSpotLeg(), StubVenue(position=position)).start()
     assert logs == []
 
 
 def test_an_isolated_short_stops_the_tick_before_the_spot_leg_trades() -> None:
     spot = StubSpotLeg(idle_usdc=100 * _USDC)
-    venue = StubVenue(mid=MID, position=short_position("0.0005", is_cross=False))
+    venue = StubVenue(position=short_position("0.0005", is_cross=False))
     with pytest.raises(CoreVenueError, match="isolated margin"):
         bot(spot, venue).tick()
     assert "step_towards" not in spot.calls
@@ -628,7 +627,7 @@ def test_an_isolated_short_stops_the_tick_before_the_spot_leg_trades() -> None:
 
 
 def test_start_refuses_an_unfunded_account() -> None:
-    venue = StubVenue(mid=MID, account_value=Decimal(0))
+    venue = StubVenue(account_value=Decimal(0))
     with capture_logs() as logs, pytest.raises(CoreVenueError, match="no funded"):
         bot(StubSpotLeg(), venue).start()
     assert logs == []

@@ -38,7 +38,7 @@ class FakeInfo:
     def __init__(
         self,
         state: Any = None,
-        mids: Any = None,
+        asset_ctxs: Any = None,
         sz_decimals: int = BTC_SZ_DECIMALS,
         raises: Exception | None = None,
         funding_pages: list[Any] | None = None,
@@ -46,7 +46,11 @@ class FakeInfo:
         self._state = (
             {"marginSummary": {"accountValue": "1000.5"}} if state is None else state
         )
-        self._mids = {"BTC": "97123.5"} if mids is None else mids
+        self._asset_ctxs = (
+            [{"universe": [{"name": "BTC"}]}, [{"markPx": "97123.5"}]]
+            if asset_ctxs is None
+            else asset_ctxs
+        )
         self.asset_to_sz_decimals = {0: sz_decimals}
         self.user_state_calls: list[str] = []
         # raised by every read, the way a blip on the info endpoint behaves
@@ -75,10 +79,10 @@ class FakeInfo:
             raise page
         return page
 
-    def all_mids(self, dex: str = "") -> Any:
+    def meta_and_asset_ctxs(self) -> Any:
         if self._raises is not None:
             raise self._raises
-        return self._mids
+        return self._asset_ctxs
 
     def name_to_asset(self, name: str) -> int:
         if name != "BTC":
@@ -136,7 +140,7 @@ class FakeExchange:
 def _venue(
     responses: list[Any] | None = None,
     state: Any = None,
-    mids: Any = None,
+    asset_ctxs: Any = None,
     sz_decimals: int = BTC_SZ_DECIMALS,
     account_address: str | None = MASTER_ADDRESS,
     read_raises: Exception | None = None,
@@ -144,7 +148,7 @@ def _venue(
 ) -> tuple[CoreVenueHL, FakeInfo, FakeExchange]:
     info = FakeInfo(
         state=state,
-        mids=mids,
+        asset_ctxs=asset_ctxs,
         sz_decimals=sz_decimals,
         raises=read_raises,
         funding_pages=funding_pages,
@@ -363,18 +367,57 @@ def test_venue_position_ignores_other_coins() -> None:
     assert venue.venue_position("0xmaster", "BTC") is None
 
 
-def test_mid_and_sz_decimals() -> None:
+def test_mark_px_and_sz_decimals() -> None:
     venue, _, _ = _venue()
-    assert venue.mid("BTC") == Decimal("97123.5")
+    assert venue.mark_px("BTC") == Decimal("97123.5")
     assert venue.sz_decimals("BTC") == BTC_SZ_DECIMALS
+
+
+def test_mark_px_finds_the_coin_by_name_in_the_universe() -> None:
+    # BTC sits at index 1, so a read that ignored the name would price it off
+    # ETH.
+    venue, _, _ = _venue(
+        asset_ctxs=[
+            {"universe": [{"name": "ETH"}, {"name": "BTC"}]},
+            [{"markPx": "3500.1"}, {"markPx": "97123.5"}],
+        ]
+    )
+    assert venue.mark_px("BTC") == Decimal("97123.5")
 
 
 def test_unknown_coin_raises() -> None:
     venue, _, _ = _venue()
-    with pytest.raises(CoreVenueError):
-        venue.mid("DOGE")
+    with pytest.raises(CoreVenueError, match="no mark price"):
+        venue.mark_px("DOGE")
     with pytest.raises(CoreVenueError):
         venue.sz_decimals("DOGE")
+
+
+@pytest.mark.parametrize(
+    "asset_ctxs",
+    [
+        {"universe": [{"name": "BTC"}]},  # not the [meta, ctxs] pair
+        [{"universe": [{"name": "BTC"}]}],  # ctxs missing
+        [{}, [{"markPx": "97123.5"}]],  # no universe
+        [{"universe": [{"name": "BTC"}]}, []],  # ctxs shorter than the universe
+        [{"universe": [{"name": "BTC"}]}, [{"midPx": "97123.5"}]],  # no markPx
+    ],
+)
+def test_malformed_asset_ctxs_raise(asset_ctxs: Any) -> None:
+    venue, _, _ = _venue(asset_ctxs=asset_ctxs)
+    with pytest.raises(CoreVenueError, match="malformed"):
+        venue.mark_px("BTC")
+
+
+# None because the SDK types markPx as optional; NaN and Infinity because
+# Decimal parses them without complaint.
+@pytest.mark.parametrize("raw", [None, "", "NaN", "Infinity"])
+def test_a_mark_px_that_is_not_a_price_raises(raw: Any) -> None:
+    venue, _, _ = _venue(
+        asset_ctxs=[{"universe": [{"name": "BTC"}]}, [{"markPx": raw}]]
+    )
+    with pytest.raises(CoreVenueError, match="markPx"):
+        venue.mark_px("BTC")
 
 
 def test_order_sends_ioc_and_returns_the_fill() -> None:
@@ -581,7 +624,7 @@ def test_a_read_5xx_is_not_uncertain() -> None:
     # a failed one is simply a read we do not have -- ask again next tick.
     venue, _, _ = _venue(read_raises=ServerError(503, "unavailable"))
     with pytest.raises(CoreVenueError) as caught:
-        venue.mid("BTC")
+        venue.mark_px("BTC")
     assert not isinstance(caught.value, CoreVenueUncertainError)
 
 

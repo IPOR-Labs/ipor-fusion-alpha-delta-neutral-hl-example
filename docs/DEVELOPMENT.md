@@ -142,7 +142,7 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   `HL_MAINNET_AGENT_KEY` and `HL_MAINNET_MASTER_ADDRESS` are set (optionally
   `HL_MAINNET_AGENT_ADDRESS`). Use a burner master account: the test refuses
   a funded one or one holding a position. Its order cannot fill (a bid 10%
-  under mid), so it costs nothing.
+  under the mark price), so it costs nothing.
 
 ## Configuration parsing
 
@@ -261,10 +261,15 @@ When changing how the bot hedges.
   The margin mode shows only on an open position: on a flat account set to
   isolated, the first order opens an isolated short, and the check stops
   the next tick.
-- Orders: immediate-or-cancel, limit price = mid shifted by
-  `PerpLegConfig.perp_slippage_bps` (sell below mid to grow the short, buy
-  above it to shrink it; buys are `reduce_only`). Price and size are
+- Orders: immediate-or-cancel, limit price = mark price shifted by
+  `PerpLegConfig.perp_slippage_bps` (sell below the mark to grow the short,
+  buy above it to shrink it; buys are `reduce_only`). Price and size are
   rounded onto the exchange grid.
+- The mark price is Hyper Core's own price for the perp, derived from its
+  oracle price and the order books. It is what Core values a position, its
+  margin and its liquidation at. It is not the order-book mid and can sit
+  off it; `perp_slippage_bps` has to cover that distance plus half the
+  spread, or the IOC crosses nothing.
 - Limits on one step, reported in `PerpStepReport.clamped_by`:
   - `max_step_usd`: positive and finite, or None for the whole gap;
   - no order below `PerpLegConfig.min_trade_usd` (dust). Hyper Core
@@ -296,7 +301,7 @@ perp leg asks of it.
   on HyperEVM. It has no contracts: every action is signed JSON posted to
   the exchange API.
 - Callers use only the `CoreVenue` protocol: reads (`account_value`,
-  `venue_position`, `mid`, `sz_decimals`, `funding_since`) and writes
+  `venue_position`, `mark_px`, `sz_decimals`, `funding_since`) and writes
   (`order`). A test stub (`tests/core_stubs.py`) or the real exchange can
   stand behind it.
 - Money is `Decimal` at this boundary, never `float`.

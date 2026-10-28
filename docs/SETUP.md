@@ -71,7 +71,7 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 | `HL_MASTER_ADDRESS` | the Hyper Core account holding the margin and the short | yes |
 | `SCHEDULE_INTERVAL_SECONDS` | seconds between ticks, at least 1 | no (default 60) |
 | `MAX_STEP_USD` | largest USD notional either leg moves in one tick; also sizes the vault's per-order cap (see [The Hyper Core market](#the-hyper-core-market)) | no (default 25) |
-| `PERP_SLIPPAGE_BPS` | limit price distance from mid of the perp's orders, 1-9999 bps | no (default 50) |
+| `PERP_SLIPPAGE_BPS` | limit price distance from the mark price of the perp's orders, 1-9999 bps | no (default 50) |
 | `LOG_FORMAT` | `json` (one object per line) or `console` (for a person) | no (default: `console` when stderr is a terminal, else `json`) |
 | `LOG_LEVEL` | `debug`, `info`, `warning`, `error` or `critical` | no (default `info`) |
 | `SERVICE_NAME` | tag on every log line | no (default `ipor-fusion-alpha-delta-neutral`) |
