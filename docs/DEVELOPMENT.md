@@ -325,7 +325,8 @@ hedge lives on; agent wallets. When changing what the perp leg asks of it.
   reports "account does not exist", not a signing error.
 - Order grid: the exchange rejects a price or size off its grid, and the SDK
   does not round. `CoreVenue.order` raises `ValueError` on an off-grid value
-  before sending, so it never reaches the exchange. Round with
+  before sending, so it never reaches the exchange (both venues check with
+  `hl_precision.require_on_grid`). Round with
   `hl_precision.normalize_sz` / `normalize_px` first:
   - size: floored to `sz_decimals` places (per coin, from the exchange);
   - price: at most 5 significant figures and at most
@@ -343,9 +344,8 @@ hedge lives on; agent wallets. When changing what the perp leg asks of it.
 - `CoreVenueHL` (`core_venue_hl.py`): the implementation, over the official
   `hyperliquid-python-sdk`. Build it with `CoreVenueHL.from_account(config,
   wallet, account_address)`.
-- `CoreVenueVault` (`core_venue_vault.py`): the reads of a Plasma Vault's own
-  Core account, from HyperEVM. It has no `order`, so it does not satisfy
-  `CoreVenue` and the bot does not build it.
+- `CoreVenueVault` (`core_venue_vault.py`): a `CoreVenue` for a Plasma
+  Vault's own Core account, from HyperEVM. The bot does not build it.
   - Build it with `CoreVenueVault.from_vault(ctx, vault, coins)`; HyperEVM
     mainnet only.
   - Core state comes from the read precompiles (the SDK's `HyperCoreReader`);
@@ -361,6 +361,20 @@ hedge lives on; agent wallets. When changing what the perp leg asks of it.
   - Only native perps: a coin on a HIP-3 dex is refused at construction.
   - `margin_used` is the account's, across all its venue positions, also for
     an isolated one; `liquidation_px` is `None` (no precompile reports it).
+  - `order` is the vault's `execute` with one `HyperCoreOrderFuse.enter`
+    action (IOC), signed by `ctx`'s signer, which needs the vault's alpha
+    role. It returns `SentOrder` with the transaction hash and gas once the
+    transaction is mined. The receipt only means CoreWriter queued the
+    order: Core runs it in a later L1 block, and only the next read of the
+    venue position shows the fill.
+  - A revert is a refusal (`CoreVenueError`): nothing was queued. Most come
+    from the gas estimate, so nothing is sent at all. Examples: the account
+    not activated on Core, an order over the `PerpMarket` per-order cap, a
+    second order in one L1 block. Any other failure while sending (no
+    receipt, transport, an unparsable RPC answer) raises
+    `CoreVenueUncertainError`. So does a context with a signer address but
+    no private key: the send refuses it, but in a way that cannot be told
+    apart from failures after the broadcast. Build `ctx` with the key.
 - Two accounts on Hyper Core:
   - the master account holds the funds and the position; reads take its
     address;

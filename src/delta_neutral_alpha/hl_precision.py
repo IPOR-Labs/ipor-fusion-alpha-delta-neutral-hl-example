@@ -124,3 +124,25 @@ def normalize_px(price: Number, sz_decimals: int, is_spot: bool = False) -> Deci
         # it. Unreachable at BTC prices, latent for a low-priced asset.
         raise ValueError(f"price {price} rounds below the tick grid to {result}")
     return result
+
+
+def require_on_grid(
+    coin: str, size: Decimal, limit_px: Decimal, sz_decimals: int
+) -> None:
+    """Raise `ValueError` unless a perp order's `size` and `limit_px` are
+    already on the venue grid, i.e. `normalize_sz` / `normalize_px` leave them
+    unchanged. A venue calls this before it sends an order, so an off-grid
+    value is refused, never floored into an order the caller did not ask
+    for."""
+    rounded_size = normalize_sz(size, sz_decimals)
+    rounded_px = normalize_px(limit_px, sz_decimals)
+    if rounded_size != size:
+        raise ValueError(
+            f"size {size} is off the lot grid for {coin} "
+            f"(szDecimals={sz_decimals}); normalize_sz gives {rounded_size}"
+        )
+    if rounded_px != limit_px:
+        raise ValueError(
+            f"limit_px {limit_px} is off the tick grid for {coin} "
+            f"(szDecimals={sz_decimals}); normalize_px gives {rounded_px}"
+        )

@@ -18,7 +18,7 @@ from delta_neutral_alpha.core_venue import (
     VenuePerpPosition,
     require_positive,
 )
-from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
+from delta_neutral_alpha.hl_precision import require_on_grid
 
 BTC_SZ_DECIMALS = 5
 # The mark price the stub venue quotes unless a test passes its own.
@@ -156,16 +156,7 @@ class StubVenue:
         cloid: int,
     ) -> SentOrder:
         require_positive("order size", size)
-        if normalize_sz(size, self._sz_decimals) != size:
-            raise ValueError(
-                f"order size {size} is off the lot grid "
-                f"(szDecimals={self._sz_decimals})"
-            )
-        if normalize_px(limit_px, self._sz_decimals) != limit_px:
-            raise ValueError(
-                f"limit price {limit_px} is off the price grid "
-                f"(szDecimals={self._sz_decimals})"
-            )
+        require_on_grid(coin, size, limit_px, self._sz_decimals)
         sent = SentOrder(cloid=cloid, tx_hash=STUB_TX_HASH, gas_used=STUB_GAS_USED)
         self.orders.append(
             OrderCall(

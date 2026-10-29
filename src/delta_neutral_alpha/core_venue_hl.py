@@ -46,7 +46,7 @@ from delta_neutral_alpha.core_venue import (
 # The module, so that `CoreVenueHL.funding_since` does not read as recursion.
 from delta_neutral_alpha import hl_info
 from delta_neutral_alpha.hl_info import read_venue, venue_decimal
-from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
+from delta_neutral_alpha.hl_precision import require_on_grid
 
 
 # The venue's wording for an IOC that found nothing to cross. Benign and
@@ -386,18 +386,7 @@ class CoreVenueHL:
         rounds because it is the one that must then reconcile the residual."""
         require_positive("order size", size)
         sz_decimals = self.sz_decimals(coin)
-        rounded_size = normalize_sz(size, sz_decimals)
-        rounded_px = normalize_px(limit_px, sz_decimals)
-        if rounded_size != size:
-            raise ValueError(
-                f"size {size} is off the lot grid for {coin} "
-                f"(szDecimals={sz_decimals}); normalize_sz gives {rounded_size}"
-            )
-        if rounded_px != limit_px:
-            raise ValueError(
-                f"limit_px {limit_px} is off the tick grid for {coin} "
-                f"(szDecimals={sz_decimals}); normalize_px gives {rounded_px}"
-            )
+        require_on_grid(coin, size, limit_px, sz_decimals)
         # Built first, so an invalid cloid raises before anything is sent.
         sent = SentOrder(cloid=cloid, tx_hash=None, gas_used=None)
         result = self._write(
@@ -407,8 +396,8 @@ class CoreVenueHL:
             lambda: self._exchange.order(
                 coin,
                 is_buy,
-                float(rounded_size),
-                float(rounded_px),
+                float(size),
+                float(limit_px),
                 _IOC,
                 reduce_only=reduce_only,
                 cloid=Cloid.from_int(cloid),

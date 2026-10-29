@@ -1,32 +1,56 @@
-"""The read half of `CoreVenue`, for a Plasma Vault's own Hyper Core account.
+"""`CoreVenue` for a Plasma Vault's own Hyper Core account.
 
 Core state comes from the read precompiles on HyperEVM, through the SDK's
 `HyperCoreReader`; the funding ledger, which no precompile carries, from the
-info API (`hl_info`). Reads only: the class has no `order`, so it does not
-satisfy `CoreVenue`.
+info API (`hl_info`). Orders are the vault's `execute` with the market-55
+order fuse (`HyperCoreOrderFuse`), sent by the context's signer.
 
 Every failure of a read raises `CoreVenueError`, as in `core_venue_hl.py`, and
 so does a venue value that does not parse (a zero mark price, a coin Core
-names differently from the info API). An argument error (a malformed address)
-raises `ValueError`, as there.
+names differently from the info API). An order the vault or its fuse refuses
+raises `CoreVenueError` too; one whose outcome is unknown (no receipt, a
+transport failure) raises `CoreVenueUncertainError`. An argument error (a
+malformed address, an off-grid order, a context with no signer) raises
+`ValueError`, as there.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import TypeVar
 
 from eth_typing import ChecksumAddress
 from hyperliquid.info import Info
-from ipor_fusion import Call, Multicall3, Web3Context, parse_checksum_address
-from ipor_fusion.fuses.hypercore import NATIVE_PERP_DEX, perp_dex_of
-from ipor_fusion.hypercore import HyperCoreAsset, HyperCoreReader, precompile_index_of
+from ipor_fusion import (
+    Call,
+    Multicall3,
+    PlasmaVault,
+    PlasmaVaultAddress,
+    TransactionError,
+    Web3Context,
+    parse_checksum_address,
+)
+from ipor_fusion.fuses.hypercore import (
+    NATIVE_PERP_DEX,
+    HyperCoreOrderFuse,
+    TimeInForce,
+    perp_dex_of,
+)
+from ipor_fusion.hypercore import (
+    HyperCoreAsset,
+    HyperCoreClientOrderId,
+    HyperCoreReader,
+    precompile_index_of,
+)
+from web3.exceptions import ContractLogicError
 
 from delta_neutral_alpha import hl_info, hyperevm
 from delta_neutral_alpha.core_scales import (
     entry_px_from_raw,
+    order_px_int,
+    order_sz_int,
     perp_px_from_raw,
     szi_from_raw,
     usd_from_raw,
@@ -34,10 +58,18 @@ from delta_neutral_alpha.core_scales import (
 from delta_neutral_alpha.core_venue import (
     MAINNET_API_URL,
     CoreVenueError,
+    CoreVenueUncertainError,
     FundingEntry,
+    SentOrder,
     VenuePerpPosition,
+    cloid_hex,
+    require_positive,
 )
-from delta_neutral_alpha.hl_precision import PERP_MAX_DECIMALS, check_sz_decimals
+from delta_neutral_alpha.hl_precision import (
+    PERP_MAX_DECIMALS,
+    check_sz_decimals,
+    require_on_grid,
+)
 
 _T = TypeVar("_T")
 
@@ -46,9 +78,10 @@ _READER = HyperCoreReader()
 
 @dataclass(frozen=True)
 class _Market:
-    """What the precompiles need to read one perp, resolved once."""
+    """One perp's market data, resolved once."""
 
-    read_index: int
+    asset: HyperCoreAsset  # the CoreWriter asset, for orders
+    read_index: int  # the precompiles' index, for reads
     sz_decimals: int
 
 
@@ -63,11 +96,12 @@ def _decoded(call: Call[_T], result: tuple[bool, bytes], what: str) -> _T:
 
 
 class CoreVenueVault:
-    """The read half of `CoreVenue`, for the Core account a Plasma Vault holds
-    through its market-55 fuses; the account is the vault's own address.
+    """`CoreVenue` for the Core account a Plasma Vault holds through its
+    market-55 fuses; the account is the vault's own address.
 
     Reads take an `address` like every `CoreVenue`, so any Core account can be
-    read; the bot reads the vault's."""
+    read; the bot reads the vault's. Orders need `ctx` to sign as an account
+    allowed to call the vault's `execute` (the alpha bot signer)."""
 
     def __init__(
         self,
@@ -83,6 +117,8 @@ class CoreVenueVault:
         Network-bound: one precompile read per coin."""
         self._ctx = ctx
         self._vault = parse_checksum_address(vault)
+        self._plasma_vault = PlasmaVault(PlasmaVaultAddress(self._vault))
+        self._order_fuse = HyperCoreOrderFuse(hyperevm.HYPERCORE_ORDER_FUSE)
         self._info = info
         self._markets = {coin: self._resolve(coin) for coin in coins}
 
@@ -138,7 +174,9 @@ class CoreVenueVault:
             check_sz_decimals(asset_info.sz_decimals, PERP_MAX_DECIMALS)
         except ValueError as exc:
             raise CoreVenueError(f"{what}: {exc}") from exc
-        return _Market(read_index=read_index, sz_decimals=asset_info.sz_decimals)
+        return _Market(
+            asset=asset, read_index=read_index, sz_decimals=asset_info.sz_decimals
+        )
 
     def _market(self, coin: str) -> _Market:
         try:
@@ -233,3 +271,60 @@ class CoreVenueVault:
         """Every funding payment to `address` from `since_ms` on, in time order
         (`hl_info.funding_since`)."""
         return hl_info.funding_since(self._info, address, since_ms)
+
+    # writes
+
+    def order(
+        self,
+        coin: str,
+        is_buy: bool,
+        size: Decimal,
+        limit_px: Decimal,
+        reduce_only: bool = False,
+        *,
+        cloid: int,
+    ) -> SentOrder:
+        """Send one IOC order carrying `cloid` as the vault's `execute`, and
+        return once the transaction is mined.
+
+        The receipt says only that CoreWriter queued the order: Core runs it in
+        a later L1 block. A revert is a refusal (`CoreVenueError`), whether the
+        gas estimate or the mined transaction hit it; anything else raised
+        while sending leaves the outcome unknown (`CoreVenueUncertainError`).
+        That includes a `ValueError`: web3 raises one for an unparsable RPC
+        answer, also after the broadcast, so a context with a signer address
+        but no key reads as uncertain too (the SDK cannot tell callers whether
+        a context holds a key).
+
+        `size` and `limit_px` must already be on the venue grid
+        (`hl_precision.require_on_grid`)."""
+        if self._ctx.signer is None:
+            raise ValueError("an order needs a signing context; ctx has no signer")
+        require_positive("order size", size)
+        market = self._market(coin)
+        require_on_grid(coin, size, limit_px, market.sz_decimals)
+        # Built first, so an invalid cloid raises before anything is sent.
+        sent = SentOrder(cloid=cloid, tx_hash=None, gas_used=None)
+        action = self._order_fuse.enter(
+            asset=market.asset,
+            is_buy=is_buy,
+            limit_px=order_px_int(limit_px),
+            sz=order_sz_int(size),
+            tif=TimeInForce.IOC,
+            cloid=HyperCoreClientOrderId(cloid),
+            reduce_only=reduce_only,
+        )
+        what = f"{coin} order {cloid_hex(cloid)}"
+        try:
+            receipt = self._plasma_vault.execute([action]).send(self._ctx)
+        except ContractLogicError as exc:
+            raise CoreVenueError(f"{what} reverts, not sent: {exc!r}") from exc
+        except TransactionError as exc:
+            raise CoreVenueError(f"{what} reverted on chain: {exc!r}") from exc
+        except Exception as exc:
+            raise CoreVenueUncertainError(f"{what}: outcome unknown: {exc!r}") from exc
+        return replace(
+            sent,
+            tx_hash=receipt["transactionHash"].to_0x_hex(),
+            gas_used=receipt["gasUsed"],
+        )

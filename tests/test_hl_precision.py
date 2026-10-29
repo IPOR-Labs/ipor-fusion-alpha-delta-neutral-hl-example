@@ -7,7 +7,12 @@ from decimal import Decimal
 
 import pytest
 
-from delta_neutral_alpha.hl_precision import lot_step, normalize_px, normalize_sz
+from delta_neutral_alpha.hl_precision import (
+    lot_step,
+    normalize_px,
+    normalize_sz,
+    require_on_grid,
+)
 
 # BTC's real metadata value, the asset we actually trade.
 BTC_SZ_DECIMALS = 5
@@ -188,3 +193,27 @@ def test_normalize_px_spot_allows_more_decimals() -> None:
     # up to 8 decimals where a perp caps at 6.
     assert normalize_px(D("0.00012345"), 0, is_spot=True) == D("0.00012345")
     assert normalize_px(D("0.00012345"), 0, is_spot=False) == D("0.000123")
+
+
+# --- the grid check a venue runs before it sends an order --------------------
+
+
+def test_require_on_grid_accepts_values_on_the_grid() -> None:
+    # Trailing zeros are on the grid: the comparison is by value.
+    require_on_grid("BTC", D("0.00030"), D("97123"), BTC_SZ_DECIMALS)
+
+
+@pytest.mark.parametrize(
+    "size, limit_px, match",
+    [
+        ("0.000301", "97123", "size 0.000301 is off the lot grid for BTC"),
+        ("0.0003", "97123.4", "limit_px 97123.4 is off the tick grid for BTC"),
+        # Both off: the size is named.
+        ("0.000301", "97123.4", "size 0.000301 is off the lot grid for BTC"),
+    ],
+)
+def test_require_on_grid_refuses_an_off_grid_value(
+    size: str, limit_px: str, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        require_on_grid("BTC", D(size), D(limit_px), BTC_SZ_DECIMALS)

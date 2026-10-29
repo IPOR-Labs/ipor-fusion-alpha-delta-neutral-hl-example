@@ -1,43 +1,62 @@
-"""`CoreVenueVault`'s reads against the Hyper Core precompile stubs.
+"""`CoreVenueVault` against the Hyper Core precompile stubs.
 
 The fork has no Core: every precompile is an empty account there, and a read of
 one returns no data. Each test installs the stubs it reads, and asserts the
 decoded value equals what the stub returned, so the fork's empty answer can
 never pass for a value. A stub answers every input alike (`core_precompiles`),
 so which market and account are read is checked on the calldata instead.
+
+Orders go through the sandbox vault and the real order fuse. CoreWriter is
+real code on the fork, so a sent order is checked on the action it logs.
 """
 
+import json
+from collections.abc import Callable
 from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from ipor_fusion import Call, Decimals, Multicall3, Web3Context
+from eth_abi.abi import decode, encode
+from eth_typing import ChecksumAddress
+from ipor_fusion import Call, Decimals, Multicall3, TransactionError, Web3Context
+from ipor_fusion.fuses.hypercore import HyperCoreOrderFuse, TimeInForce
 from ipor_fusion.hypercore import (
     HyperCoreAccountMarginSummary,
+    HyperCoreAsset,
+    HyperCoreClientOrderId,
     HyperCorePerpAssetInfo,
     HyperCorePosition,
     HyperCoreReader,
     MarginTableId,
 )
 from web3 import Web3
+from web3.exceptions import TimeExhausted
+from web3.types import TxReceipt
 
 from delta_neutral_alpha import core_venue_vault, hl_info, hyperevm
 from delta_neutral_alpha.core_venue import (
     MAINNET_API_URL,
+    CoreVenue,
     CoreVenueError,
+    CoreVenueUncertainError,
     VenuePerpPosition,
 )
 from delta_neutral_alpha.core_venue_vault import CoreVenueVault
+from delta_neutral_alpha.vault_admin import mined_nonce
 from tests import core_precompiles
 from tests.anvil import AnvilForkContainer
+from tests.conftest import Sandbox, assert_fits_small_block
+from tests.constants import TEST_WALLET
 from tests.core_stubs import (
     BTC_SZ_DECIMALS,
+    STUB_CLOID,
     FakeFundingInfo,
     funding_entry,
     funding_record,
 )
+from tests.test_sandbox import install_core_account
 
 VAULT = Web3.to_checksum_address("0x" + "5a" * 20)
 # Another account, for the reads that take an address.
@@ -82,10 +101,14 @@ class FakeInfo(FakeFundingInfo):
 
 
 def _venue(
-    ctx: Web3Context, info: FakeInfo | None = None, coins: tuple[str, ...] = ("BTC",)
+    ctx: Web3Context,
+    info: FakeInfo | None = None,
+    coins: tuple[str, ...] = ("BTC",),
+    *,
+    vault: ChecksumAddress = VAULT,
 ) -> CoreVenueVault:
     # The fake stands in for `Info` structurally.
-    return CoreVenueVault(ctx, VAULT, info or FakeInfo(), coins)  # pyright: ignore[reportArgumentType]
+    return CoreVenueVault(ctx, vault, info or FakeInfo(), coins)  # pyright: ignore[reportArgumentType]
 
 
 @pytest.fixture
@@ -442,3 +465,281 @@ def test_funding_since_reads_the_ledger(
     entries = _venue(alpha_ctx, info).funding_since(VAULT, 500)
     assert entries == [funding_entry(1_000, "0.000091", funding_rate="0.0000103496")]
     assert info.calls == [(VAULT, 500), (VAULT, 1_000)]
+
+
+# orders
+
+CORE_WRITER = Web3.to_checksum_address("0x" + "33" * 20)
+RAW_ACTION_TOPIC = Web3.keccak(text="RawAction(address,bytes)")
+# CoreWriter's action header: encoding version 1, then the 3-byte action id.
+LIMIT_ORDER_HEADER = bytes([1, 0, 0, 1])
+IOC = 3
+CLOID = STUB_CLOID
+# 0.0003 BTC at ~$100 000: about $30, under the sandbox's per-order cap.
+SIZE = Decimal("0.0003")
+SIZE_INT = 30_000  # SIZE at 1e8
+SELL_PX = Decimal("99000")
+SELL_PX_INT = 9_900_000_000_000  # SELL_PX at 1e8
+BUY_PX = Decimal("101000")
+
+
+@pytest.fixture
+def trading_stubs(btc_stubs: AnvilForkContainer) -> AnvilForkContainer:
+    """Core as it answers for an activated vault account short BTC that may
+    trade: the order fuse asks `0x810`, and the market-55 refresh after
+    `execute` reads the account and the venue position."""
+    install_core_account(btc_stubs)
+    core_precompiles.install_withdrawable(btc_stubs, 0)
+    core_precompiles.install_l1_block_number(btc_stubs, 1_000)
+    return btc_stubs
+
+
+@pytest.fixture
+def sandbox_venue(
+    alpha_ctx: Web3Context, funded_sandbox: Sandbox, trading_stubs: AnvilForkContainer
+) -> CoreVenueVault:
+    """The venue of the sandbox vault, signing as the test wallet."""
+    return _venue(alpha_ctx, vault=funded_sandbox.instance.plasma_vault)
+
+
+@pytest.fixture
+def failing_send(monkeypatch: pytest.MonkeyPatch) -> Callable[[Exception], list[bytes]]:
+    """Make every `Call.send` from here on raise the given exception instead
+    of sending; returns the calldata of each attempt, in order."""
+
+    def install(failure: Exception) -> list[bytes]:
+        attempts: list[bytes] = []
+
+        def fail(self: Call[Any], ctx: Web3Context) -> TxReceipt:
+            attempts.append(self.data)
+            raise failure
+
+        monkeypatch.setattr(Call, "send", fail)
+        return attempts
+
+    return install
+
+
+def _raw_actions(ctx: Web3Context, tx_hash: str) -> list[tuple[str, bytes]]:
+    """(user, action) of every CoreWriter `RawAction` the transaction logged."""
+    receipt = ctx.web3.eth.get_transaction_receipt(tx_hash)  # pyright: ignore[reportArgumentType]
+    return [
+        (
+            Web3.to_checksum_address(log["topics"][1][-20:]),
+            decode(["bytes"], log["data"])[0],
+        )
+        for log in receipt["logs"]
+        if log["address"] == CORE_WRITER and log["topics"][0] == RAW_ACTION_TOPIC
+    ]
+
+
+def _nonce(ctx: Web3Context) -> int:
+    return mined_nonce(ctx, TEST_WALLET)
+
+
+def _limit_order(
+    asset: int, is_buy: bool, limit_px: int, sz: int, reduce_only: bool, cloid: int
+) -> bytes:
+    """A CoreWriter limit-order action, spelled out independently of the SDK
+    so it checks the fuse's encoding; `limit_px` and `sz` are 1e8 integers."""
+    return LIMIT_ORDER_HEADER + encode(
+        ["uint32", "bool", "uint64", "uint64", "bool", "uint8", "uint128"],
+        [asset, is_buy, limit_px, sz, reduce_only, IOC, cloid],
+    )
+
+
+def test_conforms_to_core_venue(sandbox_venue: CoreVenueVault):
+    assert isinstance(sandbox_venue, CoreVenue)
+
+
+@pytest.mark.parametrize(
+    ("is_buy", "limit_px", "reduce_only", "limit_px_int"),
+    [
+        (False, SELL_PX, False, SELL_PX_INT),
+        (True, BUY_PX, True, 10_100_000_000_000),
+    ],
+    ids=["sell", "reduce-only buy"],
+)
+def test_order_queues_one_ioc_limit_order(
+    alpha_ctx: Web3Context,
+    sandbox_venue: CoreVenueVault,
+    is_buy: bool,
+    limit_px: Decimal,
+    reduce_only: bool,
+    limit_px_int: int,
+):
+    sent = sandbox_venue.order("BTC", is_buy, SIZE, limit_px, reduce_only, cloid=CLOID)
+    assert sent.cloid == CLOID
+    assert sent.tx_hash is not None
+    assert sent.gas_used is not None and sent.gas_used > 0
+    assert_fits_small_block(sent.gas_used)
+    expected = _limit_order(0, is_buy, limit_px_int, SIZE_INT, reduce_only, CLOID)
+    assert _raw_actions(alpha_ctx, sent.tx_hash) == [
+        (sandbox_venue.account_address, expected)
+    ]
+
+
+def test_order_names_the_resolved_asset(
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    trading_stubs: AnvilForkContainer,
+    failing_send: Callable[[Exception], list[bytes]],
+):
+    # The sandbox grants asset 0 only, so another asset is checked on the
+    # calldata, not sent: an asset other than 0 tells a hardcoded one from the
+    # resolved one.
+    venue = _venue(
+        alpha_ctx,
+        FakeInfo(assets={"BTC": 3}),
+        vault=funded_sandbox.instance.plasma_vault,
+    )
+    attempts = failing_send(OSError("not sent"))
+    with pytest.raises(CoreVenueUncertainError):
+        venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
+    fuse_call = HyperCoreOrderFuse(hyperevm.HYPERCORE_ORDER_FUSE).enter(
+        asset=HyperCoreAsset(3),
+        is_buy=False,
+        limit_px=SELL_PX_INT,
+        sz=SIZE_INT,
+        tif=TimeInForce.IOC,
+        cloid=HyperCoreClientOrderId(CLOID),
+    )
+    assert attempts == [funded_sandbox.vault.execute([fuse_call]).data]
+
+
+def test_order_refusals_are_certain(
+    alpha_ctx: Web3Context, sandbox_venue: CoreVenueVault
+):
+    # The vault's first order lands; a second in the same L1 block is
+    # refused at the gas estimate, so nothing was sent and the caller may step
+    # again.
+    first = sandbox_venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
+    assert_fits_small_block(first.gas_used)
+    nonce = _nonce(alpha_ctx)
+    with pytest.raises(CoreVenueError, match="reverts, not sent") as caught:
+        sandbox_venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID + 1)
+    assert not isinstance(caught.value, CoreVenueUncertainError)
+    assert _nonce(alpha_ctx) == nonce
+
+
+@pytest.mark.parametrize(
+    ("setup", "size"),
+    [
+        (
+            lambda anvil: core_precompiles.install_core_user_exists(anvil, False),
+            SIZE,
+        ),
+        # About $100: over the sandbox's per-order cap.
+        (lambda anvil: None, Decimal("0.001")),
+    ],
+    ids=["account not activated", "over the order cap"],
+)
+def test_order_the_fuse_refuses(
+    alpha_ctx: Web3Context,
+    sandbox_venue: CoreVenueVault,
+    trading_stubs: AnvilForkContainer,
+    setup: Any,
+    size: Decimal,
+):
+    setup(trading_stubs)
+    nonce = _nonce(alpha_ctx)
+    with pytest.raises(CoreVenueError, match="reverts, not sent") as caught:
+        sandbox_venue.order("BTC", False, size, SELL_PX, cloid=CLOID)
+    assert not isinstance(caught.value, CoreVenueUncertainError)
+    assert _nonce(alpha_ctx) == nonce
+
+
+def test_order_reverted_on_chain_is_a_refusal(
+    sandbox_venue: CoreVenueVault,
+    failing_send: Callable[[Exception], list[bytes]],
+):
+    # A transaction that passed its gas estimate and reverted when mined.
+    failing_send(TransactionError("Transaction failed", revert_reason="no"))
+    with pytest.raises(CoreVenueError, match="reverted on chain") as caught:
+        sandbox_venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
+    assert not isinstance(caught.value, CoreVenueUncertainError)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TimeExhausted("no receipt"),
+        OSError("connection reset"),
+        # What web3 raises for an RPC answer that is not JSON, also after the
+        # broadcast: a ValueError, yet not a caller bug.
+        json.JSONDecodeError("Expecting value", "<html>", 0),
+    ],
+    ids=["no receipt", "transport", "unparsable answer"],
+)
+def test_order_with_no_outcome_is_uncertain(
+    sandbox_venue: CoreVenueVault,
+    failing_send: Callable[[Exception], list[bytes]],
+    failure: Exception,
+):
+    failing_send(failure)
+    with pytest.raises(CoreVenueUncertainError, match="outcome unknown"):
+        sandbox_venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
+
+
+@pytest.mark.parametrize(
+    ("size", "limit_px", "cloid", "match"),
+    [
+        (Decimal("0.000301"), SELL_PX, CLOID, "off the lot grid"),
+        (SIZE, Decimal("99000.5"), CLOID, "off the tick grid"),
+        (Decimal("0"), SELL_PX, CLOID, "order size must be > 0"),
+        (SIZE, Decimal("0"), CLOID, "price must be positive"),
+        (SIZE, SELL_PX, 0, "cloid"),
+    ],
+    ids=["size", "price", "zero size", "zero price", "zero cloid"],
+)
+def test_order_a_bad_argument_sends_nothing(
+    alpha_ctx: Web3Context,
+    sandbox_venue: CoreVenueVault,
+    size: Decimal,
+    limit_px: Decimal,
+    cloid: int,
+    match: str,
+):
+    # Even where the fuse would refuse it too: a refusal it reports after an
+    # asynchronous send would reach nobody.
+    nonce = _nonce(alpha_ctx)
+    with pytest.raises(ValueError, match=match) as caught:
+        sandbox_venue.order("BTC", False, size, limit_px, cloid=cloid)
+    assert not isinstance(caught.value, CoreVenueError)
+    assert _nonce(alpha_ctx) == nonce
+
+
+def test_order_refuses_a_coin_not_resolved(
+    alpha_ctx: Web3Context, sandbox_venue: CoreVenueVault
+):
+    nonce = _nonce(alpha_ctx)
+    with pytest.raises(CoreVenueError, match="'ETH' was not resolved"):
+        sandbox_venue.order("ETH", False, SIZE, SELL_PX, cloid=CLOID)
+    assert _nonce(alpha_ctx) == nonce
+
+
+def test_order_needs_a_signer(
+    anvil: AnvilForkContainer,
+    funded_sandbox: Sandbox,
+    trading_stubs: AnvilForkContainer,
+):
+    read_only = Web3Context.from_url(url=anvil.http_url)
+    venue = _venue(read_only, vault=funded_sandbox.instance.plasma_vault)
+    with pytest.raises(ValueError, match="no signer"):
+        venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
+
+
+def test_order_with_no_key_is_uncertain(
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    trading_stubs: AnvilForkContainer,
+):
+    # A signer address with no key passes the signer check, and the send's
+    # refusal is a ValueError like those after the broadcast: the safe
+    # reading is the uncertain one. Nothing is sent.
+    keyless = Web3Context(alpha_ctx.web3, alpha_ctx.chain_id, signer=TEST_WALLET)
+    venue = _venue(keyless, vault=funded_sandbox.instance.plasma_vault)
+    nonce = _nonce(alpha_ctx)
+    with pytest.raises(CoreVenueUncertainError, match="Private key required"):
+        venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
+    assert _nonce(alpha_ctx) == nonce
