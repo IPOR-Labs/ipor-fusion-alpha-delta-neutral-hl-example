@@ -763,7 +763,19 @@ def test_parse_usdc(raw: str, units: int):
 
 
 @pytest.mark.parametrize(
-    "raw", ["0", "-1", "1.0000001", "NaN", "Infinity", "ten", "1e3", "1E-999999999"]
+    "raw",
+    [
+        "0",
+        "-1",
+        "1.0000001",
+        "NaN",
+        "sNaN",
+        "Infinity",
+        "ten",
+        "1e3",
+        "1e999999",
+        "1E-999999999",
+    ],
 )
 def test_parse_usdc_rejects(raw: str):
     with pytest.raises(ConfigError, match="--usdc"):
