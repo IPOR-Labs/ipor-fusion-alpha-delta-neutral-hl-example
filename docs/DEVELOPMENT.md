@@ -333,12 +333,13 @@ changing what the perp leg asks of it.
     integer prices always pass.
 - Integer scales (`core_scales.py`): from HyperEVM, Hyper Core is read
   through precompiles and ordered through the order fuse, both in
-  fixed-point integers. `order_sz_int` / `order_px_int` convert a grid value
-  to the order fuse's `ORDER_DECIMALS` (8) and raise on a value off that
-  scale, never round. `perp_px_from_raw` (mark and oracle:
-  `PERP_MAX_DECIMALS` (6) - `sz_decimals` decimals), `szi_from_raw`
-  (`sz_decimals` decimals, negative for a short) and `usd_from_raw`
-  (the SDK's `USD6_DECIMALS`, 6) convert precompile reads to `Decimal`.
+  fixed-point integers. The scale constants are the SDK's
+  (`ipor_fusion.hypercore`). `order_sz_int` / `order_px_int` convert a grid
+  value to the order fuse's `ORDER_DECIMALS` (8) and raise on a value off
+  that scale, never round. `perp_px_from_raw` (mark and oracle:
+  `perp_px_decimals`, `PERP_MAX_DECIMALS` (6) - `sz_decimals` decimals),
+  `szi_from_raw` (`sz_decimals` decimals, negative for a short) and
+  `usd_from_raw` (`USD6_DECIMALS`, 6) convert precompile reads to `Decimal`.
 - `CoreVenueHL` (`core_venue_hl.py`): the implementation, over the official
   `hyperliquid-python-sdk`. Build it with `CoreVenueHL.from_account(config,
   wallet, account_address)`.

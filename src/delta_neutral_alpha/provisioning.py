@@ -60,6 +60,7 @@ from ipor_fusion import (
 )
 from ipor_fusion.hypercore import (
     HYPERCORE_MARKET,
+    USD6_DECIMALS,
     USDC_TOKEN_INDEX,
     HyperCoreConfigKey,
     HyperCorePreHookWiring,
@@ -133,8 +134,7 @@ BALANCE_FUSES: dict[MarketId, FuseAddress] = {
     HYPERCORE_MARKET: hyperevm.HYPERCORE_BALANCE_FUSE,
 }
 
-USD_DECIMALS = 6
-USD6 = 10**USD_DECIMALS
+USD6 = 10**USD6_DECIMALS
 # One step plus the mark's drift between sizing and admission. Covers a buy's
 # limit price too: a reducing buy is admitted at mark x (1 + PERP_SLIPPAGE_BPS),
 # below 2 steps for any slippage config accepts.

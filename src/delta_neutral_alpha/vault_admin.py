@@ -60,7 +60,7 @@ from ipor_fusion import (
     parse_amount,
     parse_shares,
 )
-from ipor_fusion.hypercore import HYPERCORE_MARKET
+from ipor_fusion.hypercore import HYPERCORE_MARKET, USD6_DECIMALS
 from ipor_fusion.readers.oracle_mapping import WAD_DECIMALS
 from web3 import Web3
 from web3.constants import ADDRESS_ZERO
@@ -91,7 +91,6 @@ from delta_neutral_alpha.provisioning import (
     ERC20_MARKET,
     HYPERCORE_DEPENDENCIES,
     USD6,
-    USD_DECIMALS,
     HyperCoreGuards,
     PriceSources,
     VaultStack,
@@ -365,7 +364,7 @@ def provision_guards(raw_expected_tvl: str, max_step_usd: Decimal) -> HyperCoreG
     """The Hyper Core guards for `--expected-tvl-usd` and the bot's
     `MAX_STEP_USD`; `ConfigError` for a value they refuse."""
     expected_tvl = parse_units(
-        raw_expected_tvl, "--expected-tvl-usd", USD_DECIMALS, parse_amount
+        raw_expected_tvl, "--expected-tvl-usd", USD6_DECIMALS, parse_amount
     )
     try:
         return HyperCoreGuards(
@@ -384,7 +383,7 @@ def format_guards(guards: HyperCoreGuards) -> str:
     def usd(usd6: int) -> str:
         value = Fraction(usd6, USD6)
         places = next(
-            p for p in range(2, USD_DECIMALS + 1) if (value * 10**p).denominator == 1
+            p for p in range(2, USD6_DECIMALS + 1) if (value * 10**p).denominator == 1
         )
         return format_usd(value, places)
 

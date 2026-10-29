@@ -32,9 +32,10 @@ from __future__ import annotations
 
 from decimal import ROUND_DOWN, ROUND_HALF_EVEN, Decimal
 
+from ipor_fusion.hypercore import PERP_MAX_DECIMALS
+
 Number = Decimal | int | str | float
 
-PERP_MAX_DECIMALS = 6
 _SPOT_MAX_DECIMALS = 8
 _PRICE_SIG_FIGS = 5
 

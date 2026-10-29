@@ -3,11 +3,12 @@ and back.
 
 The Core read precompiles (`ipor_fusion.readers.hypercore.HyperCoreReader`)
 and the order fuse (`ipor_fusion.fuses.hypercore.HyperCoreOrderFuse.enter`)
-take and return integers, each on its own scale:
+take and return integers, each on its own scale (the constants are the
+SDK's, from `ipor_fusion.hypercore`):
 
 - order `sz` and `limit_px`: 8 decimals (`ORDER_DECIMALS`);
 - perp mark and oracle price: ``PERP_MAX_DECIMALS - sz_decimals`` (6 -
-  `sz_decimals`) decimals (BTC: 1);
+  `sz_decimals`) decimals (`perp_px_decimals`; BTC: 1);
 - position `szi`: `sz_decimals` decimals, signed (negative for a short);
 - USD (`accountValue`, `marginUsed`, `entryNtl`): 6 decimals (`USD6_DECIMALS`).
 
@@ -21,11 +22,15 @@ from __future__ import annotations
 from decimal import Decimal
 from fractions import Fraction
 
-from ipor_fusion.readers.hypercore import USD6_DECIMALS
+from ipor_fusion import Decimals
+from ipor_fusion.hypercore import (
+    ORDER_DECIMALS,
+    PERP_MAX_DECIMALS,
+    USD6_DECIMALS,
+    perp_px_decimals,
+)
 
-from delta_neutral_alpha.hl_precision import PERP_MAX_DECIMALS, check_sz_decimals
-
-ORDER_DECIMALS = 8
+from delta_neutral_alpha.hl_precision import check_sz_decimals
 
 
 def _to_order_int(value: Decimal, what: str) -> int:
@@ -56,11 +61,10 @@ def perp_px_from_raw(raw: int, sz_decimals: int) -> Decimal:
 
     A non-positive price raises: an empty or unknown market reads as 0, which
     must not pass for a price."""
-    check_sz_decimals(sz_decimals, PERP_MAX_DECIMALS)
+    decimals = perp_px_decimals(Decimals(sz_decimals))
     if raw <= 0:
         raise ValueError(f"price must be positive; got raw {raw}")
-    # The same cap that bounds an order price's decimals.
-    return Decimal(raw).scaleb(-(PERP_MAX_DECIMALS - sz_decimals))
+    return Decimal(raw).scaleb(-decimals)
 
 
 def szi_from_raw(raw: int, sz_decimals: int) -> Decimal:

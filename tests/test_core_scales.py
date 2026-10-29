@@ -8,9 +8,9 @@ from collections.abc import Callable
 from decimal import Decimal
 
 import pytest
+from ipor_fusion.hypercore import ORDER_DECIMALS
 
 from delta_neutral_alpha.core_scales import (
-    ORDER_DECIMALS,
     order_px_int,
     order_sz_int,
     perp_px_from_raw,
