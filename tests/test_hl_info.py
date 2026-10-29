@@ -9,33 +9,13 @@ from hyperliquid.utils.error import ServerError
 
 from delta_neutral_alpha.core_venue import CoreVenueError
 from delta_neutral_alpha.hl_info import FUNDING_PAGE_SIZE, funding_since
-from tests.core_stubs import funding_entry, funding_record
+from tests.core_stubs import FakeFundingInfo, funding_entry, funding_record
 
 ADDRESS = "0x" + "ab" * 20
 
 
-class FakeInfo:
-    """The one `Info` read the pager makes: one canned `userFunding` response
-    per call, in order; an exception is raised instead of returned."""
-
-    def __init__(self, pages: list[Any]) -> None:
-        self._pages = list(pages)
-        self.calls: list[tuple[str, int]] = []
-
-    def user_funding_history(
-        self, user: str, startTime: int, endTime: int | None = None
-    ) -> Any:
-        self.calls.append((user, startTime))
-        if not self._pages:
-            raise AssertionError("more funding reads than canned pages")
-        page = self._pages.pop(0)
-        if isinstance(page, Exception):
-            raise page
-        return page
-
-
-def _read(pages: list[Any], since_ms: int = 0) -> tuple[list[Any], FakeInfo]:
-    info = FakeInfo(pages)
+def _read(pages: list[Any], since_ms: int = 0) -> tuple[list[Any], FakeFundingInfo]:
+    info = FakeFundingInfo(pages)
     # The fake stands in for `Info` structurally; the pager calls nothing else.
     entries = funding_since(info, ADDRESS, since_ms)  # pyright: ignore[reportArgumentType]
     return entries, info

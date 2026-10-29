@@ -11,6 +11,7 @@ import pytest
 from ipor_fusion.hypercore import ORDER_DECIMALS
 
 from delta_neutral_alpha.core_scales import (
+    entry_px_from_raw,
     order_px_int,
     order_sz_int,
     perp_px_from_raw,
@@ -177,7 +178,13 @@ def test_usd_from_raw(raw: int, expected: str) -> None:
     assert usd_from_raw(raw) == Decimal(expected)
 
 
-def test_entry_px_from_probed_position() -> None:
+@pytest.mark.parametrize("szi_raw", [77_193, -77_193])
+def test_entry_px_from_probed_position(szi_raw: int) -> None:
     # entry px = entryNtl / |szi|; /info gave entryPx 80458.7 for this one.
-    entry_px = usd_from_raw(62_108_510_943) / abs(szi_from_raw(77_193, BTC_SZ_DECIMALS))
+    entry_px = entry_px_from_raw(62_108_510_943, szi_raw, BTC_SZ_DECIMALS)
     assert entry_px.quantize(Decimal("0.1")) == Decimal("80458.7")
+
+
+def test_entry_px_of_a_flat_position_raises() -> None:
+    with pytest.raises(ValueError, match="flat"):
+        entry_px_from_raw(0, 0, BTC_SZ_DECIMALS)

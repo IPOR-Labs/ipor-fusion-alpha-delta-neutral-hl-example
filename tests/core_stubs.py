@@ -213,3 +213,23 @@ def funding_record(time_ms: int, usdc: str = "0.000445", coin: str = "BTC") -> A
             "nSamples": None,
         },
     }
+
+
+class FakeFundingInfo:
+    """The `Info` read the funding pager makes: one canned `userFunding`
+    response per call, in order; an exception is raised instead of returned."""
+
+    def __init__(self, pages: list[Any] | None = None) -> None:
+        self._pages = list(pages or [])
+        self.calls: list[tuple[str, int]] = []
+
+    def user_funding_history(
+        self, user: str, startTime: int, endTime: int | None = None
+    ) -> Any:
+        self.calls.append((user, startTime))
+        if not self._pages:
+            raise AssertionError("more funding reads than canned pages")
+        page = self._pages.pop(0)
+        if isinstance(page, Exception):
+            raise page
+        return page

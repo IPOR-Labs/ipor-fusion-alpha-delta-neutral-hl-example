@@ -23,9 +23,9 @@ editable). The two commands are `[project.scripts]` in `pyproject.toml`:
 - [The perp leg](#the-perp-leg) – `perp_leg.py`: how the short BTC perp on
   Hyper Core moves towards a target. When changing how the bot hedges.
 - [The Hyper Core venue](#the-hyper-core-venue) – `core_venue.py`,
-  `core_venue_hl.py`, `hl_info.py`, `hl_precision.py`, `core_scales.py`: how
-  the bot talks to the exchange the hedge lives on; agent wallets. When
-  changing what the perp leg asks of it.
+  `core_venue_hl.py`, `core_venue_vault.py`, `hl_info.py`, `hl_precision.py`,
+  `core_scales.py`: how the bot talks to the exchange the hedge lives on;
+  agent wallets. When changing what the perp leg asks of it.
 - [Logging](#logging) – `logging_config.py`: structured events, the
   redaction, how to log a new field. When adding a log event or a secret.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
@@ -305,9 +305,9 @@ When changing how the bot hedges.
 
 ## The Hyper Core venue
 
-`core_venue.py`, `core_venue_hl.py`, `hl_info.py`, `hl_precision.py`,
-`core_scales.py`: how the bot talks to the exchange the hedge lives on;
-agent wallets. When changing what the perp leg asks of it.
+`core_venue.py`, `core_venue_hl.py`, `core_venue_vault.py`, `hl_info.py`,
+`hl_precision.py`, `core_scales.py`: how the bot talks to the exchange the
+hedge lives on; agent wallets. When changing what the perp leg asks of it.
 
 - Hyper Core is Hyperliquid's exchange layer; the BTC perp lives there, not
   on HyperEVM. It has no contracts: every action is signed JSON posted to
@@ -343,6 +343,24 @@ agent wallets. When changing what the perp leg asks of it.
 - `CoreVenueHL` (`core_venue_hl.py`): the implementation, over the official
   `hyperliquid-python-sdk`. Build it with `CoreVenueHL.from_account(config,
   wallet, account_address)`.
+- `CoreVenueVault` (`core_venue_vault.py`): the reads of a Plasma Vault's own
+  Core account, from HyperEVM. It has no `order`, so it does not satisfy
+  `CoreVenue` and the bot does not build it.
+  - Build it with `CoreVenueVault.from_vault(ctx, vault, coins)`; HyperEVM
+    mainnet only.
+  - Core state comes from the read precompiles (the SDK's `HyperCoreReader`);
+    the funding ledger from the info API (`hl_info.funding_since`), as for
+    `CoreVenueHL`.
+  - Each coin is resolved at construction: the info API gives its asset
+    index, Core's `perpAssetInfo` must name it back the same, or construction
+    raises. A coin not given there raises on every read.
+  - `venue_position` reads the venue position, the account margin summary and
+    the mark in one Multicall3 `aggregate3` call, so all three see one Core
+    state. A read missing from that call, or an empty answer to the whole
+    call, raises; nothing is re-read alone.
+  - Only native perps: a coin on a HIP-3 dex is refused at construction.
+  - `margin_used` is the account's, across all its venue positions, also for
+    an isolated one; `liquidation_px` is `None` (no precompile reports it).
 - Two accounts on Hyper Core:
   - the master account holds the funds and the position; reads take its
     address;
@@ -379,7 +397,8 @@ agent wallets. When changing what the perp leg asks of it.
     that is not a plain `int` included), and a full page with nothing new
     (paging could not move past it).
 - Orders are immediate-or-cancel only: nothing rests on the book.
-- Every SDK call times out after `HTTP_TIMEOUT_S` (10 s).
+- Every SDK call of both venues times out after `hl_info.HTTP_TIMEOUT_S`
+  (10 s).
 - `main.py` builds it; the perp leg uses it.
 
 ## Logging

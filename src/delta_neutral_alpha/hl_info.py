@@ -24,6 +24,12 @@ from delta_neutral_alpha.core_venue import (
 )
 from delta_neutral_alpha.hl_precision import to_decimal
 
+# Socket timeout for every SDK call. The SDK's default is None -- no timeout at
+# all -- so a stalled POST would block the caller forever, which for a tick loop
+# means no progress and no error, the one failure the convergent design cannot
+# recover from by re-reading next tick.
+HTTP_TIMEOUT_S = 10.0
+
 # The most entries one `userFunding` response carries, measured on mainnet.
 # Only the stuck-page guard relies on it: paging ends on a page with nothing
 # new, never on a short one.
@@ -48,9 +54,10 @@ def venue_decimal(raw: Any, field: str) -> Decimal:
     return value
 
 
-def read_info(read: Callable[[], Any], what: str) -> Any:
-    """Run one info read, translating the SDK's exceptions into the
-    protocol's own.
+def read_venue(read: Callable[[], Any], what: str) -> Any:
+    """Run one read of the venue -- an info-API request or a HyperEVM call to
+    a Core precompile -- translating whatever it raises into the protocol's
+    own exception.
 
     Everything maps to plain `CoreVenueError`, with no uncertain variant:
     a read changes nothing at the venue, so the only outcomes are "we
@@ -105,7 +112,7 @@ def funding_since(info: Info, address: str, since_ms: int) -> list[FundingEntry]
     seen: set[tuple[int, str]] = set()
     start = since_ms
     while True:
-        page = read_info(
+        page = read_venue(
             lambda: info.user_funding_history(address, start),
             f"user_funding_history({address}, {start})",
         )

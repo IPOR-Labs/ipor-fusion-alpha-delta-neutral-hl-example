@@ -45,7 +45,7 @@ from delta_neutral_alpha.core_venue import (
 
 # The module, so that `CoreVenueHL.funding_since` does not read as recursion.
 from delta_neutral_alpha import hl_info
-from delta_neutral_alpha.hl_info import read_info, venue_decimal
+from delta_neutral_alpha.hl_info import read_venue, venue_decimal
 from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
 
 
@@ -62,12 +62,6 @@ _IOC: OrderType = {"limit": {"tif": "Ioc"}}
 
 # Long enough to cross a millisecond boundary, so a re-stamped nonce differs.
 _NONCE_RETRY_PAUSE_S = 0.002
-
-# Socket timeout for every SDK call. The SDK's default is None -- no timeout at
-# all -- so a stalled POST would block the caller forever, which for a tick loop
-# means no progress and no error, the one failure the convergent design cannot
-# recover from by re-reading next tick.
-HTTP_TIMEOUT_S = 10.0
 
 
 def _check_order_response(result: Any) -> None:
@@ -184,7 +178,7 @@ class CoreVenueHL:
         config: NetworkConfig,
         wallet: LocalAccount,
         account_address: str | None = None,
-        timeout: float = HTTP_TIMEOUT_S,
+        timeout: float = hl_info.HTTP_TIMEOUT_S,
     ) -> CoreVenueHL:
         """`wallet` is the agent (API) wallet, as `Account.from_key` returns it;
         `account_address` is the master it signs for, which the SDK needs for
@@ -227,7 +221,7 @@ class CoreVenueHL:
     # reads
 
     def _user_state(self, address: str) -> dict[str, Any]:
-        state = read_info(
+        state = read_venue(
             lambda: self._info.user_state(address), f"user_state({address})"
         )
         if not isinstance(state, dict):
@@ -283,7 +277,7 @@ class CoreVenueHL:
         The contexts are a list parallel to the `universe` returned with them;
         the coin is found by name in that universe, so the read pairs a price
         with its coin from one response and needs nothing cached."""
-        response = read_info(
+        response = read_venue(
             lambda: self._info.meta_and_asset_ctxs(), "meta_and_asset_ctxs"
         )
         try:

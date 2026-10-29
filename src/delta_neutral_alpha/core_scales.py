@@ -77,3 +77,12 @@ def usd_from_raw(raw: int) -> Decimal:
     """A USD amount from a precompile integer (`USD6_DECIMALS`); keeps the
     sign."""
     return Decimal(raw).scaleb(-USD6_DECIMALS)
+
+
+def entry_px_from_raw(entry_ntl: int, szi_raw: int, sz_decimals: int) -> Decimal:
+    """A perp position's entry price from the position precompile: its
+    `entryNtl` (USD) over the size it was entered at. A flat position has no
+    entry price, so a zero `szi_raw` raises."""
+    if szi_raw == 0:
+        raise ValueError("a flat position has no entry price")
+    return usd_from_raw(entry_ntl) / abs(szi_from_raw(szi_raw, sz_decimals))
