@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
 from delta_neutral_alpha.core_venue import (
     FundingEntry,
@@ -196,3 +197,19 @@ def funding_entry(
         szi=Decimal(szi),
         funding_rate=Decimal(funding_rate),
     )
+
+
+def funding_record(time_ms: int, usdc: str = "0.000445", coin: str = "BTC") -> Any:
+    """One `userFunding` record, shaped as mainnet returns it."""
+    return {
+        "time": time_ms,
+        "hash": "0x" + "00" * 32,
+        "delta": {
+            "type": "funding",
+            "coin": coin,
+            "usdc": usdc,
+            "szi": "-0.00051",
+            "fundingRate": "0.0000103496",
+            "nSamples": None,
+        },
+    }

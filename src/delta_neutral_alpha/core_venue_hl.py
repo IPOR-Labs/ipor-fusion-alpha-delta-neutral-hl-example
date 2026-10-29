@@ -3,8 +3,9 @@
 Split from `core_venue.py` so that importing the `CoreVenue` protocol, its
 value objects and `NetworkConfig` costs nothing but two string constants.
 Everything that needs `Exchange`, `Info`, `eth_account` and their
-transitive `requests` / `msgpack` / `websockets` stack lives here, and only the
-composition root imports it.
+transitive `requests` / `msgpack` / `websockets` stack lives here and in
+`hl_info.py`; only the entry points (`main.py`, `vault_admin.py`) import this
+module.
 
 Every *venue* failure raises `CoreVenueError`, so a caller that never imports
 the SDK can still catch what this module throws. Writes additionally
@@ -21,7 +22,7 @@ and retried them would retry the same bug forever.
 from __future__ import annotations
 
 import time
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any, Callable
 
 from eth_account.signers.local import LocalAccount
@@ -41,7 +42,11 @@ from delta_neutral_alpha.core_venue import (
     require_plain_int,
     require_positive,
 )
-from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz, to_decimal
+
+# The module, so that `CoreVenueHL.funding_since` does not read as recursion.
+from delta_neutral_alpha import hl_info
+from delta_neutral_alpha.hl_info import read_info, venue_decimal
+from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
 
 
 # The venue's wording for an IOC that found nothing to cross. Benign and
@@ -55,11 +60,6 @@ _NO_CROSS_MESSAGE = "could not immediately match against any resting orders"
 # fill-or-kill, and nothing rests, so there is no open-order state to track.
 _IOC: OrderType = {"limit": {"tif": "Ioc"}}
 
-# The most entries one `userFunding` response carries, measured on mainnet.
-# Only the stuck-page guard relies on it: paging ends on a page with nothing
-# new, never on a short one.
-FUNDING_PAGE_SIZE = 500
-
 # Long enough to cross a millisecond boundary, so a re-stamped nonce differs.
 _NONCE_RETRY_PAUSE_S = 0.002
 
@@ -68,24 +68,6 @@ _NONCE_RETRY_PAUSE_S = 0.002
 # means no progress and no error, the one failure the convergent design cannot
 # recover from by re-reading next tick.
 HTTP_TIMEOUT_S = 10.0
-
-
-def _to_decimal(raw: Any, field: str) -> Decimal:
-    """Parse a venue number into `Decimal`.
-
-    Via `str` so a float that slipped in keeps its printed value. A value that
-    is not a finite number is a response-shape change, which we surface rather
-    than coerce: `Decimal` accepts `"NaN"` and `"Infinity"` happily, and either
-    would travel on as a plausible price or balance -- an infinite account value
-    passes a funded check, and a NaN raises `InvalidOperation` from whatever
-    compares it next, far from here."""
-    try:
-        value = to_decimal(raw)
-    except (InvalidOperation, TypeError, ValueError) as exc:
-        raise CoreVenueError(f"{field} is not a number: {raw!r}") from exc
-    if not value.is_finite():
-        raise CoreVenueError(f"{field} is not finite: {raw!r}")
-    return value
 
 
 def _check_order_response(result: Any) -> None:
@@ -137,24 +119,6 @@ def _margin(position: Any) -> tuple[int, bool]:
     if mode not in ("cross", "isolated"):
         raise CoreVenueError(f"unknown margin mode {mode!r} in {position!r}")
     return value, mode == "cross"
-
-
-def _funding_entry(raw: Any) -> FundingEntry:
-    """Parse one `userFunding` record, raising on anything but a funding delta."""
-    try:
-        delta = raw["delta"]
-        if delta["type"] != "funding":
-            raise CoreVenueError(f"not a funding record: {raw!r}")
-        require_plain_int("time", raw["time"])
-        return FundingEntry(
-            time_ms=raw["time"],
-            coin=str(delta["coin"]),
-            usdc=_to_decimal(delta["usdc"], "usdc"),
-            szi=_to_decimal(delta["szi"], "szi"),
-            funding_rate=_to_decimal(delta["fundingRate"], "fundingRate"),
-        )
-    except (KeyError, TypeError, ValueError) as exc:
-        raise CoreVenueError(f"unparseable funding record: {raw!r}") from exc
 
 
 def _require_agent_of(info: Info, signer: str, master: str) -> None:
@@ -262,30 +226,8 @@ class CoreVenueHL:
 
     # reads
 
-    @staticmethod
-    def _read_wrapped(read: Callable[[], Any], what: str) -> Any:
-        """Run one info read, translating the SDK's exceptions into the
-        protocol's own.
-
-        Everything maps to plain `CoreVenueError`, with no uncertain variant:
-        a read changes nothing at the venue, so the only outcomes are "we
-        learned the state" and "we did not", and the next tick asks again. The
-        `OSError` catch is `requests`' exception hierarchy, as in
-        `_send_wrapped`."""
-        try:
-            return read()
-        except (ClientError, ServerError, OSError) as exc:
-            raise CoreVenueError(f"Hyper Core read failed ({what}): {exc!r}") from exc
-        except Exception as exc:
-            # The SDK's own error handling can raise before its typed errors do:
-            # `_handle_exception` indexes `err["code"]` on a parsed 4xx body, so
-            # a body without that key raises KeyError (a JSON scalar,
-            # AttributeError). Uncaught, those escape the protocol's error type
-            # and kill a tick that catches only CoreVenueError.
-            raise CoreVenueError(f"Hyper Core read failed ({what}): {exc!r}") from exc
-
     def _user_state(self, address: str) -> dict[str, Any]:
-        state = self._read_wrapped(
+        state = read_info(
             lambda: self._info.user_state(address), f"user_state({address})"
         )
         if not isinstance(state, dict):
@@ -301,7 +243,7 @@ class CoreVenueHL:
             raw = state["marginSummary"]["accountValue"]
         except (KeyError, TypeError) as exc:
             raise CoreVenueError(f"no marginSummary.accountValue in {state!r}") from exc
-        return _to_decimal(raw, "accountValue")
+        return venue_decimal(raw, "accountValue")
 
     def venue_position(self, address: str, coin: str) -> VenuePerpPosition | None:
         """The venue-merged `coin` position, or None when flat in it."""
@@ -310,7 +252,7 @@ class CoreVenueHL:
             position = entry.get("position", {})
             if position.get("coin") != coin:
                 continue
-            szi = _to_decimal(position.get("szi"), "szi")
+            szi = venue_decimal(position.get("szi"), "szi")
             if szi == 0:
                 # Core reports a closed position as a zero row for a while; that
                 # is flat, and flat is None (see VenuePerpPosition).
@@ -320,15 +262,15 @@ class CoreVenueHL:
             return VenuePerpPosition(
                 coin=coin,
                 szi=szi,
-                entry_px=_to_decimal(position.get("entryPx"), "entryPx"),
-                margin_used=_to_decimal(position.get("marginUsed"), "marginUsed"),
-                position_value=_to_decimal(
+                entry_px=venue_decimal(position.get("entryPx"), "entryPx"),
+                margin_used=venue_decimal(position.get("marginUsed"), "marginUsed"),
+                position_value=venue_decimal(
                     position.get("positionValue"), "positionValue"
                 ),
                 liquidation_px=(
                     None
                     if liquidation_px is None
-                    else _to_decimal(liquidation_px, "liquidationPx")
+                    else venue_decimal(liquidation_px, "liquidationPx")
                 ),
                 leverage=leverage,
                 is_cross=is_cross,
@@ -341,7 +283,7 @@ class CoreVenueHL:
         The contexts are a list parallel to the `universe` returned with them;
         the coin is found by name in that universe, so the read pairs a price
         with its coin from one response and needs nothing cached."""
-        response = self._read_wrapped(
+        response = read_info(
             lambda: self._info.meta_and_asset_ctxs(), "meta_and_asset_ctxs"
         )
         try:
@@ -356,7 +298,7 @@ class CoreVenueHL:
             raise CoreVenueError(
                 f"malformed meta_and_asset_ctxs ({type(response).__name__}): {exc!r}"
             ) from exc
-        return _to_decimal(raw, f"markPx({coin})")
+        return venue_decimal(raw, f"markPx({coin})")
 
     def sz_decimals(self, coin: str) -> int:
         """`szDecimals` from the metadata cached at construction."""
@@ -366,53 +308,9 @@ class CoreVenueHL:
             raise CoreVenueError(f"unknown coin {coin!r}") from exc
 
     def funding_since(self, address: str, since_ms: int) -> list[FundingEntry]:
-        """Every funding payment to `address` from `since_ms` on, in time order.
-
-        Paged, since the venue caps a response. Each page after the first
-        starts *at* the previous page's latest timestamp, not after it:
-        payments on several coins share one timestamp, and a page can end
-        inside such a group. The overlap is dropped by `(time, coin)`, which is
-        unique -- one payment per coin per funding event.
-
-        The ledger ends at the first page with nothing new, not at a page
-        shorter than the cap: a cap that shrinks, or a response trimmed under
-        load, would otherwise end it early and return a total that is short
-        without any error. The price is one extra request per call."""
-        entries: list[FundingEntry] = []
-        seen: set[tuple[int, str]] = set()
-        start = since_ms
-        while True:
-            page = self._read_wrapped(
-                lambda: self._info.user_funding_history(address, start),
-                f"user_funding_history({address}, {start})",
-            )
-            if not isinstance(page, list):
-                raise CoreVenueError(
-                    f"user_funding_history({address}, {start}) returned {page!r}"
-                )
-            parsed = [_funding_entry(raw) for raw in page]
-            early = [e for e in parsed if e.time_ms < start]
-            if early:
-                raise CoreVenueError(
-                    f"user_funding_history({address}, {start}) returned a "
-                    f"payment from before its start: {early[0]!r}"
-                )
-            fresh: list[FundingEntry] = []
-            for entry in parsed:
-                if (entry.time_ms, entry.coin) not in seen:
-                    seen.add((entry.time_ms, entry.coin))
-                    fresh.append(entry)
-            if not fresh:
-                if len(page) >= FUNDING_PAGE_SIZE:
-                    # A full page of one timestamp already seen: starting at
-                    # it again would return the same page forever.
-                    raise CoreVenueError(
-                        f"user_funding_history({address}) returned a full page "
-                        f"at {start} with nothing new; cannot page past it"
-                    )
-                return sorted(entries, key=lambda e: e.time_ms)
-            entries.extend(fresh)
-            start = max(e.time_ms for e in parsed)
+        """Every funding payment to `address` from `since_ms` on, in time order
+        (`hl_info.funding_since`)."""
+        return hl_info.funding_since(self._info, address, since_ms)
 
     # writes
 

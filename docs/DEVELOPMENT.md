@@ -23,9 +23,9 @@ editable). The two commands are `[project.scripts]` in `pyproject.toml`:
 - [The perp leg](#the-perp-leg) – `perp_leg.py`: how the short BTC perp on
   Hyper Core moves towards a target. When changing how the bot hedges.
 - [The Hyper Core venue](#the-hyper-core-venue) – `core_venue.py`,
-  `core_venue_hl.py`, `hl_precision.py`, `core_scales.py`: how the bot talks
-  to the exchange the hedge lives on; agent wallets. When changing what the
-  perp leg asks of it.
+  `core_venue_hl.py`, `hl_info.py`, `hl_precision.py`, `core_scales.py`: how
+  the bot talks to the exchange the hedge lives on; agent wallets. When
+  changing what the perp leg asks of it.
 - [Logging](#logging) – `logging_config.py`: structured events, the
   redaction, how to log a new field. When adding a log event or a secret.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
@@ -305,9 +305,9 @@ When changing how the bot hedges.
 
 ## The Hyper Core venue
 
-`core_venue.py`, `core_venue_hl.py`, `hl_precision.py`, `core_scales.py`:
-how the bot talks to the exchange the hedge lives on; agent wallets. When
-changing what the perp leg asks of it.
+`core_venue.py`, `core_venue_hl.py`, `hl_info.py`, `hl_precision.py`,
+`core_scales.py`: how the bot talks to the exchange the hedge lives on;
+agent wallets. When changing what the perp leg asks of it.
 
 - Hyper Core is Hyperliquid's exchange layer; the BTC perp lives there, not
   on HyperEVM. It has no contracts: every action is signed JSON posted to
@@ -363,8 +363,11 @@ changing what the perp leg asks of it.
   all coins, from the `userFunding` ledger, as `FundingEntry` values
   (`usdc` signed, positive when received; a short receives funding while
   the rate is positive). Nothing is cached: each call re-reads the ledger.
+  - The read is `hl_info.funding_since`, over the SDK's `Info` client
+    (no key needed). It lives outside `CoreVenueHL` so that any venue can
+    use it: Core's precompiles carry no history.
   - One response carries at most `FUNDING_PAGE_SIZE` (500) entries, so
-    `CoreVenueHL.funding_since` pages. Each page starts *at* the previous
+    `hl_info.funding_since` pages. Each page starts *at* the previous
     page's latest timestamp, not after it: payments on several coins share
     a timestamp, and a page can end inside such a group. The overlap is
     dropped by `(time, coin)`, one payment per coin per funding event.
