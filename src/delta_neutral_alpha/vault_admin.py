@@ -33,7 +33,7 @@ import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from fractions import Fraction
 from typing import Literal, Protocol, TypeVar
 
@@ -45,6 +45,7 @@ from hyperliquid.utils.constants import MAINNET_API_URL
 from ipor_fusion import (
     ERC20,
     Amount,
+    Decimals,
     FuseAddress,
     FusionInstance,
     MarketId,
@@ -56,6 +57,8 @@ from ipor_fusion import (
     Web3Context,
     WithdrawManager,
     WithdrawRequestInfo,
+    parse_amount,
+    parse_shares,
 )
 from ipor_fusion.hypercore import HYPERCORE_MARKET
 from ipor_fusion.readers.oracle_mapping import WAD_DECIMALS
@@ -101,6 +104,7 @@ from delta_neutral_alpha.provisioning import (
 )
 
 T = TypeVar("T")
+Units = TypeVar("Units", bound=int)
 
 MAINNET_PRICE_SOURCES = PriceSources(
     usdc=hyperevm.USDC_PRICE_FEED, ubtc=hyperevm.UBTC_PRICE_FEED
@@ -318,24 +322,24 @@ def _clear_big_blocks(
         )
 
 
-def parse_units(raw: str, flag: str, decimals: int) -> int:
+def parse_units(
+    raw: str, flag: str, decimals: int, parse: Callable[[str, Decimals], Units]
+) -> Units:
     """A positive amount given as `flag`, e.g. "87.5", scaled by
-    10**`decimals` to integer units."""
+    10**`decimals` to integer units exactly by `parse`
+    (`ipor_fusion.parse_amount` or `parse_shares`)."""
     try:
-        value = Decimal(raw)
-    except InvalidOperation as exc:
-        raise ConfigError(f"{flag} must be a number; got {raw!r}") from exc
-    units = value.scaleb(decimals)
-    if not value.is_finite() or value <= 0 or units != units.to_integral_value():
-        raise ConfigError(
-            f"{flag} must be positive with at most {decimals} decimals; got {raw!r}"
-        )
-    return int(units)
+        units = parse(raw, Decimals(decimals))
+    except ValueError as exc:
+        raise ConfigError(f"{flag}: {exc}") from exc
+    if units == 0:
+        raise ConfigError(f"{flag} must be positive; got {raw!r}")
+    return units
 
 
 def parse_usdc(raw: str) -> Amount:
     """A positive USDC amount, e.g. "87.5", in token units."""
-    return Amount(parse_units(raw, "--usdc", hyperevm.USDC_DECIMALS))
+    return parse_units(raw, "--usdc", hyperevm.USDC_DECIMALS, parse_amount)
 
 
 def confirm(prompt: str) -> bool:
@@ -360,7 +364,9 @@ def report(verification: Verification) -> int:
 def provision_guards(raw_expected_tvl: str, max_step_usd: Decimal) -> HyperCoreGuards:
     """The Hyper Core guards for `--expected-tvl-usd` and the bot's
     `MAX_STEP_USD`; `ConfigError` for a value they refuse."""
-    expected_tvl = parse_units(raw_expected_tvl, "--expected-tvl-usd", USD_DECIMALS)
+    expected_tvl = parse_units(
+        raw_expected_tvl, "--expected-tvl-usd", USD_DECIMALS, parse_amount
+    )
     try:
         return HyperCoreGuards(
             expected_tvl_usd6=expected_tvl,
@@ -577,7 +583,7 @@ def cmd_request_withdraw(
         return 1
     vault, manager = stack
     decimals = vault.decimals().call(ctx)
-    shares = parse_units(args.shares, "--shares", decimals)
+    shares = parse_units(args.shares, "--shares", decimals, parse_shares)
     held = vault.balance_of(signer).call(ctx)
     if held < shares:
         raise ConfigError(
@@ -603,7 +609,7 @@ def cmd_request_withdraw(
         f" {args.vault}{replaces}."
     ):
         return 1
-    manager.request_shares(Shares(shares)).send(ctx)
+    manager.request_shares(shares).send(ctx)
     request = manager.request_info(signer).call(ctx)
     window_ends = datetime.fromtimestamp(request.end_withdraw_window_timestamp)
     print(

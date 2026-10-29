@@ -30,6 +30,7 @@ from ipor_fusion import (
     Web3Context,
     WithdrawManager,
     WithdrawRequestInfo,
+    parse_shares,
 )
 from ipor_fusion.hypercore import (
     HYPERCORE_MARKET,
@@ -761,7 +762,9 @@ def test_parse_usdc(raw: str, units: int):
     assert parse_usdc(raw) == units
 
 
-@pytest.mark.parametrize("raw", ["0", "-1", "1.0000001", "NaN", "Infinity", "ten"])
+@pytest.mark.parametrize(
+    "raw", ["0", "-1", "1.0000001", "NaN", "Infinity", "ten", "1e3", "1E-999999999"]
+)
 def test_parse_usdc_rejects(raw: str):
     with pytest.raises(ConfigError, match="--usdc"):
         parse_usdc(raw)
@@ -1417,9 +1420,10 @@ def test_provision_accepts_an_expected_tvl_of_a_dollar_and_a_matching_step():
     ("raw", "message"),
     [
         ("0.5", "at least \\$1"),
-        ("-160", "positive"),
-        ("lots", "must be a number"),
-        ("1.0000001", "decimal"),
+        ("0", "positive"),
+        ("-160", "not a decimal"),
+        ("lots", "not a decimal"),
+        ("1.0000001", "7 fractional digits"),
         # A typo the SDK's 88-bit cap field cannot hold: refused before the
         # clone, not by the substrate grant after it.
         ("1" + "0" * 21, "max_position_notional_usd6"),
@@ -2013,9 +2017,12 @@ def test_a_released_request_held_and_covered_by_idle_is_redeemable():
 
 
 def test_shares_parse_at_the_vault_s_decimals():
-    assert parse_units("1.5", "--shares", 8) == 150_000_000
-    with pytest.raises(ConfigError, match="--shares must be positive"):
-        parse_units("0.000000001", "--shares", 8)
+    assert parse_units("1.5", "--shares", 8, parse_shares) == 150_000_000
+    with pytest.raises(ConfigError, match="--shares: shares .* 9 fractional digits"):
+        parse_units("0.000000001", "--shares", 8, parse_shares)
+    # 29 significant digits: one more than a default-context Decimal holds.
+    with pytest.raises(ConfigError, match="--shares: shares .* 19 fractional digits"):
+        parse_units("1234567890.1234567890123456789", "--shares", 18, parse_shares)
 
 
 @pytest.mark.parametrize(
