@@ -819,7 +819,7 @@ wheels = [
 
 [[package]]
 name = "ipor-fusion"
-version = "4.1.0.dev26"
+version = "4.1.0.dev40"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
@@ -831,9 +831,9 @@ dependencies = [
     { name = "requests" },
     { name = "web3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d9/8d/c6c05abbc55c9f8c567eb69c11e9a2aa18a04af65127d8396d2930f2cf07/ipor_fusion-4.1.0.dev26.tar.gz", hash = "sha256:4786a4779e71f22c5c613f58ef4252658f2e961b3ba992b275ea4bd005c6e2b3", size = 1163613, upload-time = "2026-10-26T09:37:34.515Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/88/0c/8a864e7338fe17d4c469a008d9f5d4fe456599568214e55aa8437f9cbcd2/ipor_fusion-4.1.0.dev40.tar.gz", hash = "sha256:51e51a69266b4de61417d0b80f4e0c0f567453a6b3d87b098ff9fd7b10a65225", size = 1165062, upload-time = "2026-10-29T08:35:59.82Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9d/c4/b8c7888542a323abbc7d0a02ef6e3a3c8c5286e323259b84db866918a53a/ipor_fusion-4.1.0.dev26-py3-none-any.whl", hash = "sha256:1f1b388093b3ce61fd3c172264589e5260296fb34121f6fdeec7bf36c916a3e5", size = 504524, upload-time = "2026-10-26T09:37:32.959Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/05/ddefeb3677b4809f4f11743325fb888f944e9da4cf28de48dd019657a031/ipor_fusion-4.1.0.dev40-py3-none-any.whl", hash = "sha256:d63fcdc89804ad4f0a4d23e26967a16f2d67fb24dbbf292bef72fe6e03de1ade", size = 505021, upload-time = "2026-10-29T08:35:58.046Z" },
 ]
 
 [[package]]
@@ -865,7 +865,7 @@ requires-dist = [
     { name = "eth-account", specifier = ">=0.13.7" },
     { name = "eth-typing", specifier = ">=5.2.1" },
     { name = "hyperliquid-python-sdk", specifier = ">=0.24.0" },
-    { name = "ipor-fusion", specifier = "==4.1.0.dev26" },
+    { name = "ipor-fusion", specifier = "==4.1.0.dev40" },
     { name = "python-dotenv", specifier = ">=1.1.0" },
     { name = "schedule", specifier = ">=1.2.2" },
     { name = "structlog", specifier = ">=26.1.0" },
