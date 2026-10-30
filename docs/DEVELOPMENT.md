@@ -96,6 +96,16 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   that deposits or exits with a Core account stubs the rest
   (`test_a_deposit_refreshes_the_hypercore_market`,
   `test_request_release_and_redeem`).
+- Share counts and block time: a vault from `FusionFactory` carries the
+  DAO's management fee (`PlasmaVault.get_management_fee_data`), which
+  accrues per second. A deposit first mints fee shares for the fee
+  accrued since the last deposit or exit, which dilutes its own shares;
+  `preview_deposit` ignores the fee. Anvil stamps blocks with the wall
+  clock, so that accrual varies from run to run, and a share count
+  compared against a preview is off by a share or more whenever a second
+  has passed since that deposit or exit. Compare against a deposit made at the same timestamp
+  (`AnvilForkContainer.set_next_block_timestamp`, inside a snapshot), as
+  `test_a_deposit_refreshes_the_hypercore_market` does.
 - `FORK_CACHE_DIR` (optional): makes repeated runs much faster. Unset,
   every run forks the latest block and fetches all the state it reads from
   `FORK_PROVIDER_URL` again. Set, the first run pins the latest block in

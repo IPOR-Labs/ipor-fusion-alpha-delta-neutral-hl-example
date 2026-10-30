@@ -90,6 +90,11 @@ class AnvilForkContainer:
             RPCEndpoint("anvil_setCode"), [address, Web3.to_hex(code)]
         )
 
+    def set_next_block_timestamp(self, timestamp: int) -> None:
+        self.get_web3().manager.request_blocking(
+            RPCEndpoint("evm_setNextBlockTimestamp"), [timestamp]
+        )
+
     def snapshot(self) -> str:
         return self.get_web3().manager.request_blocking(RPCEndpoint("evm_snapshot"), [])
 

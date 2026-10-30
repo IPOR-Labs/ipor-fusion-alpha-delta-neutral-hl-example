@@ -46,6 +46,8 @@ from tests.conftest import (
     Sandbox,
     assert_fits_small_block,
     deposit_usdc,
+    give_usdc,
+    latest_timestamp,
 )
 from tests.constants import TEST_WALLET
 from tests.test_provisioning import CAPITAL_FLOW, EXPECTED_PRE_HOOKS, PENDING_ACTION
@@ -359,19 +361,35 @@ def test_a_deposit_refreshes_the_hypercore_market(
     assert vault.total_assets_in_market(HYPERCORE_MARKET).call(alpha_ctx) == 0
     install_flat_core_account(anvil)
     amount = Amount(1_000 * 10**hyperevm.USDC_DECIMALS)
+    give_usdc(anvil, amount)
+    funded_sandbox.usdc.approve(funded_sandbox.instance.plasma_vault, amount).send(
+        alpha_ctx
+    )
+    shares_before = vault.balance_of(TEST_WALLET).call(alpha_ctx)
+    # A deposit realizes the management fee accrued up to its block, which
+    # `preview_deposit` ignores: the snapshot's refresh and deposit and the
+    # real deposit all land at one timestamp.
+    deposit_at = latest_timestamp(alpha_ctx) + 1
     stale_shares = vault.preview_deposit(amount).call(alpha_ctx)
     snapshot_id = anvil.snapshot()
+    anvil.set_next_block_timestamp(deposit_at)
     vault.update_markets_balances([HYPERCORE_MARKET]).send(alpha_ctx)
     fresh_shares = vault.preview_deposit(amount).call(alpha_ctx)
+    anvil.set_next_block_timestamp(deposit_at)
+    vault.deposit(amount, TEST_WALLET).send(alpha_ctx)
+    refreshed_shares = vault.balance_of(TEST_WALLET).call(alpha_ctx) - shares_before
     anvil.revert(snapshot_id)
     # The Core value makes a share dearer, so the two prices are told apart.
     assert fresh_shares < stale_shares
     assert vault.total_assets_in_market(HYPERCORE_MARKET).call(alpha_ctx) == 0
-    shares_before = vault.balance_of(TEST_WALLET).call(alpha_ctx)
 
-    receipt = deposit_usdc(anvil, alpha_ctx, funded_sandbox, amount)
+    anvil.set_next_block_timestamp(deposit_at)
+    receipt = vault.deposit(amount, TEST_WALLET).send(alpha_ctx)
     assert_fits_small_block(receipt["gasUsed"])
-    assert vault.balance_of(TEST_WALLET).call(alpha_ctx) - shares_before == fresh_shares
+    assert (
+        vault.balance_of(TEST_WALLET).call(alpha_ctx) - shares_before
+        == refreshed_shares
+    )
     assert vault.total_assets_in_market(HYPERCORE_MARKET).call(alpha_ctx) == (
         CORE_ACCOUNT_USDC
     )
