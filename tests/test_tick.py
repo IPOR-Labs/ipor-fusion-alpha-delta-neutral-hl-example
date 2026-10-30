@@ -409,6 +409,7 @@ def test_the_event_carries_a_perp_rejection() -> None:
     assert logged["perp_uncertain"] is False
     assert logged["perp_cloid"] == cloid_hex(STUB_CLOID)
     assert logged["perp_tx_hash"] is None
+    assert logged["perp_gas_used"] is None
 
 
 def test_the_event_marks_an_uncertain_send_differently() -> None:
@@ -421,6 +422,7 @@ def test_the_event_marks_an_uncertain_send_differently() -> None:
     # The order may have applied, and the cloid is how to find it.
     assert logged["perp_cloid"] == cloid_hex(STUB_CLOID)
     assert logged["perp_tx_hash"] is None
+    assert logged["perp_gas_used"] is None
 
 
 def test_the_event_carries_what_was_sent() -> None:
