@@ -13,9 +13,9 @@ withdraw, and show where the strategy stands.
     uv run vault-admin status [--since 2026-09-29T13:00] [--json]
 
 Mainnet only: every command refuses to run unless `PROVIDER_URL` is HyperEVM
-mainnet (see `refuse_unless_mainnet`). The fork is provisioned by the test
-fixture instead; pointed at a fork, this tool would still toggle the real key's
-big-block flag on Hyper Core, which has no fork.
+mainnet (see `config.refuse_unless_mainnet`). The fork is provisioned by the
+test fixture instead; pointed at a fork, this tool would still toggle the real
+key's big-block flag on Hyper Core, which has no fork.
 
 The key comes from `PRIVATE_KEY` only, never from argv, where it would land in
 shell history. It signs both the EVM transactions and the big-block toggle,
@@ -72,18 +72,18 @@ from delta_neutral_alpha.alpha_bot import (
     SPOT_SHARE,
     SpotLegProtocol,
     format_btc,
+    perp_leg_from_config,
     spot_leg_from_config,
     target_ubtc,
 )
 from delta_neutral_alpha.config import (
     ConfigError,
-    is_local_rpc,
     load_config,
     parse_max_step_usd,
     read_secret,
+    refuse_unless_mainnet,
 )
 from delta_neutral_alpha.core_venue import FundingEntry
-from delta_neutral_alpha.core_venue_hl import CoreVenueHL
 from delta_neutral_alpha.logging_config import units_to_str, usd_to_str
 from delta_neutral_alpha.perp_leg import PerpLeg
 from delta_neutral_alpha.provisioning import (
@@ -127,37 +127,6 @@ REDEEM_MARGIN_S = 60
 # moves it a few units only.
 QUOTE_TOLERANCE_BPS = 10
 BPS_IN_ONE = 10_000
-# What HyperEVM's own node answers to web3_clientVersion ("hyperliquid evm
-# Mainnet"); anvil answers "anvil/v...".
-HYPEREVM_CLIENT_PREFIX = "hyperliquid evm"
-
-
-def refuse_unless_mainnet(
-    provider_url: str, node_identity: Callable[[], tuple[int, str]]
-) -> None:
-    """Raise `ConfigError` unless `provider_url` is a HyperEVM mainnet node.
-
-    Three tells, cheapest first. The URL, before connecting, so a fork that is
-    not running is refused as a fork rather than failing to connect (see
-    `config.is_local_rpc` for its limits). Then the chain id and the client
-    version, from `node_identity`: our anvil fork keeps chain id 999, but
-    reports itself as anvil however it is reached, a Docker service name
-    included, which the URL cannot show."""
-    if is_local_rpc(provider_url):
-        raise ConfigError(
-            f"PROVIDER_URL is a local node ({provider_url}), presumably a fork: "
-            f"this tool acts on mainnet and toggles the key's flag on real Core"
-        )
-    chain_id, client = node_identity()
-    if chain_id != hyperevm.CHAIN_ID:
-        raise ConfigError(
-            f"PROVIDER_URL serves chain {chain_id}, not HyperEVM ({hyperevm.CHAIN_ID})"
-        )
-    if not client.startswith(HYPEREVM_CLIENT_PREFIX):
-        raise ConfigError(
-            f"PROVIDER_URL runs {client!r}, not HyperEVM's node "
-            f"({HYPEREVM_CLIENT_PREFIX!r}...): a fork served at chain id 999?"
-        )
 
 
 def big_blocks_flag(ctx: Web3Context, address: ChecksumAddress) -> bool:
@@ -1489,27 +1458,16 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
     and the signer's withdrawal if the vault has a WithdrawManager: the signer
     is the depositor.
 
-    Read-only, so it is safe to run beside a live bot. Requires `HL_AGENT_KEY`
-    because `CoreVenueHL` is only built from an agent account; neither key
-    signs anything here.
-
-    Refuses a non-mainnet `HL_NETWORK`: `main` checks only the EVM side, and a
-    mainnet vault beside a testnet short prints a delta that looks right.
+    Read-only, so it is safe to run beside a live bot. Core is read through
+    the precompiles of the node `vault_admin.main` has checked is mainnet.
 
     Text with one field per line, or one JSON object (`status_fields`), by
     `json_output`."""
     config = load_config(env)
-    if not config.core_network.is_mainnet:
-        raise ConfigError("HL_NETWORK is not mainnet: the vault is on mainnet")
-    venue = CoreVenueHL.from_account(
-        config.core_network,
-        Account.from_key(read_secret("HL_AGENT_KEY", env)),
-        account_address=config.perp.address,
-    )
     vault = PlasmaVault(config.plasma_vault)
     status = read_status(
         spot_leg_from_config(ctx, config),
-        PerpLeg(venue, config.perp),
+        perp_leg_from_config(ctx, config),
         usdc_decimals=config.spot.usdc_decimals,
         ubtc_decimals=config.spot.ubtc_decimals,
         since_ms=args.since,
@@ -1767,7 +1725,7 @@ def main(argv: list[str], env: Mapping[str, str]) -> int:
         provider_url = env.get("PROVIDER_URL")
         if not provider_url:
             raise ConfigError("PROVIDER_URL is not set")
-        refuse_unless_mainnet(provider_url, lambda: _node_identity(provider_url))
+        refuse_unless_mainnet(provider_url)
         ctx = Web3Context.from_url(
             url=provider_url, private_key=read_secret("PRIVATE_KEY", env)
         )
@@ -1779,12 +1737,6 @@ def main(argv: list[str], env: Mapping[str, str]) -> int:
         # Scrubbed: an RPC URL in a traceback may carry an API key.
         print(scrub_urls(traceback.format_exc()), file=sys.stderr)
         return 1
-
-
-def _node_identity(provider_url: str) -> tuple[int, str]:
-    """Chain id and `web3_clientVersion` of the node at `provider_url`."""
-    web3 = Web3(Web3.HTTPProvider(provider_url))
-    return web3.eth.chain_id, web3.client_version
 
 
 def run() -> int:

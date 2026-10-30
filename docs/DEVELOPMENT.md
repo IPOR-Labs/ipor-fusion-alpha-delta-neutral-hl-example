@@ -26,7 +26,8 @@ editable). The two commands are `[project.scripts]` in `pyproject.toml`:
 - [The Hyper Core venue](#the-hyper-core-venue) – `core_venue.py`,
   `core_venue_hl.py`, `core_venue_vault.py`, `hl_info.py`, `hl_precision.py`,
   `core_scales.py`, `validation.py`: how the bot talks to the exchange the
-  hedge lives on; agent wallets. When changing what the perp leg asks of it.
+  hedge lives on, from the vault's own Core account. When changing what the
+  perp leg asks of it.
 - [Logging](#logging) – `logging_config.py`: structured events, the
   redaction, how to log a new field. When adding a log event or a secret.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
@@ -154,20 +155,26 @@ setting.
   tick, into an `AppConfig`. A bad value raises `ConfigError` naming the
   variable. It takes a mapping, not `os.environ`, so tests pass their own.
 - An empty variable counts as unset.
-- Secrets (`PRIVATE_KEY`, `HL_AGENT_KEY`) are not on `AppConfig`: a frozen
+- Secrets (`SECRET_VARS`: `PRIVATE_KEY`) are not on `AppConfig`: a frozen
   dataclass prints every field, in any traceback. `read_secret` hands each
   one straight to its consumer.
 - Chain facts (tokens, decimals, router, fee tiers) come from `hyperevm.py`,
   never from the environment.
 - Fixed in code, not settings: `PERP_COIN` ("BTC"), `SPOT_MIN_TRADE_USD`
   ($5), `PERP_MIN_TRADE_USD` ($10).
-- Checks across settings (`AppConfig.__post_init__`):
-  - `HL_NETWORK=mainnet` with a loopback or private-address `PROVIDER_URL`
-    is refused: Hyper Core has no forks, so that pairing hedges a forked
-    vault with real orders;
-  - `MAX_STEP_USD` below the larger of the two legs' `min_trade_usd` is
-    refused: every step would clamp to dust.
-- `main.py` calls it once, at startup.
+- `PLASMA_VAULT_ADDRESS` is also `PerpLegConfig.address`: the vault is
+  its own Hyper Core account.
+- Check across settings (`AppConfig.__post_init__`): `MAX_STEP_USD` below
+  the larger of the two legs' `min_trade_usd` is refused, since every step
+  would clamp to dust.
+- `refuse_unless_mainnet(provider_url)`: `ConfigError` unless the node is
+  HyperEVM mainnet, by three tells (a local URL, the chain id, the client
+  version), or when it does not answer. The alpha bot and `vault-admin`
+  both run it before connecting: a fork has no Hyper Core. Its messages
+  name the host only, never the URL (it may carry an API key). Tests pass
+  their own `identify` instead of reading a node.
+- `main.py` calls `load_config` and `refuse_unless_mainnet` once, at
+  startup.
 
 ## The tick loop
 
@@ -256,7 +263,7 @@ When changing how the bot hedges.
 - `PerpLeg.step_towards(target_btc, max_step_usd)`: at most one order
   towards the target short, then a `PerpStepReport`. Same contract as the
   spot leg: call it every tick; each call re-reads the venue.
-- Position: the short held on the master account (`PerpLeg.read_short_btc`,
+- Position: the short held on the hedge account (`PerpLeg.read_short_btc`,
   a positive size, 0 when flat). A long position raises: this leg only ever
   holds a short. So does one on isolated margin (`VenuePerpPosition.is_cross`
   false): nothing tops it up, so a rally could liquidate it while the
@@ -300,8 +307,8 @@ When changing how the bot hedges.
 - `PerpLeg.require_funded`: the account's USD value, or `CoreVenueError`
   when it is not funded. Meant for every tick: it also catches an account
   drained mid-run.
-- `PerpLegConfig.address` must be the account the venue writes on (the
-  master, not the agent wallet); the constructor checks it.
+- `PerpLegConfig.address` must be the account the venue writes on (for
+  the alpha bot, the vault); the constructor checks it.
 - `PerpLeg.funding_received(since_ms)`: the funding payments on the leg's
   coin and account since `since_ms` (epoch milliseconds, inclusive), as
   `FundingEntry` values. The tick does not read it.
@@ -313,11 +320,15 @@ When changing how the bot hedges.
 `core_venue.py`, `core_venue_hl.py`, `core_venue_vault.py`, `hl_info.py`,
 `hl_precision.py`, `core_scales.py`, `validation.py` (argument checks with
 no project imports, also used by `sent_tx.py`): how the bot talks to the
-exchange the hedge lives on; agent wallets. When changing what the perp leg asks of it.
+exchange the hedge lives on, from the vault's own Core account. When changing
+what the perp leg asks of it.
 
 - Hyper Core is Hyperliquid's exchange layer; the BTC perp lives there, not
-  on HyperEVM. It has no contracts: every action is signed JSON posted to
-  the exchange API.
+  on HyperEVM. It has no contracts. Two ways reach it: from HyperEVM, reads
+  through precompiles and writes queued through CoreWriter by a vault's
+  fuses (`CoreVenueVault`, the alpha bot's); or signed JSON posted to the
+  exchange API (`CoreVenueHL`, and the unkeyed info reads every venue
+  shares).
 - Callers use only the `CoreVenue` protocol: reads (`account_value`,
   `venue_position`, `mark_px`, `sz_decimals`, `funding_since`) and writes
   (`order`). A test stub (`tests/core_stubs.py`) or the real exchange can
@@ -347,16 +358,17 @@ exchange the hedge lives on; agent wallets. When changing what the perp leg asks
   `perp_px_decimals`, `PERP_MAX_DECIMALS` (6) - `sz_decimals` decimals),
   `szi_from_raw` (`sz_decimals` decimals, negative for a short) and
   `usd_from_raw` (`USD6_DECIMALS`, 6) convert precompile reads to `Decimal`.
-- `CoreVenueHL` (`core_venue_hl.py`): the implementation, over the official
-  `hyperliquid-python-sdk`. Build it with `CoreVenueHL.from_account(config,
-  wallet, account_address)`.
 - `CoreVenueVault` (`core_venue_vault.py`): a `CoreVenue` for a Plasma
-  Vault's own Core account, from HyperEVM. The bot does not build it.
+  Vault's own Core account, from HyperEVM. The alpha bot and `vault-admin
+  status` build it through `alpha_bot.perp_leg_from_config`.
   - Build it with `CoreVenueVault.from_vault(ctx, vault, coins)`; HyperEVM
-    mainnet only.
+    mainnet only (by chain id, so an anvil fork of it passes).
+  - On a fork, orders stay on the fork (no node relays them to Core), and
+    the precompiles answer empty unless stubbed, so construction raises
+    `CoreVenueError`. The funding ledger is read from the mainnet info API
+    even then: the real history of the vault's address.
   - Core state comes from the read precompiles (the SDK's `HyperCoreReader`);
-    the funding ledger from the info API (`hl_info.funding_since`), as for
-    `CoreVenueHL`.
+    the funding ledger from the info API (`hl_info.funding_since`).
   - Each coin is resolved at construction: the info API gives its asset
     index, Core's `perpAssetInfo` must name it back the same, or construction
     raises. A coin not given there raises on every read.
@@ -381,7 +393,11 @@ exchange the hedge lives on; agent wallets. When changing what the perp leg asks
     `CoreVenueUncertainError`. So does a context with a signer address but
     no private key: the send refuses it, but in a way that cannot be told
     apart from failures after the broadcast. Build `ctx` with the key.
-- Two accounts on Hyper Core:
+- `CoreVenueHL` (`core_venue_hl.py`): a `CoreVenue` for an ordinary Core
+  account, over the official `hyperliquid-python-sdk`; the alpha bot does
+  not use it. **Planned:** `CoreVenueHL` is to be removed. Build it with
+  `CoreVenueHL.from_account(config, wallet, account_address)`. It needs two
+  accounts on Hyper Core:
   - the master account holds the funds and the position; reads take its
     address;
   - an agent (API) wallet signs the writes for it. The master approves the

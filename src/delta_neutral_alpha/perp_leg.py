@@ -51,8 +51,8 @@ class PerpLegConfig:
     floor reintroduces the livelock it exists to prevent."""
 
     coin: str
-    # the holder EOA (the Core *master* account) the reads are about -- not the
-    # agent wallet the venue signs with, which carries no position of its own
+    # the Core account the reads are about: the one holding the margin and the
+    # venue position, which must be the account the venue writes on
     address: str
     # IOC limit offset from the mark: sell below it to increase, buy above it
     # to reduce. Must be wider than one tick (see hl_precision.normalize_px).
@@ -182,12 +182,12 @@ class PerpLeg:
         clock_ns: Callable[[], int] = time.time_ns,
     ):
         # The account we read must be the account the venue writes on. When
-        # they differ -- the agent wallet configured as `address`, a stale
-        # master, a config from another environment -- the read comes back flat
-        # rather than failing, so every tick sees no position, sells the full
-        # gap again, and the short grows without bound: max_step_usd caps a
-        # tick, not the sum. Compared case-insensitively; the two sides come
-        # from different places and need not agree on checksum casing.
+        # they differ -- a venue built for another vault, a config from another
+        # environment -- the read comes back flat rather than failing, so
+        # every tick sees no position, sells the full gap again, and the
+        # short grows without bound: max_step_usd caps a tick, not the sum.
+        # Compared case-insensitively; the two sides come from different
+        # places and need not agree on checksum casing.
         if config.address.lower() != venue.account_address.lower():
             raise CoreVenueError(
                 f"config.address {config.address} is not the account this venue "

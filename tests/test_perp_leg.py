@@ -19,9 +19,9 @@ from delta_neutral_alpha.core_venue import (
 from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpLegConfig, PerpStepReport
 from tests.core_stubs import (
+    ACCOUNT_ADDRESS,
     BTC_SZ_DECIMALS,
     MARK_PX,
-    MASTER_ADDRESS,
     STUB_TX,
     StubVenue,
     funding_entry,
@@ -36,7 +36,7 @@ DEFAULT_MIN_TRADE_USD = Decimal(10)
 def _config(
     min_trade_usd: Decimal = DEFAULT_MIN_TRADE_USD,
     coin: str = "BTC",
-    address: str = MASTER_ADDRESS,
+    address: str = ACCOUNT_ADDRESS,
     perp_slippage_bps: int = SLIPPAGE_BPS,
 ) -> PerpLegConfig:
     return PerpLegConfig(
@@ -408,13 +408,13 @@ def test_construction_refuses_an_account_the_venue_does_not_trade() -> None:
 def test_construction_accepts_a_differently_cased_address() -> None:
     # The two sides come from different places (config file, SDK) and need not
     # agree on checksum casing; only the bytes matter.
-    venue = StubVenue(account_address=MASTER_ADDRESS.upper().replace("0X", "0x"))
+    venue = StubVenue(account_address=ACCOUNT_ADDRESS.upper().replace("0X", "0x"))
     PerpLeg(venue, _config())  # does not raise
 
 
 def test_reads_and_orders_use_the_configured_account_and_coin() -> None:
     # The stub answers every read the same way, so without this a leg that
-    # hardcoded "BTC", or read the agent wallet instead of the master, would
+    # hardcoded "BTC", or read another account than the configured one, would
     # pass every other test in this file.
     address = "0x" + "12" * 20
     venue = StubVenue(account_address=address, position=None)
@@ -479,5 +479,5 @@ def test_funding_received_is_this_leg_s_coin_on_this_leg_s_account() -> None:
         (2_000, Decimal("-0.000445")),
     ]
     assert [(r.method, r.address) for r in venue.reads] == [
-        ("funding_since", MASTER_ADDRESS)
+        ("funding_since", ACCOUNT_ADDRESS)
     ]

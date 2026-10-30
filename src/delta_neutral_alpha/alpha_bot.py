@@ -29,6 +29,7 @@ from structlog.typing import FilteringBoundLogger
 
 from delta_neutral_alpha.config import AppConfig
 from delta_neutral_alpha.core_venue import cloid_hex
+from delta_neutral_alpha.core_venue_vault import CoreVenueVault
 from delta_neutral_alpha.logging_config import get_logger, units_to_str, usd_to_str
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
 from delta_neutral_alpha.sent_tx import SentTx
@@ -250,6 +251,17 @@ def spot_leg_from_config(ctx: Web3Context, config: AppConfig) -> SpotLeg:
     )
 
 
+def perp_leg_from_config(ctx: Web3Context, config: AppConfig) -> PerpLeg:
+    """The perp leg on the configured vault's own Hyper Core account,
+    ordering through the vault's `execute` signed by `ctx`.
+
+    Network-bound: resolves the leg's coin on Core. Raises `ValueError` off
+    HyperEVM mainnet and `CoreVenueError` when Core cannot be read (an
+    unstubbed fork among others)."""
+    venue = CoreVenueVault.from_vault(ctx, config.plasma_vault, [config.perp.coin])
+    return PerpLeg(venue, config.perp)
+
+
 class AlphaBot:
     """The strategy tick, wired over both legs.
 
@@ -284,7 +296,7 @@ class AlphaBot:
             coin=self._config.perp.coin,
             short_btc=format_btc(short_btc),
             leverage=self._perp.read_leverage(),
-            master=self._config.perp.address,
+            account=self._config.perp.address,
             max_step_usd=usd_to_str(self._config.max_step_usd),
             tick_s=self._config.tick_seconds,
         )

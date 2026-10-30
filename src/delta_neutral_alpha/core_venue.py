@@ -276,12 +276,12 @@ class CoreVenueUncertainError(CoreVenueError):
 def require_funded(venue: CoreVenue, address: str) -> Decimal:
     """Assert `address` has a funded Core account, returning its value.
 
-    Call this at startup, before anything is signed. Two distinct mistakes read
-    as a zero rather than an error -- an address with no Core account (never
-    funded) and an agent address passed where the master belongs -- and both
-    then surface at the first order as "does not exist", which looks like a
-    signing bug and is debugged as one. This turns them into one clear failure
-    at the point where the address is still in view.
+    Call this at startup, before anything is signed. An address with no Core
+    account (never funded, or not the account that holds the margin) reads as
+    a zero rather than an error, and then surfaces at the first order as "does
+    not exist", which looks like a signing bug and is debugged as one. This
+    turns it into one clear failure at the point where the address is still in
+    view.
 
     Takes the Protocol, not the wrapper, so a stubbed venue can exercise the
     startup path too."""
@@ -289,6 +289,7 @@ def require_funded(venue: CoreVenue, address: str) -> Decimal:
     if value <= 0:
         raise CoreVenueError(
             f"{address} has no funded Core account (account_value {value}); "
-            f"deposit first, and check this is the master account, not the agent"
+            f"deposit margin to its Perps balance first, and check this is the "
+            f"account that holds it"
         )
     return value

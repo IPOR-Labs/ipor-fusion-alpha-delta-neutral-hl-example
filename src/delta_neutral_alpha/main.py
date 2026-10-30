@@ -2,20 +2,23 @@ import os
 import sys
 
 from dotenv import load_dotenv
-from eth_account import Account
 from ipor_fusion import Web3Context
 
-from delta_neutral_alpha.alpha_bot import AlphaBot, check_signer_gas
+from delta_neutral_alpha.alpha_bot import (
+    AlphaBot,
+    check_signer_gas,
+    perp_leg_from_config,
+)
 from delta_neutral_alpha.config import (
     ConfigError,
     apply_log_settings,
     load_config,
     load_log_settings,
     read_secret,
+    refuse_unless_mainnet,
 )
-from delta_neutral_alpha.core_venue_hl import CoreVenueHL
+from delta_neutral_alpha.core_venue import CoreVenueError
 from delta_neutral_alpha.logging_config import get_logger
-from delta_neutral_alpha.perp_leg import PerpLeg
 from delta_neutral_alpha.scheduler import Scheduler
 
 logger = get_logger("main")
@@ -37,6 +40,9 @@ def main() -> None:
     configure_logging()
     try:
         config = load_config(os.environ)
+        # Before connecting for real: a fork has no Hyper Core, and refusing
+        # it here names the reason instead of failing on an empty precompile.
+        refuse_unless_mainnet(config.provider_url)
     except ConfigError as exc:
         logger.error(
             "configuration error",
@@ -45,17 +51,24 @@ def main() -> None:
         )
         exit(1)
 
-    # Both keys go straight from the environment into the object that signs
-    # with them and are never held anywhere else -- see config.py's docstring.
+    # The key goes straight from the environment into the object that signs
+    # with it and is never held anywhere else -- see config.py's docstring.
     ctx = Web3Context.from_url(
         url=config.provider_url,
         private_key=read_secret("PRIVATE_KEY", os.environ),
     )
-    venue = CoreVenueHL.from_account(
-        config.core_network,
-        Account.from_key(read_secret("HL_AGENT_KEY", os.environ)),
-        account_address=config.perp.address,
-    )
+    try:
+        perp = perp_leg_from_config(ctx, config)
+    # Its ValueError (not HyperEVM mainnet) cannot fire past
+    # refuse_unless_mainnet above.
+    except CoreVenueError as exc:
+        logger.error(
+            "venue error",
+            error=str(exc),
+            hint="Hyper Core could not be read (info API down, or the coin did "
+            "not resolve); rerun once it answers",
+        )
+        exit(1)
 
     # The free read before the signed write: a signer with no gas should stop
     # the operator here, not at the first rebalance.
@@ -63,7 +76,7 @@ def main() -> None:
 
     bot = AlphaBot.from_config(
         ctx=ctx,
-        venue_perp=PerpLeg(venue, config.perp),
+        venue_perp=perp,
         config=config,
     )
     bot.start()

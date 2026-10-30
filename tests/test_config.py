@@ -19,12 +19,17 @@ from delta_neutral_alpha.config import (
     LogSettings,
     load_config,
     load_log_settings,
+    node_identity,
     parse_max_step_usd,
     read_secret,
+    refuse_unless_mainnet,
 )
+from delta_neutral_alpha.hyperevm import CHAIN_ID
+from tests.core_stubs import ACCOUNT_ADDRESS
 
-MASTER = "0x" + "ab" * 20
-VAULT = "0x" + "cd" * 20
+# The stub venue's account, so a `PerpLeg` built from `env()` constructs
+# against a default `StubVenue`.
+VAULT = ACCOUNT_ADDRESS
 
 
 def env(**overrides: str) -> dict[str, str]:
@@ -32,10 +37,7 @@ def env(**overrides: str) -> dict[str, str]:
     base = {
         "PROVIDER_URL": "https://rpc.hyperliquid.xyz/evm",
         "PLASMA_VAULT_ADDRESS": VAULT,
-        "HL_MASTER_ADDRESS": MASTER,
-        "HL_NETWORK": "mainnet",
         "PRIVATE_KEY": "0x" + "11" * 32,
-        "HL_AGENT_KEY": "0x" + "22" * 32,
     }
     base.update(overrides)
     return base
@@ -46,8 +48,10 @@ def test_defaults_apply_when_optional_vars_are_absent() -> None:
     assert config.tick_seconds == DEFAULT_TICK_SECONDS
     assert config.max_step_usd == DEFAULT_MAX_STEP_USD
     assert config.perp.perp_slippage_bps == DEFAULT_SLIPPAGE_BPS
-    # Checksummed on the way through `_parse_address`; the leg compares lowered.
-    assert config.perp.address.lower() == MASTER
+    # The vault is the perp leg's Core account. Checksummed on the way
+    # through `_parse_address`; the leg compares lowered.
+    assert config.perp.address == config.plasma_vault
+    assert config.perp.address.lower() == VAULT
 
 
 def test_optional_vars_are_parsed_when_present() -> None:
@@ -76,7 +80,7 @@ def test_every_missing_var_is_reported_at_once() -> None:
     # them one rerun at a time.
     with pytest.raises(ConfigError) as caught:
         load_config({})
-    for name in ("PROVIDER_URL", "PLASMA_VAULT_ADDRESS", "HL_MASTER_ADDRESS"):
+    for name in ("PROVIDER_URL", "PLASMA_VAULT_ADDRESS", "PRIVATE_KEY"):
         assert name in str(caught.value)
 
 
@@ -111,21 +115,17 @@ def test_a_non_finite_max_step_raises(bad: str) -> None:
         load_config(env(MAX_STEP_USD=bad))
 
 
-def test_a_bad_vault_address_raises() -> None:
-    with pytest.raises(ConfigError, match="PLASMA_VAULT_ADDRESS"):
-        load_config(env(PLASMA_VAULT_ADDRESS="not-an-address"))
-
-
 @pytest.mark.parametrize(
     "bad",
     [
+        "not-an-address",
         "0xdeadbeef",  # right shape, wrong length
         "0x" + "zz" * 20,  # right length, not hex -- passes PerpLegConfig alone
     ],
 )
-def test_a_bad_master_address_names_its_variable(bad: str) -> None:
-    with pytest.raises(ConfigError, match="HL_MASTER_ADDRESS"):
-        load_config(env(HL_MASTER_ADDRESS=bad))
+def test_a_bad_vault_address_names_its_variable(bad: str) -> None:
+    with pytest.raises(ConfigError, match="PLASMA_VAULT_ADDRESS"):
+        load_config(env(PLASMA_VAULT_ADDRESS=bad))
 
 
 @pytest.mark.parametrize("bad", ["0", "-1", "10000"])
@@ -156,80 +156,25 @@ def test_the_default_cap_clears_the_dust_floor() -> None:
     assert load_config(env()).max_step_usd > PERP_MIN_TRADE_USD
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "http://127.0.0.1:8545",
-        "http://localhost:8545",
-        "http://0.0.0.0:8545",
-        "http://192.168.1.50:8545",
-        "http://10.0.0.7:8545",
-    ],
-)
-def test_mainnet_core_against_a_local_node_is_refused(url: str) -> None:
-    """The pairing that shorts real BTC against fork spot.
-
-    Hyper Core has no forks and no chain id to check, and our anvil fork keeps
-    HyperEVM's own chain id 999, so nothing downstream can tell a forked vault
-    from the real one. This is the only place the two halves are compared."""
-    with pytest.raises(ConfigError, match="local PROVIDER_URL"):
-        load_config(env(HL_NETWORK="mainnet", PROVIDER_URL=url))
-
-
-def test_the_refusal_names_the_host_and_not_a_keyed_url() -> None:
-    # An RPC URL may carry an API key, and this message goes to the log.
-    url = "http://192.168.1.50:8545/v2/s3cr3t"
-    with pytest.raises(ConfigError) as caught:
-        load_config(env(HL_NETWORK="mainnet", PROVIDER_URL=url))
-    assert "192.168.1.50" in str(caught.value)
-    assert "s3cr3t" not in str(caught.value)
-
-
-@pytest.mark.parametrize("url", ["http://127.0.0.1:8545", "http://localhost:8545"])
-def test_testnet_core_against_a_local_node_is_fine(url: str) -> None:
-    assert not load_config(
-        env(HL_NETWORK="testnet", PROVIDER_URL=url)
-    ).core_network.is_mainnet
-
-
-def test_mainnet_core_against_a_remote_node_is_fine() -> None:
-    assert load_config(env(HL_NETWORK="mainnet")).core_network.is_mainnet
-
-
-@pytest.mark.parametrize("value", ["MAINNET", " mainnet ", "testnet"])
-def test_the_network_name_is_case_and_space_insensitive(value: str) -> None:
-    config = load_config(env(HL_NETWORK=value, PROVIDER_URL="https://example.invalid"))
-    assert config.core_network.is_mainnet == (value.strip().lower() == "mainnet")
-
-
-@pytest.mark.parametrize("bad", ["main", "prod", "fork", "1"])
-def test_an_unknown_network_raises(bad: str) -> None:
-    with pytest.raises(ConfigError, match="HL_NETWORK"):
-        load_config(env(HL_NETWORK=bad))
-
-
-def test_the_network_has_no_default() -> None:
-    # The one variable with no safe default: "mainnet" is where the money is,
-    # so a value nobody typed is exactly how a test run signs real orders.
-    broken = env()
-    del broken["HL_NETWORK"]
-    with pytest.raises(ConfigError, match="HL_NETWORK"):
-        load_config(broken)
-
-
 def test_secrets_are_not_stored_on_the_config() -> None:
     """A frozen dataclass prints every field it holds, and this one lives for
     the length of the process -- so a traceback anywhere in the tick loop must
-    not be able to print the keys."""
-    config = load_config(env(PRIVATE_KEY="0xsecret1", HL_AGENT_KEY="0xsecret2"))
+    not be able to print the key."""
+    config = load_config(env(PRIVATE_KEY="0xsecret1"))
     assert "0xsecret1" not in repr(config)
-    assert "0xsecret2" not in repr(config)
 
 
-def test_a_missing_secret_is_reported_at_load_not_at_first_use() -> None:
+@pytest.mark.parametrize("value", [None, ""], ids=["absent", "empty"])
+def test_a_missing_secret_is_reported_at_load_not_at_first_use(
+    value: str | None,
+) -> None:
+    # Empty is what `.env.example` ships, and counts as unset.
     broken = env()
-    del broken["HL_AGENT_KEY"]
-    with pytest.raises(ConfigError, match="HL_AGENT_KEY"):
+    if value is None:
+        del broken["PRIVATE_KEY"]
+    else:
+        broken["PRIVATE_KEY"] = value
+    with pytest.raises(ConfigError, match="PRIVATE_KEY"):
         load_config(broken)
 
 
@@ -303,3 +248,58 @@ def test_max_step_usd_alone_refuses_what_the_bot_refuses(raw: str):
 
 def test_max_step_usd_alone_accepts_the_dust_floor():
     assert parse_max_step_usd({"MAX_STEP_USD": "10"}) == PERP_MIN_TRADE_USD
+
+
+# --- refusing anything but HyperEVM mainnet ---------------------------------
+
+MAINNET_RPC = "https://rpc.hyperliquid.xyz/evm"
+MAINNET_NODE = (CHAIN_ID, "hyperliquid evm Mainnet")
+
+
+def test_refuses_another_chain() -> None:
+    with pytest.raises(ConfigError, match="not HyperEVM"):
+        refuse_unless_mainnet(MAINNET_RPC, lambda: (1, "hyperliquid evm Mainnet"))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost:8545",
+        "http://127.0.0.1:8545",
+        "http://0.0.0.0:8545",
+        "http://10.0.0.2:8545",
+        "http://192.168.1.50:8545",
+    ],
+)
+def test_refuses_a_local_node_before_connecting(url: str) -> None:
+    def identify() -> tuple[int, str]:
+        raise AssertionError("refused before connecting")
+
+    # Our anvil fork keeps chain id 999: the URL is the only tell here.
+    with pytest.raises(ConfigError, match="local node"):
+        refuse_unless_mainnet(url, identify)
+
+
+def test_refuses_a_node_that_is_not_hyperevm_s() -> None:
+    # Chain id 999 alone proves nothing: our anvil fork keeps it.
+    with pytest.raises(ConfigError, match="not HyperEVM's node"):
+        refuse_unless_mainnet(MAINNET_RPC, lambda: (CHAIN_ID, "anvil/v1.0.0"))
+
+
+def test_accepts_mainnet() -> None:
+    refuse_unless_mainnet(MAINNET_RPC, lambda: MAINNET_NODE)
+
+
+def test_the_refusal_names_the_host_and_not_a_keyed_url() -> None:
+    # An RPC URL may carry an API key, and the message reaches a terminal.
+    with pytest.raises(ConfigError) as caught:
+        refuse_unless_mainnet("http://192.168.1.50:8545/v2/s3cr3t")
+    assert "192.168.1.50" in str(caught.value)
+    assert "s3cr3t" not in str(caught.value)
+
+
+def test_a_node_that_does_not_answer_is_a_config_error() -> None:
+    # Nothing listens on port 1; the keyed path must not reach the message.
+    with pytest.raises(ConfigError, match="did not answer") as caught:
+        node_identity("http://127.0.0.1:1/v2/s3cr3t")
+    assert "s3cr3t" not in str(caught.value)

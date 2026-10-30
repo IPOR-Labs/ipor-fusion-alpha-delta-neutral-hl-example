@@ -40,8 +40,12 @@ from web3 import Web3
 from web3.exceptions import TimeExhausted
 from web3.types import RPCEndpoint, Timestamp
 
-from delta_neutral_alpha import hyperevm
-from delta_neutral_alpha.config import ConfigError
+from delta_neutral_alpha import config, hyperevm, vault_admin
+from delta_neutral_alpha.config import (
+    ConfigError,
+    node_identity,
+    refuse_unless_mainnet,
+)
 from delta_neutral_alpha.core_venue import FundingEntry
 from delta_neutral_alpha.perp_leg import PerpLeg
 from tests import core_precompiles, price_feed
@@ -56,7 +60,6 @@ from tests.conftest import (
 )
 from tests.constants import TEST_WALLET
 from tests.core_stubs import StubVenue, funding_entry, short_position
-from tests.test_config import env
 from tests.test_sandbox import (
     CORE_ACCOUNT_USDC,
     CORE_PERP_ACCOUNT_VALUE_USDC,
@@ -83,14 +86,12 @@ from delta_neutral_alpha.vault_admin import (
     VaultWithdrawReads,
     WithdrawalStatus,
     _address,
-    _node_identity,
     big_blocks_flag,
     cmd_deposit,
     cmd_provision,
     cmd_redeem,
     cmd_release,
     cmd_request_withdraw,
-    cmd_status,
     cmd_verify,
     format_age,
     format_funding,
@@ -116,7 +117,6 @@ from delta_neutral_alpha.vault_admin import (
     usdc_str,
     refuse_if_quote_moved,
     refuse_unless_idle_pays,
-    refuse_unless_mainnet,
     refuse_unless_redeemable,
     report,
     set_big_blocks,
@@ -126,8 +126,6 @@ from delta_neutral_alpha.vault_admin import (
     withdraw_reads,
 )
 
-MAINNET_RPC = "https://rpc.hyperliquid.xyz/evm"
-MAINNET_NODE = (hyperevm.CHAIN_ID, "hyperliquid evm Mainnet")
 SIGNER = Web3.to_checksum_address("0x" + "ab" * 20)
 
 
@@ -189,35 +187,28 @@ def ctx_answering(response: dict) -> Web3Context:
 # --- refusing anything but mainnet -----------------------------------------
 
 
-def test_refuses_another_chain():
-    with pytest.raises(ConfigError, match="not HyperEVM"):
-        refuse_unless_mainnet(MAINNET_RPC, lambda: (1, "hyperliquid evm Mainnet"))
-
-
-@pytest.mark.parametrize(
-    "url", ["http://localhost:8545", "http://127.0.0.1:8545", "http://10.0.0.2:8545"]
-)
-def test_refuses_a_local_node_before_connecting(url: str):
-    def node_identity() -> tuple[int, str]:
-        raise AssertionError("refused before connecting")
-
-    # Our anvil fork keeps chain id 999: the URL is the only tell here.
-    with pytest.raises(ConfigError, match="local node"):
-        refuse_unless_mainnet(url, node_identity)
-
-
-def test_accepts_mainnet():
-    refuse_unless_mainnet(MAINNET_RPC, lambda: MAINNET_NODE)
-
-
 def test_refuses_a_fork_behind_a_hostname(anvil: AnvilForkContainer):
     # A Docker service name looks remote and the fork answers chain id 999;
     # only the client version gives it away. Asked of the real anvil node, so
     # a change in what anvil calls itself fails here, not on mainnet.
     with pytest.raises(ConfigError, match="not HyperEVM's node"):
         refuse_unless_mainnet(
-            "http://anvil:8545", lambda: _node_identity(anvil.http_url)
+            "http://anvil:8545", lambda: node_identity(anvil.http_url)
         )
+
+
+def test_a_node_that_does_not_answer_is_refused_without_the_url(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    def unreachable(_url: str) -> tuple[int, str]:
+        raise ConfigError("PROVIDER_URL (rpc.example) did not answer: ConnectionError")
+
+    monkeypatch.setattr(config, "node_identity", unreachable)
+    env = {"PROVIDER_URL": "https://rpc.example/v2/s3cr3t", "PRIVATE_KEY": "0x01"}
+    assert vault_admin.main(["big-blocks-off"], env) == 2
+    err = capsys.readouterr().err
+    assert "did not answer" in err
+    assert "s3cr3t" not in err
 
 
 # --- reading the flag -------------------------------------------------------
@@ -1637,14 +1628,6 @@ def test_status_reads_the_hedge_s_coin_from_since_on():
         (2_000, Decimal("0.000091")),
         (3_000, Decimal("0.000445")),
     ]
-
-
-def test_status_refuses_a_testnet_core():
-    """Before any venue is built: the refusal must not depend on reaching Core."""
-    with pytest.raises(ConfigError, match="HL_NETWORK"):
-        cmd_status(
-            Namespace(since=0), cast(Web3Context, None), env(HL_NETWORK="testnet")
-        )
 
 
 @pytest.mark.parametrize(

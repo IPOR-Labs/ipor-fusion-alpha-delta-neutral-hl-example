@@ -7,7 +7,7 @@ How to set up and run the alpha bot. To change or extend it, read
 
 - [Install](#install) – software and dependencies. For a new checkout.
 - [Configuration](#configuration) – the `.env` file, every variable, the
-  Hyper Core accounts, where the keys belong. Before the first run.
+  vault's Hyper Core account, where the key belongs. Before the first run.
 - [Creating and funding the vault](#creating-and-funding-the-vault) –
   `vault-admin`: create the Plasma Vault on HyperEVM mainnet, check it,
   deposit, withdraw, show both legs; the Hyper Core market and its guards;
@@ -63,12 +63,9 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 
 | Variable | Meaning | Required |
 |---|---|---|
-| `PROVIDER_URL` | HyperEVM RPC endpoint (fork or mainnet: see `.env.example`) | yes |
+| `PROVIDER_URL` | HyperEVM mainnet RPC endpoint; a local fork has no Hyper Core, so startup stops there | yes |
 | `PRIVATE_KEY` | key of the alpha bot signer: pays gas in HYPE, holds the vault's ALPHA role | yes |
-| `PLASMA_VAULT_ADDRESS` | the Plasma Vault | yes |
-| `HL_NETWORK` | Hyper Core network: `mainnet` or `testnet` | yes, no default |
-| `HL_AGENT_KEY` | key of the agent wallet that signs Hyper Core orders | yes |
-| `HL_MASTER_ADDRESS` | the Hyper Core account holding the margin and the short | yes |
+| `PLASMA_VAULT_ADDRESS` | the Plasma Vault; also its own Hyper Core account, which holds the margin and the short | yes |
 | `SCHEDULE_INTERVAL_SECONDS` | seconds between ticks, at least 1 | no (default 60) |
 | `MAX_STEP_USD` | largest USD notional either leg moves in one tick; also sizes the vault's per-order cap (see [The Hyper Core market](#the-hyper-core-market)) | no (default 25) |
 | `PERP_SLIPPAGE_BPS` | limit price distance from the mark price of the perp's orders, 1-9999 bps | no (default 50) |
@@ -80,62 +77,51 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 
 Refused at startup:
 
-- `HL_NETWORK=mainnet` with a local `PROVIDER_URL` (localhost, loopback or
-  private address). Hyper Core has no forks: the hedge would trade for real
-  against a vault on a fork. Use `testnet` against a fork. A fork behind a
-  public address is not detected.
 - `MAX_STEP_USD` below `PERP_MIN_TRADE_USD` ($10), the larger of the two
   legs' minimum trades (spot: `SPOT_MIN_TRADE_USD`, $5): every step would
   be too small to send, and nothing would ever trade.
 
-### Hyper Core: master account and agent wallet
+### Hyper Core: the vault's own account
 
-- Hyper Core is Hyperliquid's exchange; the short lives there. Two accounts:
-  - the master account (`HL_MASTER_ADDRESS`): holds the margin and the
-    short;
-  - an agent (API) wallet (`HL_AGENT_KEY`): signs orders for the master,
-    holds no funds. Approve it on Hyperliquid from the master account.
-    Approvals expire: note the date.
-- Startup checks that the agent is approved for the master. If not, it
-  stops and lists the agents it found, with their expiry. A missing
-  approval, an expired one and the wrong `HL_NETWORK` otherwise all look
-  the same: "account does not exist".
-- The margin is the master account's Perps balance. Hyper Core keeps Spot
+- Hyper Core is Hyperliquid's exchange; the short lives there, on the
+  vault's own Core account: its address is `PLASMA_VAULT_ADDRESS` (Fusion
+  market 55, see [The Hyper Core market](#the-hyper-core-market)). No
+  other account and no other key: an order is the vault's `execute`,
+  signed by the alpha bot signer, so both legs go through `PROVIDER_URL`.
+- The margin is the vault account's Perps balance. Hyper Core keeps Spot
   and Perps balances apart; USDC in Spot does not count. Startup, and every
   tick, stop if the Perps account value is 0.
-- The alpha bot does not move funds from the vault to Hyper Core: deposit
-  the margin yourself before the first run. The short's notional follows
-  the vault's spot position (see [Running](#running)); it needs at least
-  notional / leverage of margin, plus room for BTC to rise. The alpha bot
-  does not set the leverage: it is whatever the master account holds for
-  BTC on Hyper Core (Core's default unless you change it there). `bot
-  started` logs it as `leverage` (null while the short is flat).
-- Keep BTC on cross margin (Core's default) on the master account. On
-  isolated margin only the position's own margin backs it, and the alpha
-  bot does not top that up. Startup and every tick stop with an error on
-  an isolated short. Core shows the mode only on an open position: on a
-  flat account set to isolated, the first order opens an isolated short,
-  and the next tick stops. `vault-admin status` still shows the short.
+- **Planned:** the alpha bot tops the margin up from the vault's USDC.
+  Until then it moves no funds to Hyper Core: before the first run, move
+  the margin yourself with the vault's deposit and margin fuses (`execute`
+  as the alpha bot signer; no `vault-admin` command does it). The short's
+  notional follows the vault's spot position (see [Running](#running)); it
+  needs at least notional / leverage of margin, plus room for BTC to rise.
+- The alpha bot does not set the leverage: it is whatever the vault's
+  account holds for BTC on Hyper Core, Core's default, since CoreWriter has
+  no action to change it. `bot started` logs it as `leverage` (null while
+  the short is flat).
+- CoreWriter has no margin-mode action either, so BTC stays on cross
+  margin (Core's default). An isolated short is backed by its own margin
+  only, which the alpha bot does not top up: startup and every tick stop
+  with an error on one.
 
 ### The keys
 
-- The alpha bot reads two keys from the environment: `PRIVATE_KEY` (the
-  alpha bot signer) and `HL_AGENT_KEY` (the agent wallet). `.env` supplies
-  them. So keys in `.env` sit in a file inside the repository directory.
-- `.gitignore` stops only `git add`. It does not stop `git add -f`,
-  `git stash`, a tarball or `scp -r` of the directory, an editor backup, a
-  Docker `COPY . .`, or a bind-mounted directory.
-- So `.env` holds burner keys only. A key that controls real value goes
-  into the environment for the run (exported, or injected by your secret
-  store), never into the directory.
-- Neither key is stored in the parsed configuration (`config.AppConfig`),
-  which a traceback could print: each goes straight to the object that
-  signs with it. That is not containment: those objects (`Web3Context`,
-  the Hyperliquid SDK's `Exchange`) hold their key while the process runs.
-- `.env.example` ships anvil's account #0: a public key, for a local fork
-  only. Never fund it. Its `PROVIDER_URL` is empty on purpose: a mainnet
-  endpoint next to this key would sign mainnet transactions with a key
-  everybody has.
+- The alpha bot reads one key from the environment: `PRIVATE_KEY` (the
+  alpha bot signer). It runs on mainnet only and holds the vault's roles,
+  so it always controls real value.
+- So it goes into the environment for the run (exported, or injected by
+  your secret store), never into `.env`: `.env` sits inside the repository
+  directory, and `.gitignore` stops only `git add`. It does not stop
+  `git add -f`, `git stash`, a tarball or `scp -r` of the directory, an
+  editor backup, a Docker `COPY . .`, or a bind-mounted directory.
+- The key is not stored in the parsed configuration (`config.AppConfig`),
+  which a traceback could print: it goes straight to the object that signs
+  with it. That is not containment: that object (`Web3Context`) holds the
+  key while the process runs.
+- `.env.example` ships no key: `PRIVATE_KEY` is empty, and startup refuses
+  it unset.
 
 ## Creating and funding the vault
 
@@ -254,11 +240,8 @@ and the rest at any time.
   or `.env`), plus the optional `MAX_STEP_USD` for all but `big-blocks-off`
   (`verify` runs inside the others).
   `status` reads the alpha bot's whole configuration
-  ([Configuration](#configuration)), `HL_AGENT_KEY` included: the
-  configuration requires it, and `status` builds the Hyper Core client
-  from the agent wallet, though nothing is signed with it. `status`
-  refuses an `HL_NETWORK` other than mainnet: a mainnet vault beside a
-  testnet short would print a plausible delta.
+  ([Configuration](#configuration)) and the vault's Hyper Core account
+  through the read precompiles; it signs nothing.
 - The alpha bot signer becomes the vault's owner and holds every role
   `provision` grants: one key creates the vault and runs the alpha bot. The
   vault itself also holds one of them, `UPDATE_MARKETS_BALANCES_ROLE` (see
@@ -357,10 +340,8 @@ is its own Hyper Core account. For anyone choosing `V` or changing
   refuse too, until the substrates are re-granted or `MAX_STEP_USD` is
   lowered again. `vault-admin` refuses a `MAX_STEP_USD` below the dust
   floor (`PERP_MIN_TRADE_USD`, $10), as the alpha bot does.
-- **Planned:** the alpha bot hedges through this market instead of the
-  agent wallet (see [Hyper Core: master account and agent
-  wallet](#hyper-core-master-account-and-agent-wallet)); until then, the
-  market is set up but unused.
+- The alpha bot hedges through this market (see [Hyper Core: the vault's
+  own account](#hyper-core-the-vaults-own-account)).
 
 ### Withdrawing
 
@@ -409,7 +390,7 @@ against the WithdrawManager the vault names. Each runs `verify` first, as
 - HyperEVM makes two kinds of blocks: small ones (3M gas, about one per
   second) and big ones (30M gas, about one per minute). An address's
   transactions all go into one kind, set by a per-address flag on Hyper
-  Core. The key itself signs the change (not an agent wallet).
+  Core. The key itself signs the change.
 - The clone (about 9M gas) fits only a big block. `provision` turns the
   signer's flag on, clones, and turns it off again, whatever happens.
   Everything else fits small blocks.
@@ -427,8 +408,16 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 
 - `uv run alpha-bot`
 - Startup, in order:
-  1. parse the configuration (see [Configuration](#configuration));
-  2. connect to Hyper Core; check the agent wallet is approved;
+  1. parse the configuration (see [Configuration](#configuration)), and
+     refuse a `PROVIDER_URL` that is not HyperEVM mainnet, as `vault-admin`
+     does: a local URL, a chain id other than 999, a node whose client
+     version is not HyperEVM's (anvil reports itself as anvil), or one that
+     does not answer. A bad configuration and a refused node both log
+     `configuration error` and exit with status 1;
+  2. resolve BTC on the vault's Hyper Core account: the info API's asset
+     index must be the one Core's precompile names BTC. When Core cannot be
+     read (info API down, BTC not resolved) it logs `venue error` (field
+     `error`) and exits with status 1;
   3. check the alpha bot signer's HYPE: a warning below
      `MIN_BATCHES_OF_GAS` (20) batches, where batches = balance /
      (`GAS_PER_BATCH` (1.6M) x gas price, at least `MIN_GAS_PRICE_WEI`,
@@ -474,7 +463,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
   web3 would log every request's URL, API key included.
 - Masked in every field and in the rendered line (`[redacted:<NAME>]` or a
   shortened form):
-  - the values of `PRIVATE_KEY` and `HL_AGENT_KEY`, and of every
+  - the value of `PRIVATE_KEY`, and of every
     environment variable whose name looks secret (`TOKEN`, `SECRET`,
     `PASSWORD`, `PRIVATE_KEY`, `API_KEY`, `PROVIDER_URL`, ...); a hex key
     in any spelling (with or without `0x`, any case, or as raw `bytes`);

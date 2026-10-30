@@ -7,7 +7,7 @@ supposed to hedge.
 
 Secrets are deliberately absent from `AppConfig`. A frozen dataclass prints
 every field it holds, and this one lives for the length of the process, so a
-traceback anywhere in the tick loop would print the keys. `load_config` checks
+traceback anywhere in the tick loop would print a key. `load_config` checks
 that the secret variables are *set* (so one startup failure lists everything
 missing) and `read_secret` hands the raw string straight to the signer that
 consumes it, without it ever being stored.
@@ -20,6 +20,7 @@ way to lose money that no amount of validation catches.
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Mapping
@@ -32,7 +33,6 @@ from web3 import Web3
 from delta_neutral_alpha import dex
 from delta_neutral_alpha import hyperevm
 from delta_neutral_alpha import logging_config
-from delta_neutral_alpha.core_venue import NetworkConfig
 from delta_neutral_alpha.perp_leg import PerpLegConfig
 from delta_neutral_alpha.spot_leg import SpotLegConfig
 
@@ -65,19 +65,9 @@ DEFAULT_TICK_SECONDS = 60
 DEFAULT_SLIPPAGE_BPS = 50
 DEFAULT_MAX_STEP_USD = Decimal(25)
 
-CORE_NETWORKS = {"mainnet": NetworkConfig.mainnet, "testnet": NetworkConfig.testnet}
-
 # Read from the environment but never stored: see the module docstring.
-SECRET_VARS = ("PRIVATE_KEY", "HL_AGENT_KEY")
-REQUIRED_VARS = (
-    "PROVIDER_URL",
-    "PLASMA_VAULT_ADDRESS",
-    "HL_MASTER_ADDRESS",
-    # Required rather than defaulted, and the one variable with no safe
-    # default: "mainnet" is where the money is, and a default nobody typed is
-    # exactly how a test run ends up signing real orders.
-    "HL_NETWORK",
-)
+SECRET_VARS = ("PRIVATE_KEY",)
+REQUIRED_VARS = ("PROVIDER_URL", "PLASMA_VAULT_ADDRESS")
 
 
 class ConfigError(RuntimeError):
@@ -94,7 +84,6 @@ class AppConfig:
 
     provider_url: str
     plasma_vault: PlasmaVaultAddress
-    core_network: NetworkConfig
     tick_seconds: int
     max_step_usd: Decimal
     spot: SpotLegConfig
@@ -104,25 +93,6 @@ class AppConfig:
         if self.tick_seconds < 1:
             raise ConfigError(
                 f"SCHEDULE_INTERVAL_SECONDS must be at least 1; got {self.tick_seconds}"
-            )
-        # The two halves of the strategy must be on the same side of the
-        # real-money line. Hyper Core has no forks and no chain id to check: an
-        # order signed for mainnet Core executes against real depth whatever
-        # the EVM side is pointed at, and our anvil fork keeps HyperEVM's own
-        # chain id 999, so nothing downstream can tell the two apart. Pairing
-        # mainnet Core with a forked EVM would hedge spot that does not exist
-        # -- shorting real BTC against fork USDC, every tick, unbounded.
-        #
-        # A loopback or private-range RPC is the heuristic, and it covers the
-        # way we actually run a fork (anvil in a container on localhost). It
-        # proves nothing about a fork served from a public address; it is a
-        # guardrail on the likely mistake, not a chain-identity check.
-        if self.core_network.is_mainnet and is_local_rpc(self.provider_url):
-            raise ConfigError(
-                f"HL_NETWORK=mainnet with a local PROVIDER_URL "
-                f"(host {_host(self.provider_url)}): orders would be signed "
-                f"against real Hyper Core while the vault side runs on a fork. "
-                f"Use HL_NETWORK=testnet against a local node."
             )
         # A cap permanently below a leg's dust floor is a livelock: every tick
         # clamps the step to dust, reports direction="none" with
@@ -193,9 +163,8 @@ def _missing(env: Mapping[str, str], names: tuple[str, ...]) -> list[str]:
 def is_local_rpc(url: str) -> bool:
     """Whether `url` points at this machine or a private network.
 
-    A heuristic for refusing to act on mainnet Core while the EVM side is
-    probably a fork: in `AppConfig` and in `vault_admin`. A hostname that does
-    not resolve to a literal address is treated as remote, since guessing is
+    The first tell of `refuse_unless_mainnet`. A hostname that does not
+    resolve to a literal address is treated as remote, since guessing is
     worse than the check it feeds admitting its own limits."""
     host = urlparse(url).hostname
     if host is None:
@@ -210,18 +179,61 @@ def is_local_rpc(url: str) -> bool:
         return False
 
 
+# What HyperEVM's own node answers to web3_clientVersion ("hyperliquid evm
+# Mainnet"); anvil answers "anvil/v...".
+HYPEREVM_CLIENT_PREFIX = "hyperliquid evm"
+
+
+def refuse_unless_mainnet(
+    provider_url: str, identify: Callable[[], tuple[int, str]] | None = None
+) -> None:
+    """Raise `ConfigError` unless `provider_url` is a HyperEVM mainnet node.
+
+    Both the alpha bot and `vault-admin` act on mainnet only: a fork has no
+    Hyper Core, and `vault-admin` toggles the key's flag on real Core.
+
+    Three tells, cheapest first. The URL, before connecting, so a fork that is
+    not running is refused as a fork rather than failing to connect (see
+    `is_local_rpc` for its limits). Then the chain id and the client version,
+    from `identify` (`node_identity` unless a test passes its own): our anvil
+    fork keeps chain id 999, but reports itself as anvil however it is reached,
+    a Docker service name included, which the URL cannot show.
+
+    Messages name the host only: an RPC URL may carry an API key."""
+    if is_local_rpc(provider_url):
+        raise ConfigError(
+            f"PROVIDER_URL is a local node ({_host(provider_url)}), presumably a "
+            f"fork: only HyperEVM mainnet is supported"
+        )
+    chain_id, client = (identify or (lambda: node_identity(provider_url)))()
+    if chain_id != hyperevm.CHAIN_ID:
+        raise ConfigError(
+            f"PROVIDER_URL serves chain {chain_id}, not HyperEVM ({hyperevm.CHAIN_ID})"
+        )
+    if not client.startswith(HYPEREVM_CLIENT_PREFIX):
+        raise ConfigError(
+            f"PROVIDER_URL runs {client!r}, not HyperEVM's node "
+            f"({HYPEREVM_CLIENT_PREFIX!r}...): a fork served at chain id 999?"
+        )
+
+
+def node_identity(provider_url: str) -> tuple[int, str]:
+    """Chain id and `web3_clientVersion` of the node at `provider_url`;
+    `ConfigError` when the node does not answer."""
+    web3 = Web3(Web3.HTTPProvider(provider_url))
+    try:
+        return web3.eth.chain_id, web3.client_version
+    except Exception as exc:
+        # Any failure of these two reads means the node is unusable; the
+        # exception's own text may quote the URL, so only its type is kept.
+        raise ConfigError(
+            f"PROVIDER_URL ({_host(provider_url)}) did not answer: {type(exc).__name__}"
+        ) from exc
+
+
 def _host(url: str) -> str | None:
     # An RPC URL may carry an API key in its path or query; the host does not.
     return urlparse(url).hostname
-
-
-def _parse_core_network(env: Mapping[str, str]) -> NetworkConfig:
-    raw = env["HL_NETWORK"].strip().lower()
-    if raw not in CORE_NETWORKS:
-        raise ConfigError(
-            f"HL_NETWORK must be one of {', '.join(sorted(CORE_NETWORKS))}; got {raw!r}"
-        )
-    return CORE_NETWORKS[raw]()
 
 
 def _parse_int(env: Mapping[str, str], name: str, default: int) -> int:
@@ -279,16 +291,13 @@ def _spot_config() -> SpotLegConfig:
     )
 
 
-def _perp_config(env: Mapping[str, str]) -> PerpLegConfig:
+def _perp_config(env: Mapping[str, str], vault: PlasmaVaultAddress) -> PerpLegConfig:
     try:
         return PerpLegConfig(
             coin=PERP_COIN,
-            # Through the same parse as the vault address: PerpLegConfig only
-            # checks the 0x prefix and the length, so a 42-character non-hex
-            # string would otherwise reach the venue and come back as an
-            # agent-list mismatch rather than as a config error naming this
-            # variable. Checksum casing is harmless -- the leg compares lowered.
-            address=_parse_address(env, "HL_MASTER_ADDRESS"),
+            # The vault is its own Core account: it holds the margin and the
+            # short, and its `execute` sends the orders.
+            address=vault,
             perp_slippage_bps=_parse_int(
                 env, "PERP_SLIPPAGE_BPS", DEFAULT_SLIPPAGE_BPS
             ),
@@ -296,11 +305,10 @@ def _perp_config(env: Mapping[str, str]) -> PerpLegConfig:
         )
     except ValueError as exc:
         # The leg config's own message says what is wrong with the value; this
-        # adds which variables could have carried it, since the dataclass has
-        # no idea it was built from an environment.
+        # adds the variable that carried it, since the dataclass has no idea
+        # it was built from an environment. The address is parsed already.
         raise ConfigError(
-            f"perp configuration rejected (from HL_MASTER_ADDRESS, "
-            f"PERP_SLIPPAGE_BPS): {exc}"
+            f"perp configuration rejected (from PERP_SLIPPAGE_BPS): {exc}"
         ) from exc
 
 
@@ -314,14 +322,14 @@ def load_config(env: Mapping[str, str]) -> AppConfig:
         raise ConfigError(
             f"required environment variables are not set: {', '.join(missing)}"
         )
+    vault = PlasmaVaultAddress(_parse_address(env, "PLASMA_VAULT_ADDRESS"))
     return AppConfig(
         provider_url=env["PROVIDER_URL"],
-        plasma_vault=PlasmaVaultAddress(_parse_address(env, "PLASMA_VAULT_ADDRESS")),
-        core_network=_parse_core_network(env),
+        plasma_vault=vault,
         tick_seconds=_parse_int(env, "SCHEDULE_INTERVAL_SECONDS", DEFAULT_TICK_SECONDS),
         max_step_usd=parse_max_step_usd(env),
         spot=_spot_config(),
-        perp=_perp_config(env),
+        perp=_perp_config(env, vault),
     )
 
 

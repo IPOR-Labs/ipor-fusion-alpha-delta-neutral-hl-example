@@ -30,7 +30,7 @@ from delta_neutral_alpha.logging_config import redact, redact_value
 # Shaped like the real ones, so only the value layer can catch them: a key in
 # a 0x+64-hex shape that the shape layer keeps (it is a tx hash's shape too),
 # and an RPC key too short to look opaque.
-AGENT_KEY = "0x" + "c0" * 32
+SIGNER_KEY = "0x" + "c0" * 32
 # A keyed RPC URL, as a provider hands one out.
 PROVIDER_URL = "https://rpc.example/v2/s3cr3t"
 TX_HASH = "0x" + "ab" * 32
@@ -69,7 +69,7 @@ def bare_env(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def secrets_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """A secret of each kind in the environment, and known service tags."""
-    monkeypatch.setenv("HL_AGENT_KEY", AGENT_KEY)
+    monkeypatch.setenv("PRIVATE_KEY", SIGNER_KEY)
     monkeypatch.setenv("PROVIDER_URL", PROVIDER_URL)
     monkeypatch.setenv("ENV", "test")
     monkeypatch.delenv("SERVICE_NAME", raising=False)
@@ -143,11 +143,10 @@ def test_quiet_loggers_drop_below_warning(read_json_logs: ReadLogs) -> None:
 
 
 @pytest.mark.parametrize("name", SECRET_VARS)
-def test_listed_secrets_are_masked_by_name(
+def test_the_config_secrets_are_masked_by_name(
     name: str, monkeypatch: pytest.MonkeyPatch, read_json_logs: ReadLogs
 ) -> None:
-    # HL_AGENT_KEY matches no sensitive-name pattern: only the list passed in
-    # catches it, and nothing catches its shape.
+    # Nothing catches a hex key's shape: only its variable's name does.
     key = "0x" + "d1" * 32
     monkeypatch.setenv(name, key)
     configure(json_logs=True)
@@ -326,7 +325,7 @@ def test_an_identifier_is_kept(text: str) -> None:
     "text",
     [
         f"{INFURA_URL} and {PROVIDER_URL}",
-        f"key {AGENT_KEY}",
+        f"key {SIGNER_KEY}",
         "postgres://app:hunter2pass@db.example/x",
         "Max retries exceeded with url: /v2/anotherkey",
         "Max retries exceeded with url: '/v2/anotherkey'",
@@ -359,24 +358,39 @@ def test_a_url_with_nothing_to_mask_is_left_alone(
 
 
 @pytest.mark.usefixtures("bare_env")
+def test_a_listed_secret_is_masked_whatever_its_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A name no sensitive-name pattern matches, so only the list catches it.
+    # `configure` directly: the helper passes the config's own list.
+    monkeypatch.setenv("HOT_WALLET", SIGNER_KEY)
+    logging_config.configure(service="test", json_logs=True)
+    assert SIGNER_KEY in redact(f"key {SIGNER_KEY}")
+    logging_config.configure(
+        service="test", json_logs=True, secret_names=["HOT_WALLET"]
+    )
+    assert redact(f"key {SIGNER_KEY}") == "key 0x[redacted:HOT_WALLET]"
+
+
+@pytest.mark.usefixtures("bare_env")
 @pytest.mark.parametrize(
     "spelling",
     [
-        AGENT_KEY,
-        AGENT_KEY[2:],
-        AGENT_KEY.upper(),
-        AGENT_KEY[2:].upper(),
+        SIGNER_KEY,
+        SIGNER_KEY[2:],
+        SIGNER_KEY.upper(),
+        SIGNER_KEY[2:].upper(),
     ],
     ids=["as set", "bare", "upper", "bare upper"],
 )
 def test_a_hex_key_is_masked_in_any_spelling(
     monkeypatch: pytest.MonkeyPatch, spelling: str
 ) -> None:
-    monkeypatch.setenv("HL_AGENT_KEY", AGENT_KEY)
+    monkeypatch.setenv("PRIVATE_KEY", SIGNER_KEY)
     configure(json_logs=True)
     masked = redact(f"key {spelling}")
     assert "c0c0" not in masked.lower()
-    assert "[redacted:HL_AGENT_KEY]" in masked
+    assert "[redacted:PRIVATE_KEY]" in masked
 
 
 # A key as `LocalAccount` holds it. The quote makes its repr `b"..."`, the
@@ -400,9 +414,9 @@ KEY_BYTES = f"it's a \\ {KEY_WORD}".encode() + b"\xc0" * 17
 def test_a_hex_key_is_masked_as_bytes(
     monkeypatch: pytest.MonkeyPatch, spelling: str
 ) -> None:
-    monkeypatch.setenv("HL_AGENT_KEY", KEY_BYTES.hex())
+    monkeypatch.setenv("PRIVATE_KEY", KEY_BYTES.hex())
     configure(json_logs=True)
-    assert redact(f"key {spelling}") == "key [redacted:HL_AGENT_KEY]"
+    assert redact(f"key {spelling}") == "key [redacted:PRIVATE_KEY]"
 
 
 def test_a_key_as_bytes_is_masked_in_the_line(
@@ -410,7 +424,7 @@ def test_a_key_as_bytes_is_masked_in_the_line(
 ) -> None:
     # A field of its own is decoded before redaction; nested, it is repr'd, and
     # in an exception's message repr'd twice.
-    monkeypatch.setenv("HL_AGENT_KEY", "0x" + KEY_BYTES.hex())
+    monkeypatch.setenv("PRIVATE_KEY", "0x" + KEY_BYTES.hex())
     configure(json_logs=True)
     logging_config.get_logger("x").error(
         "boom",
@@ -485,7 +499,7 @@ def test_a_malformed_secret_url_is_masked_whole(
 def test_a_short_hex_key_is_not_a_needle(monkeypatch: pytest.MonkeyPatch) -> None:
     # Its `0x` does not count towards the length: a 6-digit needle would mask
     # inside every hash that happens to contain it.
-    monkeypatch.setenv("HL_AGENT_KEY", "0x123456")
+    monkeypatch.setenv("PRIVATE_KEY", "0x123456")
     configure(json_logs=True)
     text = f"tx 0x{'ab' * 10}123456{'ab' * 19}"
     assert redact(text) == text
@@ -493,9 +507,9 @@ def test_a_short_hex_key_is_not_a_needle(monkeypatch: pytest.MonkeyPatch) -> Non
 
 @pytest.mark.usefixtures("bare_env")
 def test_an_upper_case_0x_prefix_is_stripped(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HL_AGENT_KEY", "0X" + AGENT_KEY[2:])
+    monkeypatch.setenv("PRIVATE_KEY", "0X" + SIGNER_KEY[2:])
     configure(json_logs=True)
-    assert "c0c0" not in redact(f"key {AGENT_KEY[2:]}")
+    assert "c0c0" not in redact(f"key {SIGNER_KEY[2:]}")
 
 
 @pytest.mark.usefixtures("bare_env")

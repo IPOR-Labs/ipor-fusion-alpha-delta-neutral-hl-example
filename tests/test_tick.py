@@ -31,6 +31,7 @@ from delta_neutral_alpha.alpha_bot import (
     AlphaBot,
     TickReport,
     check_signer_gas,
+    perp_leg_from_config,
     target_ubtc,
     tick_fields,
 )
@@ -46,9 +47,10 @@ from delta_neutral_alpha.logging_config import get_logger
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
 from delta_neutral_alpha.sent_tx import SentTx
 from delta_neutral_alpha.spot_leg import StepReport
+from tests.constants import TEST_WALLET
 from tests.core_stubs import (
+    ACCOUNT_ADDRESS,
     MARK_PX,
-    MASTER_ADDRESS,
     STUB_CLOID,
     STUB_TX,
     StubVenue,
@@ -123,7 +125,7 @@ def no_spot_trade(target: Amount, position: Amount) -> StepReport:
 
 
 def config() -> AppConfig:
-    return load_config(env(MAX_STEP_USD="25", HL_MASTER_ADDRESS=MASTER_ADDRESS))
+    return load_config(env(MAX_STEP_USD="25"))
 
 
 def bot(spot: StubSpotLeg, venue: StubVenue | None = None) -> AlphaBot:
@@ -552,7 +554,7 @@ def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
     buying while carrying a permanently unhedged position that scales with the
     cap. Deriving it from the dust floors instead keeps the tolerance fixed
     while the cap is free to grow."""
-    app = load_config(env(MAX_STEP_USD="5000", HL_MASTER_ADDRESS=MASTER_ADDRESS))
+    app = load_config(env(MAX_STEP_USD="5000"))
     # Just under the cap, and far above the dust floors: the case that used to
     # sail through.
     held = int(Fraction(4950, 100_000) * _UBTC)
@@ -570,7 +572,7 @@ def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
 def test_the_tolerance_is_what_the_perp_leg_will_trade() -> None:
     """Which is what makes the guard deadlock-free: any delta wide enough to
     hold the spot leg back is wide enough for the perp leg to trade away."""
-    app = load_config(env(HL_MASTER_ADDRESS=MASTER_ADDRESS))
+    app = load_config(env())
     assert app.max_hedge_lag_usd == app.perp.min_trade_usd
     assert app.min_trade_usd == max(
         Decimal(str(app.spot.min_trade_usd)), app.perp.min_trade_usd
@@ -613,6 +615,29 @@ def started(venue: StubVenue) -> EventDict:
         bot(StubSpotLeg(), venue).start()
     [entry] = logs
     return entry
+
+
+def test_the_perp_leg_trades_the_vault_s_own_core_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built: list[tuple[object, str, list[str]]] = []
+
+    def from_vault(ctx: object, vault: str, coins: list[str]) -> StubVenue:
+        built.append((ctx, vault, coins))
+        return StubVenue(account_address=vault)
+
+    monkeypatch.setattr(
+        "delta_neutral_alpha.alpha_bot.CoreVenueVault.from_vault", from_vault
+    )
+    ctx = cast(Web3Context, object())
+    app = config()
+    perp_leg_from_config(ctx, app)  # the leg checks its account against the venue
+    assert built == [(ctx, app.plasma_vault, [app.perp.coin])]
+
+
+def test_start_logs_the_hedge_account() -> None:
+    entry = started(StubVenue())
+    assert entry["account"].lower() == ACCOUNT_ADDRESS
 
 
 def test_start_logs_the_leverage_of_the_short() -> None:
@@ -667,7 +692,7 @@ def test_start_refuses_an_unfunded_account() -> None:
 GWEI = 10**9
 
 
-def gas_ctx(balance: int, gas_price: int, signer: str | None = MASTER_ADDRESS):
+def gas_ctx(balance: int, gas_price: int, signer: str | None = TEST_WALLET):
     eth = SimpleNamespace(get_balance=lambda _address: balance, gas_price=gas_price)
     return cast(
         Web3Context, SimpleNamespace(signer=signer, web3=SimpleNamespace(eth=eth))

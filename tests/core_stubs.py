@@ -32,7 +32,7 @@ STUB_TX = SentTx(tx_hash="0x" + "cd" * 32, gas_used=400_000)
 
 # The account a StubVenue writes on, and so the address a PerpLeg config must
 # carry to construct against it.
-MASTER_ADDRESS = "0x" + "ab" * 20
+ACCOUNT_ADDRESS = "0x" + "ab" * 20
 
 
 def short_position(
@@ -102,7 +102,7 @@ class StubVenue:
         account_value: Decimal = Decimal("1000"),
         sz_decimals: int = BTC_SZ_DECIMALS,
         order_raises: Exception | None = None,
-        account_address: str = MASTER_ADDRESS,
+        account_address: str = ACCOUNT_ADDRESS,
         funding: list[FundingEntry] | None = None,
     ) -> None:
         self._mark_px = mark_px
