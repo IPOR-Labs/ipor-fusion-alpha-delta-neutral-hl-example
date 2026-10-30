@@ -8,12 +8,14 @@ so which market and account are read is checked on the calldata instead.
 
 Orders go through the sandbox vault and the real order fuse. CoreWriter is
 real code on the fork, so a sent order is checked on the action it logs.
+
+The last test runs one strategy tick over the real spot leg and this venue.
 """
 
 import json
 from collections.abc import Callable
 from dataclasses import replace
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from types import SimpleNamespace
 from typing import Any
 
@@ -37,6 +39,8 @@ from web3.exceptions import TimeExhausted
 from web3.types import TxReceipt
 
 from delta_neutral_alpha import core_venue_vault, hl_info, hyperevm
+from delta_neutral_alpha.alpha_bot import AlphaBot, tick_fields
+from delta_neutral_alpha.config import load_config
 from delta_neutral_alpha.core_venue import (
     CoreVenue,
     CoreVenueError,
@@ -44,10 +48,17 @@ from delta_neutral_alpha.core_venue import (
     VenuePerpPosition,
 )
 from delta_neutral_alpha.core_venue_vault import CoreVenueVault
+from delta_neutral_alpha.perp_leg import PerpLeg
+from delta_neutral_alpha.provisioning import USD6
+from delta_neutral_alpha.spot_leg import SpotLeg
 from delta_neutral_alpha.vault_admin import mined_nonce
-from tests import core_precompiles
+from tests import core_precompiles, price_feed
 from tests.anvil import AnvilForkContainer
-from tests.conftest import Sandbox, assert_sent_fits_small_block
+from tests.conftest import (
+    SANDBOX_MAX_STEP_USD,
+    Sandbox,
+    assert_sent_fits_small_block,
+)
 from tests.constants import TEST_WALLET
 from tests.core_stubs import (
     BTC_SZ_DECIMALS,
@@ -56,6 +67,7 @@ from tests.core_stubs import (
     funding_entry,
     funding_record,
 )
+from tests.test_config import env
 from tests.test_sandbox import install_core_account
 
 VAULT = Web3.to_checksum_address("0x" + "5a" * 20)
@@ -78,6 +90,8 @@ SHORT = HyperCorePosition(
     is_isolated=False,
 )
 MARK_RAW = 1_000_125
+# Core prices a perp with 6 - szDecimals decimals.
+MARK_DECIMALS = 6 - BTC_SZ_DECIMALS
 SUMMARY = HyperCoreAccountMarginSummary(
     account_value=-150_250_000,
     margin_used=3_859_650_000,
@@ -474,6 +488,8 @@ RAW_ACTION_TOPIC = Web3.keccak(text="RawAction(address,bytes)")
 # CoreWriter's action header: encoding version 1, then the 3-byte action id.
 LIMIT_ORDER_HEADER = bytes([1, 0, 0, 1])
 IOC = 3
+# The limit order's limit_px and sz are integers at 1e8.
+ORDER_DECIMALS = 8
 CLOID = STUB_CLOID
 # 0.0003 BTC at ~$100 000: about $30, under the sandbox's per-order cap.
 SIZE = Decimal("0.0003")
@@ -741,3 +757,132 @@ def test_order_with_no_key_is_uncertain(
     with pytest.raises(CoreVenueUncertainError, match="Private key required"):
         venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
     assert _nonce(alpha_ctx) == nonce
+
+
+# the tick
+
+
+def _floor_to_lot(btc: Decimal) -> Decimal:
+    # Independent of `normalize_sz`, so a bug there cannot pass on both sides
+    # of the assertion.
+    return btc.quantize(Decimal(1).scaleb(-BTC_SZ_DECIMALS), rounding=ROUND_DOWN)
+
+
+def _order_int(value: Decimal) -> int:
+    """`value` at 1e8, which it must fit exactly: truncating here would
+    match an encoding that truncates too."""
+    scaled = value.scaleb(ORDER_DECIMALS)
+    assert scaled == scaled.to_integral_value(), f"{value} is off the 1e8 grid"
+    return int(scaled)
+
+
+# A short larger than one step buys: the hedge ahead of the spot leg.
+SHORT_AHEAD_BTC = Decimal("0.001")
+
+
+@pytest.mark.parametrize(
+    ("short_btc", "mark_per_feed", "direction", "clamped_by"),
+    [
+        (Decimal(0), 1, "increase", None),
+        (Decimal(0), 2, "increase", "max_step"),
+        (SHORT_AHEAD_BTC, 1, "decrease", "max_step"),
+    ],
+    ids=["unclamped", "clamped", "buy-back"],
+)
+def test_the_tick_hedges_the_sandbox_vault(
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    sandbox_venue: CoreVenueVault,
+    spot_leg: SpotLeg,
+    trading_stubs: AnvilForkContainer,
+    short_btc: Decimal,
+    mark_per_feed: int,
+    direction: str,
+    clamped_by: str | None,
+):
+    # Marked at a multiple of the price the sandbox's UBTC feed reports. The
+    # swap pays its fees below the feed price, so from flat at 1x the hedge of
+    # what it bought stays under the step cap and is the realized UBTC itself;
+    # at 2x the cap binds, at MAX_STEP_USD's worth of BTC at the mark. A short
+    # of SHORT_AHEAD_BTC exceeds what one step buys by more than the cap.
+    mark_raw = (
+        mark_per_feed
+        * funded_sandbox.ubtc_feed_answer
+        // 10 ** (price_feed.FEED_DECIMALS - MARK_DECIMALS)
+    )
+    core_precompiles.install_mark_px(trading_stubs, mark_raw)
+    mark_px = Decimal(mark_raw).scaleb(-MARK_DECIMALS)
+    szi = -int(short_btc.scaleb(BTC_SZ_DECIMALS))
+    entry_ntl = int(short_btc * mark_px * USD6)
+    core_precompiles.install_position(
+        trading_stubs, replace(SHORT, szi=szi, entry_ntl=entry_ntl)
+    )
+    config = load_config(
+        env(
+            PLASMA_VAULT_ADDRESS=funded_sandbox.instance.plasma_vault,
+            MAX_STEP_USD=str(SANDBOX_MAX_STEP_USD),
+        )
+    )
+    bot = AlphaBot(
+        spot=spot_leg, perp=PerpLeg(sandbox_venue, config.perp), config=config
+    )
+    vault_ubtc = funded_sandbox.ubtc.balance_of(funded_sandbox.instance.plasma_vault)
+    # Starts at zero, so the balance after the tick is what the swap bought.
+    assert vault_ubtc.call(alpha_ctx) == 0
+
+    report = bot.tick()
+
+    assert report.spot.direction == "increase"
+    assert_sent_fits_small_block(report.spot.tx)
+    held = Decimal(int(vault_ubtc.call(alpha_ctx))).scaleb(-hyperevm.UBTC_DECIMALS)
+    assert held > 0
+    # The setup's premise, checked apart from the bot's verdict on it.
+    gap_btc = abs(held - short_btc)
+    assert (gap_btc * mark_px > SANDBOX_MAX_STEP_USD) == (clamped_by is not None)
+    expected_step = _floor_to_lot(
+        gap_btc if clamped_by is None else SANDBOX_MAX_STEP_USD / mark_px
+    )
+
+    perp = report.perp
+    assert (perp.error, perp.direction, perp.clamped_by) == (
+        None,
+        direction,
+        clamped_by,
+    )
+    assert perp.step_btc == expected_step
+    assert perp.step_btc * mark_px <= SANDBOX_MAX_STEP_USD
+    assert perp.sent is not None and perp.limit_px is not None
+    is_buy = direction == "decrease"
+    assert (perp.limit_px > mark_px) if is_buy else (perp.limit_px < mark_px)
+    assert_sent_fits_small_block(perp.sent.tx)
+
+    # What the operator reads is checked against the chain: the logged
+    # hashes find the transactions, the logged cloid is in the order sent.
+    fields = tick_fields(
+        report,
+        spot_decimals=hyperevm.UBTC_DECIMALS,
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+    )
+    spot_hash, perp_hash, cloid = (
+        fields["spot_tx_hash"],
+        fields["perp_tx_hash"],
+        fields["perp_cloid"],
+    )
+    assert isinstance(spot_hash, str)
+    assert isinstance(perp_hash, str)
+    assert isinstance(cloid, str)
+    order = _limit_order(
+        0,
+        is_buy,
+        _order_int(perp.limit_px),
+        _order_int(expected_step),
+        is_buy,
+        int(cloid, 16),
+    )
+    assert _raw_actions(alpha_ctx, perp_hash) == [
+        (sandbox_venue.account_address, order)
+    ]
+    assert _raw_actions(alpha_ctx, spot_hash) == []
+    for prefix, tx_hash in (("spot", spot_hash), ("perp", perp_hash)):
+        receipt = alpha_ctx.web3.eth.get_transaction_receipt(tx_hash)  # pyright: ignore[reportArgumentType]
+        assert fields[f"{prefix}_gas_used"] == receipt["gasUsed"]
