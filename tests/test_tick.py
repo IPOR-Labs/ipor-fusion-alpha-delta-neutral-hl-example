@@ -426,18 +426,21 @@ def test_the_event_carries_what_was_sent() -> None:
     assert logged["perp_step_btc"] == "0.00050000"
     assert logged["perp_cloid"] == cloid_hex(STUB_CLOID)
     assert logged["perp_tx_hash"] == STUB_TX_HASH
+    assert logged["perp_gas_used"] == STUB_GAS_USED
 
 
 def test_the_event_carries_an_off_chain_send() -> None:
     logged = fields(tick_report(perp_report(sent=SENT_OFF_CHAIN)))
     assert logged["perp_cloid"] == cloid_hex(STUB_CLOID)
     assert logged["perp_tx_hash"] is None
+    assert logged["perp_gas_used"] is None
 
 
 def test_the_event_carries_no_order_when_none_was_sent() -> None:
     logged = fields(tick_report(perp_report(**NO_PERP_TRADE)))
     assert logged["perp_cloid"] is None
     assert logged["perp_tx_hash"] is None
+    assert logged["perp_gas_used"] is None
 
 
 def test_the_event_names_what_capped_a_step() -> None:

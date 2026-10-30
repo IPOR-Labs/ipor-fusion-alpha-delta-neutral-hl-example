@@ -500,5 +500,6 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `perp_short_btc` | the short held at the top of the tick. The fill of an order is not known when the tick logs, so this is where it shows, one tick later. Unchanged tick after tick while `perp_direction` is not `none`: the order's limit does not cross the spread, so nothing trades. |
 | `perp_cloid` | the order's client order id: `0x` and 32 hex digits, as Hyper Core shows it. Set on every order the bot attempts, a failed one too: with `perp_uncertain` `true`, it finds the order on Hyper Core. |
 | `perp_tx_hash` | the transaction that sent the order, `0x`-prefixed; `null`: the bot trades through the Hyperliquid API, which has no transaction. |
+| `perp_gas_used` | gas used by that transaction; `null` with no transaction. A batch must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
 | `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |

@@ -171,6 +171,7 @@ def _perp_fields(report: PerpStepReport) -> dict[str, object]:
         # failed send too: after an uncertain one, it finds the order.
         "perp_cloid": cloid_hex(report.cloid) if report.cloid is not None else None,
         "perp_tx_hash": sent.tx_hash if sent is not None else None,
+        "perp_gas_used": sent.gas_used if sent is not None else None,
     }
 
 
