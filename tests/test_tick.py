@@ -505,6 +505,7 @@ def test_a_spot_no_trade_carries_no_step() -> None:
     assert logged["spot_step_ubtc"] is None
     assert logged["spot_step_usd"] is None
     assert logged["spot_tx_hash"] is None
+    assert logged["spot_gas_used"] is None
 
 
 def test_a_spot_swap_shows_its_notional_and_transaction() -> None:
@@ -525,6 +526,7 @@ def test_a_spot_swap_shows_its_notional_and_transaction() -> None:
     assert logged["spot_step_ubtc"] == "0.00025000"
     assert logged["spot_step_usd"] == "25.00"
     assert logged["spot_tx_hash"] == SWAP_TX.tx_hash
+    assert logged["spot_gas_used"] == SWAP_TX.gas_used
 
 
 def test_an_uncertain_perp_error_does_not_kill_the_tick() -> None:

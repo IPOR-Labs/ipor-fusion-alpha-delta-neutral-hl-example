@@ -31,6 +31,7 @@ from delta_neutral_alpha.config import AppConfig
 from delta_neutral_alpha.core_venue import cloid_hex
 from delta_neutral_alpha.logging_config import get_logger, units_to_str, usd_to_str
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
+from delta_neutral_alpha.sent_tx import SentTx
 from delta_neutral_alpha.spot_leg import OnChainCapOnlyGuard, SpotLeg, StepReport
 
 # Share of deployable capital held as spot UBTC. The rest stays idle as the
@@ -128,6 +129,13 @@ def format_btc(value: Decimal) -> str:
     return f"{value:.8f}"
 
 
+def _tx_fields(prefix: str, tx: SentTx | None) -> dict[str, object]:
+    return {
+        f"{prefix}_tx_hash": tx.tx_hash if tx is not None else None,
+        f"{prefix}_gas_used": tx.gas_used if tx is not None else None,
+    }
+
+
 def _spot_fields(
     report: StepReport, usdc_per_ubtc: Fraction, decimals: int
 ) -> dict[str, object]:
@@ -143,13 +151,12 @@ def _spot_fields(
             units_to_str(int(report.step_ubtc), decimals) if traded else None
         ),
         "spot_step_usd": usd_to_str(step_usd) if traded else None,
-        "spot_tx_hash": report.tx.tx_hash if report.tx is not None else None,
+        **_tx_fields("spot", report.tx),
     }
 
 
 def _perp_fields(report: PerpStepReport) -> dict[str, object]:
     attempted = report.direction != "none"
-    tx = report.sent.tx if report.sent is not None else None
     return {
         "perp_short_btc": format_btc(report.short_btc_before),
         "perp_target_btc": format_btc(report.target_btc),
@@ -170,8 +177,7 @@ def _perp_fields(report: PerpStepReport) -> dict[str, object]:
         # `perp_short_btc` unchanged on the next tick. The cloid is set on a
         # failed send too: after an uncertain one, it finds the order.
         "perp_cloid": cloid_hex(report.cloid) if report.cloid is not None else None,
-        "perp_tx_hash": tx.tx_hash if tx is not None else None,
-        "perp_gas_used": tx.gas_used if tx is not None else None,
+        **_tx_fields("perp", report.sent.tx if report.sent is not None else None),
     }
 
 
