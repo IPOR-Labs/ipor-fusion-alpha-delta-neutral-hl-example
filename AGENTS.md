@@ -27,20 +27,23 @@ uv run ruff format ./ ; uv run ruff check ./
   ([IPOR-Labs/ipor-fusion.py](https://github.com/IPOR-Labs/ipor-fusion.py))
   – no raw web3 in this repo.
 - **Missing SDK surface is added to the SDK**, never as one-off code here.
-- **Hyper Core is not "on-chain" in that sense.** Core has no contracts: it
-  is reached by signing a JSON action and POSTing it to the exchange API.
-  That path goes through the **official `hyperliquid-python-sdk`** (imported
-  as `hyperliquid`), never hand-rolled. The signing has several places to
-  get subtly wrong – the msgpack action hash, the phantom-agent EIP-712
-  envelope (domain `Exchange`, chainId 1337) for trading actions vs real
-  typed data (domain `HyperliquidSignTransaction`, chainId 42161) for
-  `usdSend`/`spotSend`, and the mainnet/testnet `source` flag. Each mistake
-  yields a *structurally valid* signature that recovers to the wrong
-  address, and the exchange reports "account does not exist", never "bad
-  domain".
+- **Hyper Core is not "on-chain" in that sense.** Core has no contracts.
+  The alpha bot reaches it from HyperEVM: reads through precompiles, orders
+  queued through CoreWriter by the vault's fuses, both via `ipor_fusion`.
+  Everything else goes through the **official `hyperliquid-python-sdk`**
+  (imported as `hyperliquid`), never hand-rolled: the info API's reads, and
+  `vault-admin`'s big-block toggle (a JSON action, signed and POSTed to the
+  exchange API). Signing any Core API action, that one or one added later,
+  has several places to get subtly wrong – the msgpack action hash, the
+  phantom-agent EIP-712 envelope (domain `Exchange`, chainId 1337) for
+  trading actions vs real typed data (domain `HyperliquidSignTransaction`,
+  chainId 42161) for `usdSend`/`spotSend`, and the mainnet/testnet `source`
+  flag. Each mistake yields a *structurally valid* signature that recovers
+  to the wrong address, and the exchange reports "account does not exist",
+  never "bad domain".
 
-  So: EVM → `ipor_fusion`; Core → `hyperliquid-python-sdk`. Two SDKs, two
-  domains, neither reimplemented.
+  So: EVM, and Core from EVM → `ipor_fusion`; Core's own API →
+  `hyperliquid-python-sdk`. Two SDKs, neither reimplemented.
 
 ## Terminology
 
@@ -109,8 +112,8 @@ code they describe updates them in the same commit.
 - **AI agents, equally important.** Err on the side of completeness: an
   agent reading the guides should not need Hyperliquid's, HyperEVM's or other
   outside docs to act. Explain such facts where they matter (small vs big
-  blocks, Spot vs Perps balances on Core, agent wallet approval and expiry,
-  ...).
+  blocks, Spot vs Perps balances on Core, CoreWriter actions landing a
+  block later, ...).
 - Both must be able to **skip what they don't need**. The table of contents
   alone must tell which sections are relevant: headings name their content
   plainly, and each `##` section opens with 1-2 sentences saying what it

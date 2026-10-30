@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from eth_abi.abi import decode, encode
 from eth_typing import ChecksumAddress
+from hyperliquid.utils.constants import MAINNET_API_URL
 from ipor_fusion import Call, Decimals, Multicall3, TransactionError, Web3Context
 from ipor_fusion.fuses.hypercore import HyperCoreOrderFuse, TimeInForce
 from ipor_fusion.hypercore import (
@@ -37,7 +38,6 @@ from web3.types import TxReceipt
 
 from delta_neutral_alpha import core_venue_vault, hl_info, hyperevm
 from delta_neutral_alpha.core_venue import (
-    MAINNET_API_URL,
     CoreVenue,
     CoreVenueError,
     CoreVenueUncertainError,

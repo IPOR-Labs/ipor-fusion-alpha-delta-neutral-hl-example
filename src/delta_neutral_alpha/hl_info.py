@@ -1,9 +1,10 @@
-"""Reads from Hyperliquid's unkeyed info API that every `CoreVenue` shares.
+"""Hyperliquid's info API and the read wrapper for Core.
 
-Kept apart from `CoreVenueHL` so that any venue can use it: Core's
-precompiles, the other way to read the venue, carry no history. Like
-`core_venue_hl.py`, this imports the Hyperliquid SDK, so only venue
-implementations import it.
+`funding_since` pages the funding ledger, which no precompile carries;
+`read_venue` turns any failure of a Core read, an info-API request or a
+precompile call alike, into `CoreVenueError`. Kept apart from
+`core_venue_vault.py` so that the paging rules and their tests stand alone.
+This imports the Hyperliquid SDK, so only venue implementations import it.
 
 Every failure raises `CoreVenueError`; a read changes nothing at the venue, so
 none is uncertain.
@@ -59,8 +60,7 @@ def read_venue(read: Callable[[], Any], what: str) -> Any:
     Everything maps to plain `CoreVenueError`, with no uncertain variant:
     a read changes nothing at the venue, so the only outcomes are "we
     learned the state" and "we did not", and the next tick asks again. The
-    `OSError` catch is `requests`' exception hierarchy, as for the writes in
-    `core_venue_hl.py`."""
+    `OSError` catch is `requests`' exception hierarchy."""
     try:
         return read()
     except (ClientError, ServerError, OSError) as exc:

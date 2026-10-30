@@ -5,13 +5,13 @@ Core state comes from the read precompiles on HyperEVM, through the SDK's
 info API (`hl_info`). Orders are the vault's `execute` with the market-55
 order fuse (`HyperCoreOrderFuse`), sent by the context's signer.
 
-Every failure of a read raises `CoreVenueError`, as in `core_venue_hl.py`, and
-so does a venue value that does not parse (a zero mark price, a coin Core
+Every failure of a read raises `CoreVenueError` (through `hl_info.read_venue`),
+and so does a venue value that does not parse (a zero mark price, a coin Core
 names differently from the info API). An order the vault or its fuse refuses
 raises `CoreVenueError` too; one whose outcome is unknown (no receipt, a
 transport failure) raises `CoreVenueUncertainError`. An argument error (a
 malformed address, an off-grid order, a context with no signer) raises
-`ValueError`, as there.
+`ValueError`.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from typing import TypeVar
 
 from eth_typing import ChecksumAddress
 from hyperliquid.info import Info
+from hyperliquid.utils.constants import MAINNET_API_URL
 from ipor_fusion import (
     Call,
     Multicall3,
@@ -56,7 +57,6 @@ from delta_neutral_alpha.core_scales import (
     usd_from_raw,
 )
 from delta_neutral_alpha.core_venue import (
-    MAINNET_API_URL,
     CoreVenueError,
     CoreVenueUncertainError,
     FundingEntry,

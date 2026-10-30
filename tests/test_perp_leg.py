@@ -307,9 +307,9 @@ def test_order_rejection_is_reported_but_not_uncertain() -> None:
 
 
 def test_unreported_outcome_is_flagged_uncertain() -> None:
-    # A 5xx or a dead socket after the POST left: the order may or may not have
-    # landed, and only the next read settles it. This is the case the flag
-    # exists for -- a venue refusal (above) is not it.
+    # No receipt, or a dead socket after the transaction left: the order may
+    # or may not have landed, and only the next read settles it. This is the
+    # case the flag exists for -- a venue refusal (above) is not it.
     venue = StubVenue(
         position=None,
         order_raises=CoreVenueUncertainError("Hyper Core did not report: timeout"),

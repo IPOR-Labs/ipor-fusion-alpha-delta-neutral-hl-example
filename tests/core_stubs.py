@@ -1,9 +1,10 @@
 """Reusable `CoreVenue` stubs for offline branch tests.
 
 Canned reads and recorded writes -- no book, no state that moves between calls.
-Anything that needs the venue to *react* belongs in `test_core_venue_mainnet.py`
-against the real exchange: a stateful Core fake is a plausible-but-wrong venue,
-which is the failure mode the test conventions exist to avoid.
+Anything that needs the venue to *react* belongs in a fork test against
+`CoreVenueVault` (`test_core_venue_vault.py`), not in a stateful Core fake: that
+would be a plausible-but-wrong venue, the failure mode the test conventions
+exist to avoid.
 """
 
 from __future__ import annotations

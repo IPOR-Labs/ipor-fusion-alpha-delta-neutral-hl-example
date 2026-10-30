@@ -67,7 +67,7 @@ from web3.constants import ADDRESS_ZERO
 from web3.exceptions import TimeExhausted
 from web3.types import RPCEndpoint, Timestamp
 
-from delta_neutral_alpha import hyperevm
+from delta_neutral_alpha import hl_info, hyperevm
 from delta_neutral_alpha.alpha_bot import (
     SPOT_SHARE,
     SpotLegProtocol,
@@ -117,7 +117,6 @@ BIG_BLOCK_TIMEOUT_S = 120.0
 # outlast while still in flight; this allows ~10 more big blocks for it to land.
 LANDING_TIMEOUT_S = 600.0
 POLL_S = 2.0
-CORE_TIMEOUT_S = 10.0
 # Of the request's window, what a release must leave for the redeem after it:
 # a redeem lands a block or more later and must land within the window.
 REDEEM_MARGIN_S = 60
@@ -1508,7 +1507,7 @@ def _exchange(env: Mapping[str, str]) -> Exchange:
     return Exchange(
         Account.from_key(read_secret("PRIVATE_KEY", env)),
         MAINNET_API_URL,
-        timeout=CORE_TIMEOUT_S,
+        timeout=hl_info.HTTP_TIMEOUT_S,
     )
 
 

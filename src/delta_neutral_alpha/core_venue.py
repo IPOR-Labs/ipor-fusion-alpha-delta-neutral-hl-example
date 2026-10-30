@@ -1,18 +1,16 @@
 """The Hyper Core venue protocol.
 
 The perp leg talks to Hyper Core only through the `CoreVenue` protocol, never
-importing the Hyperliquid SDK directly. This is what keeps the leg testable
-(stub the protocol in a unit test) and lets mainnet/testnet be a swap-in
-(`CoreVenueHL.from_account(NetworkConfig.testnet(), wallet)` vs `.mainnet()`).
+importing the Hyperliquid SDK directly. This is what keeps the leg testable:
+stub the protocol in a unit test.
 
 Money is `Decimal` at this boundary -- Core sizes are BTC quantities on a lot
 grid and account values are dollars; never float (`Decimal("0.1") + ...` stays
 exact where a float would drift).
 
-Nothing here imports the Hyperliquid SDK's clients: the only thing taken from
-it is the endpoint URL pair, string constants with no transitive weight. The
-one implementation, `CoreVenueHL`, lives in `core_venue_hl.py` and carries
-`Exchange`, `Info`, `eth_account` and their stack with it.
+Nothing here imports the Hyperliquid SDK. The implementation,
+`CoreVenueVault` in `core_venue_vault.py`, carries it and the Fusion SDK's
+HyperCore support with it.
 """
 
 from __future__ import annotations
@@ -21,50 +19,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
-from hyperliquid.utils import constants as hl_constants
-
 from delta_neutral_alpha.sent_tx import SentTx
 from delta_neutral_alpha.validation import require_plain_int
-
-# Taken from the SDK rather than retyped: the URL is half of the signing
-# identity (the SDK derives its `source` flag from `base_url == MAINNET_API_URL`),
-# so a copy that drifts by one character signs to the wrong address.
-MAINNET_API_URL = hl_constants.MAINNET_API_URL
-TESTNET_API_URL = hl_constants.TESTNET_API_URL
-
-
-@dataclass(frozen=True)
-class NetworkConfig:
-    """Which Hyper Core to talk to. `is_mainnet` is the phantom-agent `source`
-    flag the SDK stamps into every signed action -- getting it out of step with
-    `api_url` yields a signature that recovers to the wrong address, which the
-    exchange reports as "account does not exist", never "wrong network". Use the
-    `mainnet()` / `testnet()` constructors rather than pairing the two by hand.
-    """
-
-    api_url: str
-    is_mainnet: bool
-
-    def __post_init__(self) -> None:
-        # Enforce the pairing the docstring warns about: a mismatched
-        # is_mainnet/api_url signs to the wrong address. A raw two-field
-        # construction must match one of the known endpoints; the
-        # mainnet()/testnet() constructors are the intended path.
-        expected = MAINNET_API_URL if self.is_mainnet else TESTNET_API_URL
-        if self.api_url != expected:
-            raise ValueError(
-                f"api_url {self.api_url!r} does not match is_mainnet="
-                f"{self.is_mainnet}; expected {expected!r} (use "
-                f"NetworkConfig.mainnet()/testnet())"
-            )
-
-    @classmethod
-    def mainnet(cls) -> NetworkConfig:
-        return cls(api_url=MAINNET_API_URL, is_mainnet=True)
-
-    @classmethod
-    def testnet(cls) -> NetworkConfig:
-        return cls(api_url=TESTNET_API_URL, is_mainnet=False)
 
 
 def require_nonneg(name: str, value: Decimal) -> None:
@@ -264,8 +220,8 @@ class CoreVenueError(RuntimeError):
 
 
 class CoreVenueUncertainError(CoreVenueError):
-    """A write whose outcome the venue never reported: a 5xx, or a transport
-    failure after the request left.
+    """A write whose outcome the venue never reported: no receipt, or a
+    transport failure after the transaction left.
 
     The distinction from a plain `CoreVenueError` is the whole point: a refusal
     is a certainty (nothing happened, step again from the same state), while
@@ -276,12 +232,12 @@ class CoreVenueUncertainError(CoreVenueError):
 def require_funded(venue: CoreVenue, address: str) -> Decimal:
     """Assert `address` has a funded Core account, returning its value.
 
-    Call this at startup, before anything is signed. An address with no Core
-    account (never funded, or not the account that holds the margin) reads as
-    a zero rather than an error, and then surfaces at the first order as "does
-    not exist", which looks like a signing bug and is debugged as one. This
-    turns it into one clear failure at the point where the address is still in
-    view.
+    Call this at startup, before anything is signed, and every tick. An
+    address with no Core account (never funded, or not the account that
+    holds the margin) reads as a zero rather than an error, and an order
+    for it is queued on HyperEVM but fails on Core a block later, where
+    nothing on HyperEVM reports it. This turns it into one clear failure at
+    the point where the address is still in view.
 
     Takes the Protocol, not the wrapper, so a stubbed venue can exercise the
     startup path too."""

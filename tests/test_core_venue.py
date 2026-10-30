@@ -1,37 +1,14 @@
-"""The Core venue protocol's value objects and network config -- pure, no Core."""
+"""The Core venue protocol's value objects -- pure, no Core."""
 
 from decimal import Decimal
 
 import pytest
 
 from delta_neutral_alpha.core_venue import (
-    MAINNET_API_URL,
-    TESTNET_API_URL,
-    NetworkConfig,
     SentOrder,
     VenuePerpPosition,
     cloid_hex,
 )
-
-
-def test_network_config_constructors() -> None:
-    main = NetworkConfig.mainnet()
-    test = NetworkConfig.testnet()
-    assert main.is_mainnet is True
-    assert main.api_url == MAINNET_API_URL
-    assert test.is_mainnet is False
-    assert test.api_url == TESTNET_API_URL
-
-
-def test_network_config_rejects_mismatch() -> None:
-    # is_mainnet out of step with api_url is the documented footgun (signs to
-    # the wrong address); a raw pair must match a known endpoint.
-    with pytest.raises(ValueError):
-        NetworkConfig(api_url=MAINNET_API_URL, is_mainnet=False)
-    with pytest.raises(ValueError):
-        NetworkConfig(api_url=TESTNET_API_URL, is_mainnet=True)
-    with pytest.raises(ValueError):
-        NetworkConfig(api_url="http://api.hyperliquid.xyz", is_mainnet=True)
 
 
 def _position(

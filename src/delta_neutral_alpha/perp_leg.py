@@ -106,8 +106,8 @@ class PerpStepReport:
 
     `uncertain` splits the two kinds. False means the venue refused and nothing
     applied, so the next tick steps from the same state. True means the outcome
-    was never reported (a 5xx, a transport failure), so the position may or may
-    not have moved and only the next read settles it."""
+    was never reported (no receipt, a transport failure), so the position may
+    or may not have moved and only the next read settles it."""
 
     target_btc: Decimal
     short_btc_before: Decimal  # positive magnitude of the short held; 0 when flat
