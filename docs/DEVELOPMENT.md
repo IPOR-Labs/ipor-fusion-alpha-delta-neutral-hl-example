@@ -18,14 +18,15 @@ editable). The two commands are `[project.scripts]` in `pyproject.toml`:
   environment to typed settings. When adding or changing a setting.
 - [The tick loop](#the-tick-loop) – `alpha_bot.py`, `main.py`: how the two
   legs are driven, tick by tick. When changing the strategy.
-- [The spot leg](#the-spot-leg) – `spot_leg.py`: how the vault's UBTC
-  holding moves towards a target. When changing how the bot trades spot.
+- [The spot leg](#the-spot-leg) – `spot_leg.py`, `sent_tx.py`: how the
+  vault's UBTC holding moves towards a target. When changing how the bot
+  trades spot.
 - [The perp leg](#the-perp-leg) – `perp_leg.py`: how the short BTC perp on
   Hyper Core moves towards a target. When changing how the bot hedges.
 - [The Hyper Core venue](#the-hyper-core-venue) – `core_venue.py`,
   `core_venue_hl.py`, `core_venue_vault.py`, `hl_info.py`, `hl_precision.py`,
-  `core_scales.py`: how the bot talks to the exchange the hedge lives on;
-  agent wallets. When changing what the perp leg asks of it.
+  `core_scales.py`, `validation.py`: how the bot talks to the exchange the
+  hedge lives on; agent wallets. When changing what the perp leg asks of it.
 - [Logging](#logging) – `logging_config.py`: structured events, the
   redaction, how to log a new field. When adding a log event or a secret.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
@@ -217,14 +218,17 @@ changing the strategy. What a tick does, step by step, is in
 
 ## The spot leg
 
-`spot_leg.py`: how the vault's UBTC holding moves towards a target. When
-changing how the bot trades spot.
+`spot_leg.py`, `sent_tx.py`: how the vault's UBTC holding moves towards a
+target. When changing how the bot trades spot.
 
 - `SpotLeg.step_towards(target_ubtc, max_step_usd)`: at most one swap
   towards the target, then a `StepReport`. Call it every tick, without end:
   `direction == "none"` means nothing to do at this target and price, not
   done. Each call re-reads the chain, so a missed or repeated call is
   corrected by the next one.
+- `StepReport.tx`: the swap's transaction, a `SentTx` (`sent_tx.py`: hash
+  and gas used) when a swap was sent, `None` exactly when `direction` is
+  `"none"`; a report built otherwise raises.
 - `max_step_usd` takes `Decimal` or `float`, so one cap can serve both
   legs (the perp leg's is `Decimal`).
 - Position: the vault's UBTC balance (`SpotLeg.read_position_ubtc`). UBTC is
@@ -273,10 +277,11 @@ When changing how the bot hedges.
   one alpha bot for each Hyper Core account.
   `PerpStepReport.cloid` holds it for every order attempted, a failed one
   too.
-- `CoreVenue.order` returns a `SentOrder` (cloid, transaction hash, gas
-  used), reported as `PerpStepReport.sent`. It says nothing about the fill:
-  the order executes after the send. The next tick's read of the venue
-  position is the only outcome check.
+- `CoreVenue.order` returns a `SentOrder` (the cloid, and the transaction as
+  a `SentTx` from `sent_tx.py`: hash and gas used; the spot leg's
+  `StepReport.tx` is one too), reported as `PerpStepReport.sent`. It
+  says nothing about the fill: the order executes after the send. The next
+  tick's read of the venue position is the only outcome check.
 - The mark price is Hyper Core's own price for the perp, derived from its
   oracle price and the order books. It is what Core values a position, its
   margin and its liquidation at. It is not the order-book mid and can sit
@@ -306,8 +311,9 @@ When changing how the bot hedges.
 ## The Hyper Core venue
 
 `core_venue.py`, `core_venue_hl.py`, `core_venue_vault.py`, `hl_info.py`,
-`hl_precision.py`, `core_scales.py`: how the bot talks to the exchange the
-hedge lives on; agent wallets. When changing what the perp leg asks of it.
+`hl_precision.py`, `core_scales.py`, `validation.py` (argument checks with
+no project imports, also used by `sent_tx.py`): how the bot talks to the
+exchange the hedge lives on; agent wallets. When changing what the perp leg asks of it.
 
 - Hyper Core is Hyperliquid's exchange layer; the BTC perp lives there, not
   on HyperEVM. It has no contracts: every action is signed JSON posted to
@@ -363,10 +369,10 @@ hedge lives on; agent wallets. When changing what the perp leg asks of it.
     an isolated one; `liquidation_px` is `None` (no precompile reports it).
   - `order` is the vault's `execute` with one `HyperCoreOrderFuse.enter`
     action (IOC), signed by `ctx`'s signer, which needs the vault's alpha
-    role. It returns `SentOrder` with the transaction hash and gas once the
-    transaction is mined. The receipt only means CoreWriter queued the
-    order: Core runs it in a later L1 block, and only the next read of the
-    venue position shows the fill.
+    role. It returns a `SentOrder` whose `SentTx` holds the transaction hash
+    and gas, once the transaction is mined. The receipt only means
+    CoreWriter queued the order: Core runs it in a later L1 block, and only
+    the next read of the venue position shows the fill.
   - A revert is a refusal (`CoreVenueError`): nothing was queued. Most come
     from the gas estimate, so nothing is sent at all. Examples: the account
     not activated on Core, an order over the `PerpMarket` per-order cap, a

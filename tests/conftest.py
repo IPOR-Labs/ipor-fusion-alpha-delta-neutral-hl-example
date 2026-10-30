@@ -28,6 +28,7 @@ from delta_neutral_alpha.provisioning import (
     order_cap_usd6,
     provision,
 )
+from delta_neutral_alpha.sent_tx import SentTx
 from delta_neutral_alpha.spot_leg import (
     DEADLINE_BUFFER_SECONDS,
     OnChainCapOnlyGuard,
@@ -84,13 +85,20 @@ SMALL_BLOCK_GAS_CEILING = int(SMALL_BLOCK_GAS_LIMIT / _LIMIT_PER_GAS_USED)
 BIG_BLOCK_GAS_CEILING = int(BIG_BLOCK_GAS_LIMIT / _LIMIT_PER_GAS_USED)
 
 
-def assert_fits_small_block(gas_used: int | None) -> None:
-    """A sent batch (gas_used not None) must stay under the small-block ceiling."""
-    if gas_used is not None:
-        assert gas_used < SMALL_BLOCK_GAS_CEILING, (
-            f"batch used {gas_used} gas, too much to be sure its padded limit fits"
-            " a 3M small block"
-        )
+def assert_fits_small_block(gas_used: int) -> None:
+    """A sent batch must stay under the small-block ceiling."""
+    assert gas_used < SMALL_BLOCK_GAS_CEILING, (
+        f"batch used {gas_used} gas, too much to be sure its padded limit fits"
+        " a 3M small block"
+    )
+
+
+def assert_sent_fits_small_block(tx: SentTx | None) -> SentTx:
+    """A batch was sent, and it stays under the small-block ceiling; returns
+    the transaction, narrowed to `SentTx`."""
+    assert tx is not None, "expected a sent batch, got none"
+    assert_fits_small_block(tx.gas_used)
+    return tx
 
 
 def latest_timestamp(ctx: Web3Context) -> int:

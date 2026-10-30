@@ -17,12 +17,9 @@ from typing import Any, Callable
 from hyperliquid.info import Info
 from hyperliquid.utils.error import ClientError, ServerError
 
-from delta_neutral_alpha.core_venue import (
-    CoreVenueError,
-    FundingEntry,
-    require_plain_int,
-)
+from delta_neutral_alpha.core_venue import CoreVenueError, FundingEntry
 from delta_neutral_alpha.hl_precision import to_decimal
+from delta_neutral_alpha.validation import require_plain_int
 
 # Socket timeout for every SDK call. The SDK's default is None -- no timeout at
 # all -- so a stalled POST would block the caller forever, which for a tick loop

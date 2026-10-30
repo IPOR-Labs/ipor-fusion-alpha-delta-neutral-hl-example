@@ -70,6 +70,7 @@ from delta_neutral_alpha.hl_precision import (
     check_sz_decimals,
     require_on_grid,
 )
+from delta_neutral_alpha.sent_tx import SentTx
 
 _T = TypeVar("_T")
 
@@ -304,7 +305,7 @@ class CoreVenueVault:
         market = self._market(coin)
         require_on_grid(coin, size, limit_px, market.sz_decimals)
         # Built first, so an invalid cloid raises before anything is sent.
-        sent = SentOrder(cloid=cloid, tx_hash=None, gas_used=None)
+        sent = SentOrder(cloid=cloid, tx=None)
         action = self._order_fuse.enter(
             asset=market.asset,
             is_buy=is_buy,
@@ -323,8 +324,4 @@ class CoreVenueVault:
             raise CoreVenueError(f"{what} reverted on chain: {exc!r}") from exc
         except Exception as exc:
             raise CoreVenueUncertainError(f"{what}: outcome unknown: {exc!r}") from exc
-        return replace(
-            sent,
-            tx_hash=receipt["transactionHash"].to_0x_hex(),
-            gas_used=receipt["gasUsed"],
-        )
+        return replace(sent, tx=SentTx.from_receipt(receipt))

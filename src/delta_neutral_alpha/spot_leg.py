@@ -33,6 +33,7 @@ from ipor_fusion import (
 )
 
 from delta_neutral_alpha import dex
+from delta_neutral_alpha.sent_tx import SentTx
 
 # Router deadline buffer: generous enough for a batch to land, not derived from
 # any tick cadence. Revisit once the strategy loop defines its tick period --
@@ -121,19 +122,23 @@ class SpotLegConfig:
         _check_path_endpoints("decrease_path", self.decrease_path, self.ubtc, self.usdc)
 
 
+# Which way a step moved the UBTC holding; "none" is no swap.
+Direction = Literal["increase", "decrease", "none"]
+
+
 @dataclass(frozen=True)
 class StepReport:
     """The outcome of one `step_towards` call.
 
-    `direction == "none"` with `gas_used is None` means no swap was sent (at
-    target, within the dust floor, or a clamp starved the step); otherwise a
-    swap landed and `tx_hash`/`gas_used` are set. `clamped_by` says what, if
-    anything, limited the step below the full gap (see its field comment)."""
+    `direction == "none"` means no swap was sent and `tx` is None (at target,
+    within the dust floor, or a clamp starved the step); otherwise a swap
+    landed and `tx` is set. `clamped_by` says what, if anything, limited the
+    step below the full gap (see its field comment)."""
 
     target_ubtc: Amount
     position_ubtc_before: Amount  # BTC qty read from chain
     gap_ubtc_before: int  # signed: target - position
-    direction: Literal["increase", "decrease", "none"]
+    direction: Direction
     step_ubtc: Amount  # requested step (estimate for increase, exact for decrease)
     amount_in: Amount  # token units sent to the swap (0 if none)
     min_amount_out: Amount  # what the guard required
@@ -142,8 +147,16 @@ class StepReport:
     # "dust" = within min_trade_usd of it; "max_step"/"usdc_available" = a clamp
     # starved the step below the dust floor.
     clamped_by: Literal["max_step", "usdc_available", "dust"] | None
-    tx_hash: str | None  # the sent tx's hash, 0x-prefixed; None when no batch was sent
-    gas_used: int | None  # None when no batch was sent
+    tx: SentTx | None  # None when no batch was sent
+
+    def __post_init__(self) -> None:
+        # A trade with no transaction, or a transaction with no trade, would
+        # log as the other: the tick event reads the direction and the hash.
+        if (self.tx is None) != (self.direction == "none"):
+            raise ValueError(
+                f"StepReport direction {self.direction!r} with tx {self.tx!r}: "
+                f"a swap is sent exactly when the direction is not 'none'"
+            )
 
 
 def _price_ratio(numerator: Price, denominator: Price) -> Fraction:
@@ -172,8 +185,7 @@ def _no_trade(
         amount_in=Amount(0),
         min_amount_out=Amount(0),
         clamped_by=clamped_by,
-        tx_hash=None,
-        gas_used=None,
+        tx=None,
     )
 
 
@@ -442,6 +454,5 @@ class SpotLeg:
             amount_in=amount_in,
             min_amount_out=min_amount_out,
             clamped_by=clamped_by,
-            tx_hash=receipt["transactionHash"].to_0x_hex(),
-            gas_used=receipt["gasUsed"],
+            tx=SentTx.from_receipt(receipt),
         )

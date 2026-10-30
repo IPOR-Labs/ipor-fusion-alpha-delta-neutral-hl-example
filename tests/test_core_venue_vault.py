@@ -47,7 +47,7 @@ from delta_neutral_alpha.core_venue_vault import CoreVenueVault
 from delta_neutral_alpha.vault_admin import mined_nonce
 from tests import core_precompiles
 from tests.anvil import AnvilForkContainer
-from tests.conftest import Sandbox, assert_fits_small_block
+from tests.conftest import Sandbox, assert_sent_fits_small_block
 from tests.constants import TEST_WALLET
 from tests.core_stubs import (
     BTC_SZ_DECIMALS,
@@ -570,11 +570,9 @@ def test_order_queues_one_ioc_limit_order(
 ):
     sent = sandbox_venue.order("BTC", is_buy, SIZE, limit_px, reduce_only, cloid=CLOID)
     assert sent.cloid == CLOID
-    assert sent.tx_hash is not None
-    assert sent.gas_used is not None and sent.gas_used > 0
-    assert_fits_small_block(sent.gas_used)
+    tx = assert_sent_fits_small_block(sent.tx)
     expected = _limit_order(0, is_buy, limit_px_int, SIZE_INT, reduce_only, CLOID)
-    assert _raw_actions(alpha_ctx, sent.tx_hash) == [
+    assert _raw_actions(alpha_ctx, tx.tx_hash) == [
         (sandbox_venue.account_address, expected)
     ]
 
@@ -614,7 +612,7 @@ def test_order_refusals_are_certain(
     # refused at the gas estimate, so nothing was sent and the caller may step
     # again.
     first = sandbox_venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
-    assert_fits_small_block(first.gas_used)
+    assert_sent_fits_small_block(first.tx)
     nonce = _nonce(alpha_ctx)
     with pytest.raises(CoreVenueError, match="reverts, not sent") as caught:
         sandbox_venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID + 1)

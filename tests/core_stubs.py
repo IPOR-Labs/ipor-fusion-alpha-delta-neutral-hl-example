@@ -19,16 +19,16 @@ from delta_neutral_alpha.core_venue import (
     require_positive,
 )
 from delta_neutral_alpha.hl_precision import require_on_grid
+from delta_neutral_alpha.sent_tx import SentTx
 
 BTC_SZ_DECIMALS = 5
 # The mark price the stub venue quotes unless a test passes its own.
 MARK_PX = Decimal("100000")
 
-# A cloid for tests that build an order by hand; and the transaction and gas
-# every StubVenue order reports.
+# A cloid for tests that build an order by hand; and the transaction every
+# StubVenue order reports.
 STUB_CLOID = 0x1234
-STUB_TX_HASH = "0x" + "cd" * 32
-STUB_GAS_USED = 400_000
+STUB_TX = SentTx(tx_hash="0x" + "cd" * 32, gas_used=400_000)
 
 # The account a StubVenue writes on, and so the address a PerpLeg config must
 # carry to construct against it.
@@ -86,7 +86,7 @@ class ReadCall:
 class StubVenue:
     """A `CoreVenue` answering with fixed values and recording every write.
 
-    `order` returns a `SentOrder` with `STUB_TX_HASH` and `STUB_GAS_USED`.
+    `order` returns a `SentOrder` with `STUB_TX`.
     `order_raises`, when set, is raised instead -- the refused and the
     uncertain-send branches.
 
@@ -157,7 +157,7 @@ class StubVenue:
     ) -> SentOrder:
         require_positive("order size", size)
         require_on_grid(coin, size, limit_px, self._sz_decimals)
-        sent = SentOrder(cloid=cloid, tx_hash=STUB_TX_HASH, gas_used=STUB_GAS_USED)
+        sent = SentOrder(cloid=cloid, tx=STUB_TX)
         self.orders.append(
             OrderCall(
                 coin=coin,

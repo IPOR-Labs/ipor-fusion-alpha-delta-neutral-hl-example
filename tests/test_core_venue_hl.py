@@ -435,7 +435,7 @@ def test_order_sends_ioc_with_the_cloid() -> None:
         cloid=CLOID,
     )
     # Off-chain: no transaction, and nothing about the fill.
-    assert sent == SentOrder(cloid=CLOID, tx_hash=None, gas_used=None)
+    assert sent == SentOrder(cloid=CLOID, tx=None)
     name, is_buy, sz, limit_px, order_type, reduce_only, cloid = exchange.orders[0]
     assert (name, is_buy, reduce_only) == ("BTC", False, False)
     # Floats only at the wire boundary, and only for already-quantized values.
@@ -478,7 +478,7 @@ def test_order_that_crosses_nothing_is_sent_not_raised() -> None:
         limit_px=Decimal("90000"),
         cloid=CLOID,
     )
-    assert sent == SentOrder(cloid=CLOID, tx_hash=None, gas_used=None)
+    assert sent == SentOrder(cloid=CLOID, tx=None)
 
 
 def test_order_rejection_raises() -> None:

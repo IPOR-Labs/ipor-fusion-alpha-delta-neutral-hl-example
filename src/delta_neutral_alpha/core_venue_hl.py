@@ -39,7 +39,6 @@ from delta_neutral_alpha.core_venue import (
     NetworkConfig,
     SentOrder,
     VenuePerpPosition,
-    require_plain_int,
     require_positive,
 )
 
@@ -47,6 +46,7 @@ from delta_neutral_alpha.core_venue import (
 from delta_neutral_alpha import hl_info
 from delta_neutral_alpha.hl_info import read_venue, venue_decimal
 from delta_neutral_alpha.hl_precision import require_on_grid
+from delta_neutral_alpha.validation import require_plain_int
 
 
 # The venue's wording for an IOC that found nothing to cross. Benign and
@@ -388,7 +388,7 @@ class CoreVenueHL:
         sz_decimals = self.sz_decimals(coin)
         require_on_grid(coin, size, limit_px, sz_decimals)
         # Built first, so an invalid cloid raises before anything is sent.
-        sent = SentOrder(cloid=cloid, tx_hash=None, gas_used=None)
+        sent = SentOrder(cloid=cloid, tx=None)
         result = self._write(
             # float() is safe only because the values are already quantized: the
             # SDK's float_to_wire rejects anything past 8 decimal places, and a

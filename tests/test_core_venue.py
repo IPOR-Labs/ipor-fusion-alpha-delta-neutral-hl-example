@@ -120,9 +120,4 @@ def test_cloid_hex_is_how_core_shows_a_cloid(cloid: int, expected: str) -> None:
 def test_sent_order_rejects_a_cloid_the_fuse_refuses(cloid: object) -> None:
     # The fuse takes a uint128 and reads 0 as "no cloid".
     with pytest.raises(ValueError, match="cloid"):
-        SentOrder(cloid=cloid, tx_hash=None, gas_used=None)  # type: ignore[arg-type]
-
-
-def test_sent_order_rejects_a_float_gas() -> None:
-    with pytest.raises(ValueError, match="gas_used"):
-        SentOrder(cloid=1, tx_hash="0x01", gas_used=400_000.0)  # type: ignore[arg-type]
+        SentOrder(cloid=cloid, tx=None)  # type: ignore[arg-type]

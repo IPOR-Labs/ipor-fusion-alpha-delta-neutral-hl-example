@@ -22,8 +22,7 @@ from tests.core_stubs import (
     BTC_SZ_DECIMALS,
     MARK_PX,
     MASTER_ADDRESS,
-    STUB_GAS_USED,
-    STUB_TX_HASH,
+    STUB_TX,
     StubVenue,
     funding_entry,
     short_position,
@@ -232,9 +231,7 @@ def test_the_order_carries_the_clock_as_its_cloid() -> None:
     (sent,) = venue.orders
     assert sent.cloid == now_ns
     assert report.cloid == now_ns
-    assert report.sent == SentOrder(
-        cloid=now_ns, tx_hash=STUB_TX_HASH, gas_used=STUB_GAS_USED
-    )
+    assert report.sent == SentOrder(cloid=now_ns, tx=STUB_TX)
     assert report.error is None
 
 
@@ -282,7 +279,7 @@ def test_a_report_refuses_a_receipt_for_another_cloid() -> None:
             step_btc=Decimal("0.001"),
             limit_px=Decimal("99500"),
             cloid=1_000,
-            sent=SentOrder(cloid=2_000, tx_hash=STUB_TX_HASH, gas_used=STUB_GAS_USED),
+            sent=SentOrder(cloid=2_000, tx=STUB_TX),
             clamped_by=None,
             error=None,
             uncertain=False,

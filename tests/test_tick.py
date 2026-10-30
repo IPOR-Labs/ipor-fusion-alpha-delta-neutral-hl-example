@@ -44,13 +44,13 @@ from delta_neutral_alpha.core_venue import (
 )
 from delta_neutral_alpha.logging_config import get_logger
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
+from delta_neutral_alpha.sent_tx import SentTx
 from delta_neutral_alpha.spot_leg import StepReport
 from tests.core_stubs import (
     MARK_PX,
     MASTER_ADDRESS,
     STUB_CLOID,
-    STUB_GAS_USED,
-    STUB_TX_HASH,
+    STUB_TX,
     StubVenue,
     short_position,
 )
@@ -118,8 +118,7 @@ def no_spot_trade(target: Amount, position: Amount) -> StepReport:
         amount_in=Amount(0),
         min_amount_out=Amount(0),
         clamped_by=None,
-        tx_hash=None,
-        gas_used=None,
+        tx=None,
     )
 
 
@@ -355,9 +354,12 @@ def tick_report(
     )
 
 
-SENT = SentOrder(cloid=STUB_CLOID, tx_hash=STUB_TX_HASH, gas_used=STUB_GAS_USED)
+SENT = SentOrder(cloid=STUB_CLOID, tx=STUB_TX)
 # The same order sent off-chain: no transaction, as on the Hyperliquid API.
-SENT_OFF_CHAIN = SentOrder(cloid=STUB_CLOID, tx_hash=None, gas_used=None)
+SENT_OFF_CHAIN = SentOrder(cloid=STUB_CLOID, tx=None)
+# A swap's transaction, distinct from the perp order's so a test can tell
+# which one a field came from.
+SWAP_TX = SentTx(tx_hash="0x" + "ab" * 32, gas_used=1_200_000)
 
 
 def perp_report(**overrides) -> PerpStepReport:
@@ -425,8 +427,8 @@ def test_the_event_carries_what_was_sent() -> None:
     logged = fields(tick_report(perp_report()))
     assert logged["perp_step_btc"] == "0.00050000"
     assert logged["perp_cloid"] == cloid_hex(STUB_CLOID)
-    assert logged["perp_tx_hash"] == STUB_TX_HASH
-    assert logged["perp_gas_used"] == STUB_GAS_USED
+    assert logged["perp_tx_hash"] == STUB_TX.tx_hash
+    assert logged["perp_gas_used"] == STUB_TX.gas_used
 
 
 def test_the_event_carries_an_off_chain_send() -> None:
@@ -515,15 +517,14 @@ def test_a_spot_swap_shows_its_notional_and_transaction() -> None:
         amount_in=Amount(25 * _USDC),
         min_amount_out=Amount(0),
         clamped_by="max_step",
-        tx_hash="0x" + "ab" * 32,
-        gas_used=1_200_000,
+        tx=SWAP_TX,
     )
     logged = fields(tick_report(perp_report(), spot=swapped))
     assert logged["spot_direction"] == "increase"
     assert logged["spot_clamped_by"] == "max_step"
     assert logged["spot_step_ubtc"] == "0.00025000"
     assert logged["spot_step_usd"] == "25.00"
-    assert logged["spot_tx_hash"] == "0x" + "ab" * 32
+    assert logged["spot_tx_hash"] == SWAP_TX.tx_hash
 
 
 def test_an_uncertain_perp_error_does_not_kill_the_tick() -> None:

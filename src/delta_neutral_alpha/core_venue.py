@@ -23,6 +23,9 @@ from typing import Protocol, runtime_checkable
 
 from hyperliquid.utils import constants as hl_constants
 
+from delta_neutral_alpha.sent_tx import SentTx
+from delta_neutral_alpha.validation import require_plain_int
+
 # Taken from the SDK rather than retyped: the URL is half of the signing
 # identity (the SDK derives its `source` flag from `base_url == MAINNET_API_URL`),
 # so a copy that drifts by one character signs to the wrong address.
@@ -72,16 +75,6 @@ def require_nonneg(name: str, value: Decimal) -> None:
 def require_positive(name: str, value: Decimal) -> None:
     if value <= 0:
         raise ValueError(f"{name} must be > 0; got {value}")
-
-
-def require_plain_int(name: str, value: object) -> None:
-    """Reject a float (or a bool) where an integer is meant.
-
-    Neither fails on its own: a float `3.0` passes every range check, and a
-    bool is an `int` to `isinstance`, so either would travel on as a
-    plausible integer."""
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise ValueError(f"{name} must be a plain int; got {value!r}")
 
 
 @dataclass(frozen=True)
@@ -151,8 +144,7 @@ class SentOrder:
     nothing."""
 
     cloid: int  # the client order id the order carries
-    tx_hash: str | None  # the EVM transaction that sent it; None off-chain
-    gas_used: int | None  # that transaction's gas; None off-chain
+    tx: SentTx | None  # the EVM transaction that sent it; None off-chain
 
     def __post_init__(self) -> None:
         require_plain_int("SentOrder.cloid", self.cloid)
@@ -160,8 +152,6 @@ class SentOrder:
             raise ValueError(
                 f"SentOrder.cloid must be in 1..2**128-1; got {self.cloid}"
             )
-        if self.gas_used is not None:
-            require_plain_int("SentOrder.gas_used", self.gas_used)
 
 
 @dataclass(frozen=True)

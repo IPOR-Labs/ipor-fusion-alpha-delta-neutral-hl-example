@@ -143,13 +143,13 @@ def _spot_fields(
             units_to_str(int(report.step_ubtc), decimals) if traded else None
         ),
         "spot_step_usd": usd_to_str(step_usd) if traded else None,
-        "spot_tx_hash": report.tx_hash,
+        "spot_tx_hash": report.tx.tx_hash if report.tx is not None else None,
     }
 
 
 def _perp_fields(report: PerpStepReport) -> dict[str, object]:
     attempted = report.direction != "none"
-    sent = report.sent
+    tx = report.sent.tx if report.sent is not None else None
     return {
         "perp_short_btc": format_btc(report.short_btc_before),
         "perp_target_btc": format_btc(report.target_btc),
@@ -170,8 +170,8 @@ def _perp_fields(report: PerpStepReport) -> dict[str, object]:
         # `perp_short_btc` unchanged on the next tick. The cloid is set on a
         # failed send too: after an uncertain one, it finds the order.
         "perp_cloid": cloid_hex(report.cloid) if report.cloid is not None else None,
-        "perp_tx_hash": sent.tx_hash if sent is not None else None,
-        "perp_gas_used": sent.gas_used if sent is not None else None,
+        "perp_tx_hash": tx.tx_hash if tx is not None else None,
+        "perp_gas_used": tx.gas_used if tx is not None else None,
     }
 
 

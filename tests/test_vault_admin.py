@@ -50,6 +50,7 @@ from tests.conftest import (
     SANDBOX_PRICE_SOURCES,
     Sandbox,
     assert_fits_small_block,
+    assert_sent_fits_small_block,
     give_usdc,
     latest_timestamp,
 )
@@ -560,7 +561,7 @@ def test_the_quote_revalues_the_spot_leg_as_the_vault_s_refresh_does(
     stale, and the quote's total is still the one the refresh stores."""
     vault = funded_sandbox.vault
     target = Amount(int(Fraction(1_000) / spot_leg.usdc_per_ubtc() * 10**8))
-    assert_fits_small_block(spot_leg.step_towards(target, max_step_usd=None).gas_used)
+    assert_sent_fits_small_block(spot_leg.step_towards(target, max_step_usd=None).tx)
     price_feed.install_fixed_feed(
         anvil,
         price_feed.UBTC_FEED,
@@ -723,7 +724,7 @@ def test_deposit_deposits(
     assert [len(block.get("transactions", [])) for block in blocks] == [1, 1]
     for block in blocks:  # approve, deposit
         gas_used = block.get("gasUsed")
-        assert gas_used is not None  # `None` would skip the check
+        assert gas_used is not None
         assert_fits_small_block(gas_used)
 
 
@@ -1282,7 +1283,7 @@ def test_the_spot_market_caches_the_ubtc_alone(
     would show the idle USDC as cache drift."""
     target = Amount(int(Fraction(1_000) / spot_leg.usdc_per_ubtc() * 10**8))
     report = spot_leg.step_towards(target, max_step_usd=None)
-    assert_fits_small_block(report.gas_used)
+    assert_sent_fits_small_block(report.tx)
 
     totals = read_totals(VaultTotalsReads(alpha_ctx, funded_sandbox.vault))
     held = Fraction(int(spot_leg.read_position_ubtc()), 10**hyperevm.UBTC_DECIMALS)
@@ -2071,7 +2072,7 @@ def assert_one_small_batch_since(ctx: Web3Context, head: int) -> None:
     ]
     assert [len(block.get("transactions", [])) for block in blocks] == [1]
     gas_used = blocks[0].get("gasUsed")
-    assert gas_used is not None  # `None` would skip the check
+    assert gas_used is not None
     assert_fits_small_block(gas_used)
 
 
