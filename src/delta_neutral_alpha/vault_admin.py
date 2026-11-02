@@ -70,9 +70,12 @@ from web3.types import RPCEndpoint, Timestamp
 from delta_neutral_alpha import hl_info, hyperevm
 from delta_neutral_alpha.alpha_bot import (
     SPOT_SHARE,
+    CoreAccountProtocol,
     SpotLegProtocol,
+    action_class_name,
+    core_venue_from_config,
     format_btc,
-    perp_leg_from_config,
+    pending_fields,
     spot_leg_from_config,
     target_ubtc,
 )
@@ -83,7 +86,8 @@ from delta_neutral_alpha.config import (
     read_secret,
     refuse_unless_mainnet,
 )
-from delta_neutral_alpha.core_venue import FundingEntry
+from delta_neutral_alpha.core_venue import FundingEntry, is_funded
+from delta_neutral_alpha.core_venue_vault import CorePendingState
 from delta_neutral_alpha.logging_config import units_to_str, usd_to_str, utc_time
 from delta_neutral_alpha.perp_leg import PerpLeg
 from delta_neutral_alpha.provisioning import (
@@ -1139,6 +1143,8 @@ class Status:
     `usdc_per_ubtc`: that is the price the tick measures the delta at, and the
     point is to show the numbers the bot sees."""
 
+    # the vault's last Core action; the tick stops while it is pending
+    pending: CorePendingState
     idle_usdc: Amount
     held_ubtc: Amount
     usdc_per_ubtc: Fraction
@@ -1199,6 +1205,7 @@ class Status:
 def read_status(
     spot: SpotLegProtocol,
     perp: PerpLeg,
+    core: CoreAccountProtocol,
     usdc_decimals: int,
     ubtc_decimals: int,
     since_ms: int,
@@ -1206,13 +1213,18 @@ def read_status(
     withdrawal: WithdrawReads | None,
     depositor: ChecksumAddress,
 ) -> Status:
-    """The reads of `AlphaBot.tick`'s steps 2-4, in its order, then the
+    """The reads of `AlphaBot.tick`'s steps 1-4, in its order, then the
     vault's totals, the funding paid to the hedge from `since_ms` on, then
     `depositor`'s withdrawal unless `withdrawal` is `None`; nothing is sent.
 
+    The tick stops at a pending Core action (step 1) and refuses an unfunded
+    Core account (step 2); this shows both. While the vault's first transfer
+    to Core is pending, both hold at once.
+
     The reads are not pinned to one block: a tick trading between the spot
     leg's reads and the totals shows part of its trade as cache drift."""
-    margin_usd = perp.require_funded()
+    pending = core.pending_state()
+    margin_usd = perp.account_value()
     # An isolated short is shown, not refused: nothing here trades on it.
     short_btc = perp.read_short_btc(cross_required=False)
     idle_usdc = spot.read_idle_usdc()
@@ -1224,6 +1236,7 @@ def read_status(
         None if withdrawal is None else read_withdrawal(withdrawal, depositor)
     )
     return Status(
+        pending=pending,
         idle_usdc=idle_usdc,
         held_ubtc=held_ubtc,
         usdc_per_ubtc=usdc_per_ubtc,
@@ -1298,8 +1311,10 @@ def read_withdrawal(
 
 def format_usd(value: Fraction | Decimal, places: int = 2) -> str:
     """Rounded as `usd_to_str` rounds the JSON, so the two never differ by a
-    cent."""
-    return f"${Fraction(value):,.{places}f}"
+    cent; a negative value as `-$1.00`, signed by the exact value as the
+    JSON is."""
+    sign = "-" if value < 0 else ""
+    return f"{sign}${abs(Fraction(value)):,.{places}f}"
 
 
 def format_signed_usd(value: Fraction | Decimal, places: int = 2) -> str:
@@ -1349,13 +1364,31 @@ def format_vault(status: Status) -> str:
                 "share price",
                 share_price_str(totals.share_price, status.usdc_decimals),
             ),
+            format_field("core action", format_pending(status.pending)),
         ],
     )
 
 
-def local_time(seconds: int) -> str:
-    """Epoch `seconds` in local time, to the minute, for a person."""
-    return datetime.fromtimestamp(seconds).strftime("%Y-%m-%d %H:%M")
+def format_pending(pending: CorePendingState) -> str | None:
+    """The pending action, its times in local time to the second (a pending
+    window is seconds to minutes long); `None` when nothing is pending."""
+    if not pending.is_action_pending:
+        return None
+    head = f"{action_class_name(pending)} #{pending.action_nonce} pending"
+    if pending.pending_until is not None:
+        head += f" until {local_time(pending.pending_until, with_seconds=True)}"
+    terms = [head]
+    if pending.timeout_at is not None:
+        terms.append(f"timeout {local_time(pending.timeout_at, with_seconds=True)}")
+    terms.append(f"L1 block {pending.current_l1_block}")
+    return ", ".join(terms)
+
+
+def local_time(seconds: int, *, with_seconds: bool = False) -> str:
+    """Epoch `seconds` in local time, for a person; to the minute unless
+    `with_seconds`."""
+    fmt = "%Y-%m-%d %H:%M:%S" if with_seconds else "%Y-%m-%d %H:%M"
+    return datetime.fromtimestamp(seconds).strftime(fmt)
 
 
 def format_total_assets(status: Status) -> str:
@@ -1457,8 +1490,8 @@ def format_withdrawal(status: Status) -> str:
 
 def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
     """Print both legs of the vault the bot trades, from the bot's own config,
-    and the signer's withdrawal if the vault has a WithdrawManager: the signer
-    is the depositor.
+    the vault's pending Core action, and the signer's withdrawal if the vault
+    has a WithdrawManager: the signer is the depositor.
 
     Read-only, so it is safe to run beside a live bot. Core is read through
     the precompiles of the node `vault_admin.main` has checked is mainnet.
@@ -1467,9 +1500,12 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
     `json_output`."""
     config = load_config(env)
     vault = PlasmaVault(config.plasma_vault)
+    # One venue for the hedge and the pending state, as `AlphaBot.from_config`.
+    venue = core_venue_from_config(ctx, config)
     status = read_status(
         spot_leg_from_config(ctx, config),
-        perp_leg_from_config(ctx, config),
+        PerpLeg(venue, config.perp),
+        venue,
         usdc_decimals=config.spot.usdc_decimals,
         ubtc_decimals=config.spot.ubtc_decimals,
         since_ms=args.since,
@@ -1477,9 +1513,25 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
         withdrawal=withdraw_reads(ctx, vault),
         depositor=_signer(ctx),
     )
+    warning = unfunded_warning(status)
+    if warning is not None:
+        _warn(warning)
     as_json = json_output(args.json)
     print(json.dumps(status_fields(status)) if as_json else format_status(status))
     return 0
+
+
+def unfunded_warning(status: Status) -> str | None:
+    """A warning for an unfunded Core account, which the tick refuses: never
+    funded, or the configured vault is not the one holding the margin. None
+    while a Core action is pending: it may be the transfer that funds it."""
+    if is_funded(status.margin_usd) or status.pending.is_action_pending:
+        return None
+    return (
+        "the vault's Core account has no funded margin and no Core action is"
+        " pending: the alpha bot refuses to trade until it is funded; it was"
+        " never funded, or PLASMA_VAULT_ADDRESS names another vault"
+    )
 
 
 def _read_stack(ctx: Web3Context, args: argparse.Namespace) -> VaultStack:
@@ -1554,7 +1606,14 @@ def status_fields(status: Status) -> dict[str, object]:
     requested = (
         withdrawal if withdrawal is not None and withdrawal.has_request else None
     )
+    is_pending = status.pending.is_action_pending
     return {
+        "core_action_pending": is_pending,
+        # A settled action's fields are null: they describe no live wait.
+        **{
+            key: value if is_pending else None
+            for key, value in pending_fields(status.pending).items()
+        },
         "idle_usdc": units_to_str(int(status.idle_usdc), status.usdc_decimals),
         "total_assets_usdc": units_to_str(totals.total_assets, status.usdc_decimals),
         "spot_market_usdc": units_to_str(totals.spot_market, status.usdc_decimals),

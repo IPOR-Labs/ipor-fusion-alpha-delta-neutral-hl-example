@@ -41,12 +41,14 @@ from web3.exceptions import TimeExhausted
 from web3.types import RPCEndpoint, Timestamp
 
 from delta_neutral_alpha import config, hyperevm, vault_admin
+from delta_neutral_alpha.alpha_bot import SkippedTick, skipped_tick_fields
 from delta_neutral_alpha.config import (
     ConfigError,
     node_identity,
     refuse_unless_mainnet,
 )
-from delta_neutral_alpha.core_venue import FundingEntry
+from delta_neutral_alpha.core_venue import CoreVenueError, FundingEntry
+from delta_neutral_alpha.core_venue_vault import CorePendingState
 from delta_neutral_alpha.perp_leg import PerpLeg
 from tests import core_precompiles, price_feed
 from tests.anvil import AnvilForkContainer
@@ -59,7 +61,14 @@ from tests.conftest import (
     latest_timestamp,
 )
 from tests.constants import TEST_WALLET
-from tests.core_stubs import StubVenue, funding_entry, short_position
+from tests.core_stubs import (
+    NOT_PENDING,
+    PENDING_TRANSFER,
+    StubCoreAccount,
+    StubVenue,
+    funding_entry,
+    short_position,
+)
 from tests.test_sandbox import (
     CORE_ACCOUNT_USDC,
     CORE_PERP_ACCOUNT_VALUE_USDC,
@@ -115,6 +124,7 @@ from delta_neutral_alpha.vault_admin import (
     read_withdrawal,
     release_time,
     status_fields,
+    unfunded_warning,
     usdc_str,
     refuse_if_quote_moved,
     refuse_unless_idle_pays,
@@ -888,6 +898,7 @@ class FakeWithdraws:
 def read_stub_status(
     spot: StubSpotLeg | None = None,
     venue: StubVenue | None = None,
+    core: StubCoreAccount | None = None,
     *,
     since_ms: int = 0,
     withdrawal: WithdrawReads | None = None,
@@ -897,6 +908,7 @@ def read_stub_status(
     return read_status(
         spot or StubSpotLeg(),
         PerpLeg(venue or StubVenue(), tick_config().perp),
+        core or StubCoreAccount(),
         usdc_decimals=hyperevm.USDC_DECIMALS,
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
         since_ms=since_ms,
@@ -913,13 +925,16 @@ def status(
     funding: tuple[FundingEntry, ...] = (),
     totals: VaultTotals = TOTALS,
     withdrawal: WithdrawalStatus | None = None,
+    pending: CorePendingState = NOT_PENDING,
+    margin: Decimal = Decimal("42.96"),
 ) -> Status:
     return Status(
+        pending=pending,
         idle_usdc=Amount(idle),
         held_ubtc=Amount(held),
         usdc_per_ubtc=Fraction("84221.87"),
         short_btc=Decimal(short),
-        margin_usd=Decimal("42.96"),
+        margin_usd=margin,
         funding=funding,
         totals=totals,
         withdrawal=withdrawal,
@@ -952,6 +967,7 @@ def test_the_status_of_a_converged_vault(warsaw: None):
         "  cache drift:     +$0.02\n"
         "  supply:          86.0000 shares\n"
         "  share price:     $1.0120\n"
+        "  core action:     none\n"
         "\n"
         "spot\n"
         "  held:            0.00051664 UBTC ($43.51)\n"
@@ -992,6 +1008,9 @@ def test_funding_that_nets_to_zero_has_no_sign(warsaw: None):
         (Fraction(5, 1_000), "$0.00", "0.00"),
         (Fraction(15, 1_000), "$0.02", "0.02"),
         (Fraction(123_456_789, 100), "$1,234,567.89", "1234567.89"),
+        (Fraction(-1), "-$1.00", "-1.00"),
+        # Below a cent, the sign still follows the exact value.
+        (Fraction(-4, 1_000), "-$0.00", "-0.00"),
     ],
 )
 def test_format_usd_rounds_half_cents_as_the_json_does(
@@ -1020,6 +1039,12 @@ def test_the_status_fields_of_a_converged_vault(warsaw: None):
         status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING)
     )
     assert fields == {
+        "core_action_pending": False,
+        "action_class": None,
+        "action_nonce": None,
+        "pending_until": None,
+        "timeout_at": None,
+        "core_l1_block": None,
         "idle_usdc": "43.501931",
         "total_assets_usdc": "87.031931",
         "spot_market_usdc": "43.530000",
@@ -1050,6 +1075,13 @@ def test_the_status_fields_of_a_converged_vault(warsaw: None):
 # Every `status_fields` key and the text line that shows it. A key added to
 # one side only fails `test_the_text_and_the_json_carry_the_same_fields`.
 FIELD_LABELS: dict[str, str | None] = {
+    # Implicit: the `core action` line reads `none` instead.
+    "core_action_pending": None,
+    "action_class": "core action",
+    "action_nonce": "core action",
+    "pending_until": "core action",
+    "timeout_at": "core action",
+    "core_l1_block": "core action",
     # The parts of total assets are shown inside its line.
     "idle_usdc": "total assets",
     "total_assets_usdc": "total assets",
@@ -1103,7 +1135,12 @@ def test_the_text_and_the_json_carry_the_same_fields(warsaw: None):
     """Over a status with no null field but the quote's refusal: the text's
     lines are the table's, and each JSON key's value is on its line."""
     read = status(
-        51664, "0.00051", idle=43501931, funding=DEMO_FUNDING, withdrawal=RELEASED
+        51664,
+        "0.00051",
+        idle=43501931,
+        funding=DEMO_FUNDING,
+        withdrawal=RELEASED,
+        pending=PENDING_TRANSFER,
     )
     fields = status_fields(read)
     assert set(fields) == set(FIELD_LABELS)
@@ -1151,6 +1188,77 @@ def test_status_fields_are_null_where_there_is_nothing():
         "share_price_usdc",
     )
     assert all(fields[k] is not None for k in always_present)
+
+
+def test_a_pending_action_shows_as_the_skipped_tick_logs_it(warsaw: None):
+    """The JSON under the skipped tick's names and values; the text in local
+    time, to the second."""
+    read = status(0, "0", pending=PENDING_TRANSFER)
+    assert field(format_status(read), "core action") == (
+        "transfer #3 pending until 2026-10-26 08:33:20, "
+        "timeout 2026-10-26 08:43:20, L1 block 900000123"
+    )
+    fields = status_fields(read)
+    assert fields["core_action_pending"] is True
+    skipped = skipped_tick_fields(SkippedTick(pending=PENDING_TRANSFER))
+    assert {key: fields[key] for key in skipped} == skipped
+
+
+def test_a_transfer_with_no_effect_shows_no_timeout(warsaw: None):
+    read = status(0, "0", pending=replace(PENDING_TRANSFER, timeout_at=None))
+    assert field(format_status(read), "core action") == (
+        "transfer #3 pending until 2026-10-26 08:33:20, L1 block 900000123"
+    )
+    fields = status_fields(read)
+    assert (fields["core_action_pending"], fields["timeout_at"]) == (True, None)
+
+
+def test_a_pending_action_without_a_window_shows_no_until(warsaw: None):
+    read = status(0, "0", pending=replace(PENDING_TRANSFER, pending_until=None))
+    assert field(format_status(read), "core action") == (
+        "transfer #3 pending, timeout 2026-10-26 08:43:20, L1 block 900000123"
+    )
+
+
+@pytest.mark.parametrize(
+    ("pending", "flag", "shows_none"),
+    [(NOT_PENDING, False, True), (PENDING_TRANSFER, True, False)],
+)
+def test_the_core_action_line_is_none_unless_pending(
+    pending: CorePendingState, flag: bool, shows_none: bool
+):
+    """`core_action_pending` has no text of its own: the line's `none`."""
+    read = status(0, "0", pending=pending)
+    assert status_fields(read)["core_action_pending"] == flag
+    assert (field(format_status(read), "core action") == "none") == shows_none
+
+
+@pytest.mark.parametrize(
+    ("margin", "pending", "warned"),
+    [
+        ("0", NOT_PENDING, True),
+        # Negative equity is unfunded too, as `require_funded` sees it.
+        ("-1", NOT_PENDING, True),
+        # The pending action may be the transfer that funds the account.
+        ("0", PENDING_TRANSFER, False),
+        ("0.01", NOT_PENDING, False),
+    ],
+)
+def test_an_unfunded_core_account_is_warned_about_unless_an_action_is_pending(
+    margin: str, pending: CorePendingState, warned: bool
+):
+    read = status(0, "0", margin=Decimal(margin), pending=pending)
+    assert (unfunded_warning(read) is not None) is warned
+
+
+@pytest.mark.parametrize(
+    ("margin", "text", "json"),
+    [("0", "$0.00", "0.00"), ("-1", "-$1.00", "-1.00"), ("42.96", "$42.96", "42.96")],
+)
+def test_the_margin_shows_negative_equity_signed(margin: str, text: str, json: str):
+    read = status(0, "0", margin=Decimal(margin))
+    assert field(format_status(read), "margin") == text
+    assert status_fields(read)["margin_usd"] == json
 
 
 def test_a_released_request(warsaw: None):
@@ -1588,6 +1696,29 @@ def test_status_reads_what_the_tick_reads():
     assert read.short_btc == Decimal("0.0002")
     assert "step_towards" not in spot.calls
     assert venue.orders == []
+
+
+def test_status_reads_the_pending_action_the_tick_stops_at():
+    """The vault's first transfer to Core, still pending: the tick stops at
+    it, and would refuse the unfunded account next; status shows both, and
+    the legs as they stand while it waits."""
+    skipped = bot(StubSpotLeg(), core=StubCoreAccount(PENDING_TRANSFER)).tick()
+    venue = StubVenue(account_value=Decimal(0), position=short_position("0.0002"))
+    read = read_stub_status(venue=venue, core=StubCoreAccount(PENDING_TRANSFER))
+    assert skipped == SkippedTick(pending=read.pending)
+    assert read.margin_usd == 0
+    assert read.short_btc == Decimal("0.0002")
+    assert venue.orders == []
+
+
+def test_status_reads_the_pending_state_before_either_leg():
+    """A failed pending-state read stops status before any leg is read, as
+    it stops the tick."""
+    spot, venue = StubSpotLeg(), StubVenue()
+    unreadable = StubCoreAccount(read_raises=CoreVenueError("unreadable"))
+    with pytest.raises(CoreVenueError, match="unreadable"):
+        read_stub_status(spot, venue, unreadable)
+    assert (spot.calls, venue.reads) == ([], [])
 
 
 def test_status_reads_the_hedge_s_coin_from_since_on():

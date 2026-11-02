@@ -239,14 +239,25 @@ def _utc_time_or_none(seconds: int | None) -> str | None:
 def skipped_tick_fields(report: SkippedTick) -> dict[str, object]:
     """The fields of the event a skipped tick logs: what is pending, and until
     when."""
-    pending = report.pending
+    return pending_fields(report.pending)
+
+
+def pending_fields(pending: CorePendingState) -> dict[str, object]:
+    """The vault's last Core action, under the skipped-tick event's names;
+    `vault-admin status` uses them too."""
     return {
-        "action_class": pending.action_class.name.lower(),
+        "action_class": action_class_name(pending),
         "action_nonce": pending.action_nonce,
         "pending_until": _utc_time_or_none(pending.pending_until),
         "timeout_at": _utc_time_or_none(pending.timeout_at),
         "core_l1_block": pending.current_l1_block,
     }
+
+
+def action_class_name(pending: CorePendingState) -> str:
+    """The action class's lowercase name (e.g. `transfer`), as the log and
+    `vault-admin status` show it."""
+    return pending.action_class.name.lower()
 
 
 def check_signer_gas(ctx: Web3Context, logger: FilteringBoundLogger) -> None:
@@ -305,12 +316,6 @@ def core_venue_from_config(ctx: Web3Context, config: AppConfig) -> CoreVenueVaul
     off HyperEVM mainnet and `CoreVenueError` when Core cannot be read (an
     unstubbed fork among others)."""
     return CoreVenueVault.from_vault(ctx, config.plasma_vault, [config.perp.coin])
-
-
-def perp_leg_from_config(ctx: Web3Context, config: AppConfig) -> PerpLeg:
-    """The perp leg on `core_venue_from_config`'s venue, raising as it
-    does."""
-    return PerpLeg(core_venue_from_config(ctx, config), config.perp)
 
 
 class AlphaBot:

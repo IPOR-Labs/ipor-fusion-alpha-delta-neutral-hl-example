@@ -181,14 +181,20 @@ and the rest at any time.
   - `big-blocks-off`: clear the alpha bot signer's big-block flag (below).
   - `status [--since DATE] [--json | --no-json]`: print both legs of the
     vault the alpha bot trades, read as a tick reads them, one `name: value`
-    line per field in four sections: `vault` (the vault's totals,
-    below), `spot` (UBTC held and its USD value, the spot target,
-    the BTC feed price), `hedge` (the short in BTC and USD, the delta:
-    "spot ahead" = net long, "hedge ahead" = net short; the Core margin;
-    the funding), `withdrawal` (below). Every USD value is at the vault's
-    feed price, the price the tick measures the delta at. A field with
-    nothing to show reads `none`, so the layout stays the same.
+    line per field in four sections: `vault` (the vault's totals and its
+    pending Core action, below), `spot` (UBTC held and its USD value, the
+    spot target, the BTC feed price), `hedge` (the short in BTC and USD,
+    the delta: "spot ahead" = net long, "hedge ahead" = net short; the
+    Core margin; the funding), `withdrawal` (below). Every USD value is at
+    the vault's feed price, the price the tick measures the delta at. A
+    field with nothing to show reads `none`, so the layout stays the same.
     Sends nothing: safe beside a running alpha bot.
+    - `margin`: the vault's Core account value; unfunded at `$0.00` or
+      below (negative equity, shown as `-$1.00`). The tick refuses an
+      unfunded account; `status` shows it, and prints a `WARNING:` on
+      stderr when no Core action is pending either (a pending one may be
+      the transfer that funds it): the account was never funded, or
+      `PLASMA_VAULT_ADDRESS` names another vault.
     - `funding`: what the hedge has received on its coin (Hyper Core pays
       or charges it every hour): the signed total to four decimals (an
       hourly payment on a small hedge is a fraction of a cent), the number
@@ -206,6 +212,12 @@ and the rest at any time.
       positive when `totalAssets` overstates the spot leg. The reads
       are not pinned to one block, so a tick trading while `status` reads
       can show as drift.
+    - `core action`: the vault's Core action the tick is waiting for, as
+      the `tick skipped: Core action pending` event shows it
+      ([Logs](#logs)): class, nonce, its earliest settling time and its
+      timeout in local time, Core's L1 block; `none` when nothing is
+      pending. Unlike the tick, `status` goes on reading the legs while an
+      action is pending.
     - `withdrawal`: the alpha bot signer's withdrawal request at the vault's
       WithdrawManager and the shares released for redemption, which a
       release sets for all requests at once. The request shows its shares
@@ -220,7 +232,10 @@ and the rest at any time.
     - `--json`: one flat JSON object instead of the text, for scripts
       (`status | jq`). Default: JSON when stdout is not a terminal;
       `--no-json` forces the text. Same field names as the `tick` log event
-      where the tick has the value ([Logs](#logs)): `idle_usdc`,
+      where the tick has the value ([Logs](#logs)): `core_action_pending`,
+      then the skipped tick's `action_class`, `action_nonce`,
+      `pending_until`, `timeout_at` and `core_l1_block` (all `null` when
+      nothing is pending), then `idle_usdc`,
       `total_assets_usdc`, `spot_market_usdc` (the spot market's cached
       balance), `cache_drift_usd`, `total_supply_shares`,
       `share_price_usdc`, `spot_ubtc`, `spot_usd`, `perp_short_btc`,
@@ -496,7 +511,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `perp_uncertain` | `true`: the outcome of the failed order is unknown; it may have applied. The next tick re-reads the venue. |
 | `perp_short_btc` | the short held at the top of the tick. The fill of an order is not known when the tick logs, so this is where it shows, one tick later. Unchanged tick after tick while `perp_direction` is not `none`: the order's limit does not cross the spread, so nothing trades. |
 | `perp_cloid` | the order's client order id: `0x` and 32 hex digits, as Hyper Core shows it. Set on every order the bot attempts, a failed one too: with `perp_uncertain` `true`, it finds the order on Hyper Core. |
-| `perp_tx_hash` | the transaction that sent the order, `0x`-prefixed; `null`: the bot trades through the Hyperliquid API, which has no transaction. |
+| `perp_tx_hash` | the transaction that sent the order (the vault's `execute`), `0x`-prefixed; `null` with no order, or when sending it raised (see `perp_error`). |
 | `perp_gas_used` | gas used by that transaction; `null` with no transaction. A batch must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
 | `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |

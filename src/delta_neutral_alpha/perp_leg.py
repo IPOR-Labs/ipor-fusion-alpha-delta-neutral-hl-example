@@ -213,7 +213,13 @@ class PerpLeg:
         before anything is signed also catches the account being drained
         mid-run, which would otherwise surface as a rejected order and read as
         a bug in the leg."""
-        return require_funded(self._venue, self._config.address)
+        return require_funded(self.account_value(), self._config.address)
+
+    def account_value(self) -> Decimal:
+        """The hedge account's USD value, signed: 0 or below when unfunded;
+        for a display, which shows an unfunded account rather than refusing
+        it."""
+        return self._venue.account_value(self._config.address)
 
     def read_leverage(self) -> int | None:
         """The leverage the venue holds this leg's position at, or None when

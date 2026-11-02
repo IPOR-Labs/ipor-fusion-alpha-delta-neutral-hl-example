@@ -34,7 +34,7 @@ from delta_neutral_alpha.alpha_bot import (
     SkippedTick,
     TickReport,
     check_signer_gas,
-    perp_leg_from_config,
+    core_venue_from_config,
     skipped_tick_fields,
     target_ubtc,
     tick_fields,
@@ -711,7 +711,7 @@ def started(venue: StubVenue) -> EventDict:
     return entry
 
 
-def test_the_perp_leg_trades_the_vault_s_own_core_account(
+def test_the_venue_is_the_vault_s_own_core_account(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     built: list[tuple[object, str, list[str]]] = []
@@ -725,7 +725,7 @@ def test_the_perp_leg_trades_the_vault_s_own_core_account(
     )
     ctx = cast(Web3Context, object())
     app = config()
-    perp_leg_from_config(ctx, app)  # the leg checks its account against the venue
+    core_venue_from_config(ctx, app)
     assert built == [(ctx, app.plasma_vault, [app.perp.coin])]
 
 

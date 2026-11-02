@@ -201,8 +201,12 @@ changing the strategy. What a tick does, step by step, is in
   Core action pending`, from `skipped_tick_fields` (pure functions: tests
   check them without a chain).
 - `vault-admin status` shares the tick's wiring: `spot_leg_from_config`
-  builds the spot leg for both. `read_status` makes the tick's reads in the
-  tick's order; a change to what the tick reads belongs in both.
+  builds the spot leg for both, and `core_venue_from_config` the one venue
+  that is both the perp leg's and the Core account. `read_status` makes
+  the tick's reads in the tick's order, the pending state first, but
+  neither stops at a pending action nor refuses an unfunded account
+  (`PerpLeg.account_value` in place of `require_funded`): it shows them.
+  A change to what the tick reads belongs in both.
 - `vault-admin` quotes deposits and exits at the price the capital-flow
   pre-hook's refresh sets (`read_fresh_quote`): `totalAssets` with each
   market of `REFRESHED_MARKETS` (55 and its dependencies) revalued by its
@@ -318,8 +322,9 @@ When changing how the bot hedges.
   it behaves the same on a vault's Core account, where CoreWriter has no
   action for it.
 - `PerpLeg.require_funded`: the account's USD value, or `CoreVenueError`
-  when it is not funded. Meant for every tick: it also catches an account
-  drained mid-run.
+  when it is not funded (`core_venue.is_funded`). Meant for every tick: it
+  also catches an account drained mid-run. `PerpLeg.account_value` is the
+  same read without the check, for a display.
 - `PerpLegConfig.address` must be the account the venue writes on (for
   the alpha bot, the vault); the constructor checks it.
 - `PerpLeg.funding_received(since_ms)`: the funding payments on the leg's
@@ -371,9 +376,8 @@ of it.
   `szi_from_raw` (`sz_decimals` decimals, negative for a short) and
   `usd_from_raw` (`USD6_DECIMALS`, 6) convert precompile reads to `Decimal`.
 - `CoreVenueVault` (`core_venue_vault.py`): a `CoreVenue` for a Plasma
-  Vault's own Core account, from HyperEVM. The alpha bot builds it through
-  `alpha_bot.core_venue_from_config`, `vault-admin status` through
-  `alpha_bot.perp_leg_from_config` (the perp leg on that venue).
+  Vault's own Core account, from HyperEVM. The alpha bot and `vault-admin
+  status` build it through `alpha_bot.core_venue_from_config`.
   - Beyond `CoreVenue`: `pending_state()`, the vault's pending-action state
     (`CorePendingState`), read through the vault's `UniversalReader` with
     the SDK's `HyperCorePendingReader`. The alpha bot's tick stops while
