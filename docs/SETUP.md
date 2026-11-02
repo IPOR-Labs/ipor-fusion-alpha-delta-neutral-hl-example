@@ -442,7 +442,9 @@ Start the alpha bot; what startup checks; what a tick does and logs.
      short on cross margin, or flat; log `bot started`, with the short
      (`short_btc`) and the leverage it is held at (`leverage`, null while
      flat).
-- One tick at start, then one every `SCHEDULE_INTERVAL_SECONDS`.
+- One tick at start, then each next one `SCHEDULE_INTERVAL_SECONDS` after
+  the previous one ends (plus up to a second: the scheduler polls once a
+  second).
 - A tick, in `src/delta_neutral_alpha/alpha_bot.py` (`AlphaBot.tick`):
   1. if the vault has a Core action pending, stop here and log `tick
      skipped: Core action pending` (fields below): until it settles, the

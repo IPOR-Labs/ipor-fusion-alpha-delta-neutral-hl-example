@@ -15,10 +15,12 @@ class Scheduler:
     def schedule(self):
         self.logger.info("scheduler started", interval_s=self.interval)
 
-        schedule.every(self.interval).seconds.do(self.fusion_alpha_bot.do_fusion)
-
-        # The first pass now, not one interval from now.
+        # The first pass now, not one interval from now. Before the job is
+        # registered: `schedule` counts the interval from then, and from the
+        # end of each later run, so every gap is a full interval.
         self.fusion_alpha_bot.do_fusion()
+
+        schedule.every(self.interval).seconds.do(self.fusion_alpha_bot.do_fusion)
 
         while True:
             schedule.run_pending()
