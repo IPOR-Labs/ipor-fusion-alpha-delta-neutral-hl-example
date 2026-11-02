@@ -32,7 +32,7 @@ import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
 from fractions import Fraction
 from typing import Literal, Protocol, TypeVar
@@ -84,7 +84,7 @@ from delta_neutral_alpha.config import (
     refuse_unless_mainnet,
 )
 from delta_neutral_alpha.core_venue import FundingEntry
-from delta_neutral_alpha.logging_config import units_to_str, usd_to_str
+from delta_neutral_alpha.logging_config import units_to_str, usd_to_str, utc_time
 from delta_neutral_alpha.perp_leg import PerpLeg
 from delta_neutral_alpha.provisioning import (
     BALANCE_FUSES,
@@ -1540,11 +1540,6 @@ def _latest_block_field(ctx: Web3Context, field: Literal["number", "timestamp"])
     if value is None:
         raise ValueError(f"the latest block came without a {field}")
     return value
-
-
-def utc_time(seconds: int) -> str:
-    """Epoch seconds as RFC 3339 UTC, like the logs' `ts`."""
-    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def status_fields(status: Status) -> dict[str, object]:

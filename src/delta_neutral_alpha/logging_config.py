@@ -23,6 +23,7 @@ import os
 import re
 import sys
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from decimal import Decimal
 from fractions import Fraction
 from types import TracebackType
@@ -49,6 +50,11 @@ def usd_to_str(value: Fraction | Decimal) -> str:
     """A USD figure as the logs carry it: a decimal string to the cent."""
     # Exact, unlike `float`: half to even on the true value.
     return f"{Fraction(value):.2f}"
+
+
+def utc_time(seconds: int) -> str:
+    """Epoch seconds as RFC 3339 UTC, to the second."""
+    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def configure(
