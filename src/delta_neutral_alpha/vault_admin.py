@@ -1206,7 +1206,7 @@ def read_status(
     withdrawal: WithdrawReads | None,
     depositor: ChecksumAddress,
 ) -> Status:
-    """The reads of `AlphaBot.tick`'s steps 1-3, in its order, then the
+    """The reads of `AlphaBot.tick`'s steps 2-4, in its order, then the
     vault's totals, the funding paid to the hedge from `since_ms` on, then
     `depositor`'s withdrawal unless `withdrawal` is `None`; nothing is sent.
 

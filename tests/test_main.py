@@ -51,7 +51,7 @@ def test_an_unreadable_core_is_a_venue_error(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(config, "node_identity", lambda _url: MAINNET_NODE)
     monkeypatch.setattr(main, "Web3Context", SimpleNamespace(from_url=lambda **_: 0))
-    monkeypatch.setattr(main, "perp_leg_from_config", unreadable)
+    monkeypatch.setattr(main, "core_venue_from_config", unreadable)
     entry = run_main()
     assert entry["event"] == "venue error"
     assert "Info(meta)" in entry["error"]

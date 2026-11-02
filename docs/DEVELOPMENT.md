@@ -187,11 +187,19 @@ changing the strategy. What a tick does, step by step, is in
 [SETUP.md](SETUP.md#running).
 
 - `main.py` builds everything: the configuration, both signers, the Hyper
-  Core venue, the legs, `AlphaBot`. Then `AlphaBot.start` (once) and the
-  scheduler, which calls `AlphaBot.do_fusion` every tick.
-- `AlphaBot.tick` returns a `TickReport`; `do_fusion` logs it as one `tick`
-  event, its fields from `tick_fields` (a pure function: tests check them
-  without a chain).
+  Core venue (`core_venue_from_config`, once), the legs, `AlphaBot`. Then
+  `AlphaBot.start` (once) and the scheduler, which calls
+  `AlphaBot.do_fusion` every tick.
+- `AlphaBot.from_config` hands the one venue to the perp leg and to the
+  bot itself, as its `CoreAccountProtocol`: the vault-wide state no leg
+  owns. It has one method, `pending_state()`, the tick's first step:
+  while the vault has a Core action pending, its `execute` reverts for
+  every caller, spot swaps included, so the tick stops there.
+- `AlphaBot.tick` returns a `TickReport`, or a `SkippedTick` when it
+  stopped at a pending action. `do_fusion` logs the first as one `tick`
+  event, its fields from `tick_fields`, and the second as `tick skipped:
+  Core action pending`, from `skipped_tick_fields` (pure functions: tests
+  check them without a chain).
 - `vault-admin status` shares the tick's wiring: `spot_leg_from_config`
   builds the spot leg for both. `read_status` makes the tick's reads in the
   tick's order; a change to what the tick reads belongs in both.
@@ -221,7 +229,8 @@ changing the strategy. What a tick does, step by step, is in
   step: fees and price impact make them differ.
 - `SpotLegProtocol`: what the tick needs from the spot leg. Tests stub it
   (`tests/test_tick.py`, offline); the perp leg runs there over a stubbed
-  `CoreVenue`.
+  `CoreVenue`, and the bot's Core account is a `StubCoreAccount`
+  (`tests/core_stubs.py`).
 - Nothing is caught in `do_fusion`: a tick that raises stops the process.
   The perp leg's order errors do not raise; they appear in the `tick`
   event (`perp_error`).
@@ -362,8 +371,13 @@ of it.
   `szi_from_raw` (`sz_decimals` decimals, negative for a short) and
   `usd_from_raw` (`USD6_DECIMALS`, 6) convert precompile reads to `Decimal`.
 - `CoreVenueVault` (`core_venue_vault.py`): a `CoreVenue` for a Plasma
-  Vault's own Core account, from HyperEVM. The alpha bot and `vault-admin
-  status` build it through `alpha_bot.perp_leg_from_config`.
+  Vault's own Core account, from HyperEVM. The alpha bot builds it through
+  `alpha_bot.core_venue_from_config`, `vault-admin status` through
+  `alpha_bot.perp_leg_from_config` (the perp leg on that venue).
+  - Beyond `CoreVenue`: `pending_state()`, the vault's pending-action state
+    (`CorePendingState`), read through the vault's `UniversalReader` with
+    the SDK's `HyperCorePendingReader`. The alpha bot's tick stops while
+    an action is pending ([The tick loop](#the-tick-loop)).
   - Build it with `CoreVenueVault.from_vault(ctx, vault, coins)`; HyperEVM
     mainnet only (by chain id, so an anvil fork of it passes).
   - On a fork, orders stay on the fork (no node relays them to Core), and
@@ -424,7 +438,8 @@ of it.
 - Orders are immediate-or-cancel only: nothing rests on the book.
 - Every `hyperliquid-python-sdk` call (the info API, `vault-admin`'s
   `Exchange`) times out after `hl_info.HTTP_TIMEOUT_S` (10 s).
-- `alpha_bot.perp_leg_from_config` builds it; the perp leg uses it.
+- `alpha_bot.core_venue_from_config` builds it; the perp leg and the tick's
+  first step use it.
 
 ## Logging
 

@@ -3,7 +3,9 @@
 Core state comes from the read precompiles on HyperEVM, through the SDK's
 `HyperCoreReader`; the funding ledger, which no precompile carries, from the
 info API (`hl_info`). Orders are the vault's `execute` with the market-55
-order fuse (`HyperCoreOrderFuse`), sent by the context's signer.
+order fuse (`HyperCoreOrderFuse`), sent by the context's signer. Beyond
+`CoreVenue`, the vault's pending-action state comes from the SDK's
+`HyperCorePendingReader`, through the vault's `UniversalReader`.
 
 Every failure of a read raises `CoreVenueError` (through `hl_info.read_venue`),
 and so does a venue value that does not parse (a zero mark price, a coin Core
@@ -26,6 +28,7 @@ from hyperliquid.info import Info
 from hyperliquid.utils.constants import MAINNET_API_URL
 from ipor_fusion import (
     Call,
+    ChainId,
     Multicall3,
     PlasmaVault,
     PlasmaVaultAddress,
@@ -40,12 +43,16 @@ from ipor_fusion.fuses.hypercore import (
     perp_dex_of,
 )
 from ipor_fusion.hypercore import (
+    HYPERCORE_PENDING_READERS,
+    HyperCoreActionClass,
     HyperCoreAsset,
     HyperCoreClientOrderId,
+    HyperCorePendingReader,
     HyperCoreReader,
     precompile_index_of,
 )
 from web3.exceptions import ContractLogicError
+from web3.types import Timestamp
 
 from delta_neutral_alpha import hl_info, hyperevm
 from delta_neutral_alpha.core_scales import (
@@ -75,6 +82,36 @@ from delta_neutral_alpha.sent_tx import SentTx
 _T = TypeVar("_T")
 
 _READER = HyperCoreReader()
+# Stateless: the vault delegatecalls it, so one deployment serves every vault.
+_PENDING_READER = HYPERCORE_PENDING_READERS[ChainId(hyperevm.CHAIN_ID)]
+
+
+@dataclass(frozen=True)
+class CorePendingState:
+    """The vault's last Hyper Core action, and whether it is still pending: a
+    narrow view of the SDK's `HyperCorePendingState`, the fields the tick and
+    its log need.
+
+    While an action is pending, the vault's `execute` and
+    `updateMarketsBalances` revert for every caller, the alpha bot signer
+    included. A settled action keeps its fields until the next one, so they
+    describe a live wait only while `is_action_pending` is true."""
+
+    is_action_pending: bool
+    action_class: HyperCoreActionClass
+    action_nonce: int
+    # The earliest the action can settle; None with no action recorded.
+    pending_until: Timestamp | None
+    # A transfer waiting for its effect settles by then, the effect seen or
+    # not; None for an action that waits for none.
+    timeout_at: Timestamp | None
+    # Core's L1 block at the read.
+    current_l1_block: int
+
+
+def _time_or_none(value: Timestamp) -> Timestamp | None:
+    # The contract leaves a time it does not use at 0.
+    return value or None
 
 
 @dataclass(frozen=True)
@@ -119,6 +156,9 @@ class CoreVenueVault:
         self._ctx = ctx
         self._vault = parse_checksum_address(vault)
         self._plasma_vault = PlasmaVault(PlasmaVaultAddress(self._vault))
+        self._pending_reader = HyperCorePendingReader(
+            PlasmaVaultAddress(self._vault), _PENDING_READER
+        )
         self._order_fuse = HyperCoreOrderFuse(hyperevm.HYPERCORE_ORDER_FUSE)
         self._info = info
         self._markets = {coin: self._resolve(coin) for coin in coins}
@@ -272,6 +312,21 @@ class CoreVenueVault:
         """Every funding payment to `address` from `since_ms` on, in time order
         (`hl_info.funding_since`)."""
         return hl_info.funding_since(self._info, address, since_ms)
+
+    def pending_state(self) -> CorePendingState:
+        """The vault's pending-action state, as its pending-action pre-hook
+        sees it (`HyperCorePendingReader.pendingState()`). Not part of
+        `CoreVenue`: it is the vault's, and gates every `execute`, spot swaps
+        included."""
+        state = self._read(self._pending_reader.pending_state(), "pendingState()")
+        return CorePendingState(
+            is_action_pending=state.pending,
+            action_class=state.action_class,
+            action_nonce=state.action_nonce,
+            pending_until=_time_or_none(state.pending_until),
+            timeout_at=_time_or_none(state.timeout_at),
+            current_l1_block=state.current_l1_block,
+        )
 
     # writes
 

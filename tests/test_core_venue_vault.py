@@ -39,7 +39,7 @@ from web3.exceptions import TimeExhausted
 from web3.types import TxReceipt
 
 from delta_neutral_alpha import core_venue_vault, hl_info, hyperevm
-from delta_neutral_alpha.alpha_bot import AlphaBot, tick_fields
+from delta_neutral_alpha.alpha_bot import AlphaBot, TickReport, tick_fields
 from delta_neutral_alpha.config import load_config
 from delta_neutral_alpha.core_venue import (
     CoreVenue,
@@ -497,6 +497,8 @@ SIZE_INT = 30_000  # SIZE at 1e8
 SELL_PX = Decimal("99000")
 SELL_PX_INT = 9_900_000_000_000  # SELL_PX at 1e8
 BUY_PX = Decimal("101000")
+# Distinct from the trading stubs' L1 block, so its read-back is this test's.
+L1_BLOCK = 4_321_987
 
 
 @pytest.fixture
@@ -566,6 +568,21 @@ def _limit_order(
 
 def test_conforms_to_core_venue(sandbox_venue: CoreVenueVault):
     assert isinstance(sandbox_venue, CoreVenue)
+
+
+def test_pending_state_reads_through_the_vault(
+    sandbox_venue: CoreVenueVault, trading_stubs: AnvilForkContainer
+):
+    # A fresh vault is not pending whatever the read does, so the read is
+    # proved by the stubbed L1 block coming back: the reader, delegatecalled
+    # by the vault, asks the precompile for it.
+    core_precompiles.install_l1_block_number(trading_stubs, L1_BLOCK)
+    state = sandbox_venue.pending_state()
+    assert state.is_action_pending is False
+    assert state.current_l1_block == L1_BLOCK
+    # A fresh vault has no action recorded, so the contract holds 0 for both
+    # times; the read turns each 0 into None, as 0 would log as 1970.
+    assert (state.pending_until, state.timeout_at) == (None, None)
 
 
 @pytest.mark.parametrize(
@@ -824,7 +841,10 @@ def test_the_tick_hedges_the_sandbox_vault(
         )
     )
     bot = AlphaBot(
-        spot=spot_leg, perp=PerpLeg(sandbox_venue, config.perp), config=config
+        spot=spot_leg,
+        perp=PerpLeg(sandbox_venue, config.perp),
+        core=sandbox_venue,
+        config=config,
     )
     vault_ubtc = funded_sandbox.ubtc.balance_of(funded_sandbox.instance.plasma_vault)
     # Starts at zero, so the balance after the tick is what the swap bought.
@@ -832,6 +852,7 @@ def test_the_tick_hedges_the_sandbox_vault(
 
     report = bot.tick()
 
+    assert isinstance(report, TickReport)
     assert report.spot.direction == "increase"
     assert_sent_fits_small_block(report.spot.tx)
     held = Decimal(int(vault_ubtc.call(alpha_ctx))).scaleb(-hyperevm.UBTC_DECIMALS)

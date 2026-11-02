@@ -9,6 +9,10 @@ rather than by recovery logic. The one rule that spans ticks is enforced the
 same way, by reading rather than remembering: the spot leg is not allowed to
 get more than one step ahead of the hedge.
 
+A tick first asks whether the vault has a Core action pending, and does
+nothing else while one is: the vault's `execute` reverts for everyone until
+it settles, so any step would only fail. The next tick asks again.
+
 Half the capital, not all of it: the spot leg's USD counterpart is the margin
 already sitting on Hyper Core behind the hedge, and moving money from the vault
 to Core is not something this service does yet. Targeting half makes the split
@@ -29,8 +33,13 @@ from structlog.typing import FilteringBoundLogger
 
 from delta_neutral_alpha.config import AppConfig
 from delta_neutral_alpha.core_venue import cloid_hex
-from delta_neutral_alpha.core_venue_vault import CoreVenueVault
-from delta_neutral_alpha.logging_config import get_logger, units_to_str, usd_to_str
+from delta_neutral_alpha.core_venue_vault import CorePendingState, CoreVenueVault
+from delta_neutral_alpha.logging_config import (
+    get_logger,
+    units_to_str,
+    usd_to_str,
+    utc_time,
+)
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
 from delta_neutral_alpha.sent_tx import SentTx
 from delta_neutral_alpha.spot_leg import OnChainCapOnlyGuard, SpotLeg, StepReport
@@ -71,6 +80,26 @@ class SpotLegProtocol(Protocol):
     def step_towards(
         self, target_ubtc: Amount, max_step_usd: Decimal | float | None = None
     ) -> StepReport: ...
+
+
+class CoreAccountProtocol(Protocol):
+    """What the tick reads about the vault itself before either leg: whether
+    a Core action is pending (`pending_state`).
+
+    That state belongs to the vault, not to a leg: while an action is
+    pending, the vault's `execute` reverts for both legs, the spot leg's
+    swaps included. So the tick reads it here, not through `PerpLeg`.
+    `CoreVenueVault` provides it, the same object the perp leg trades
+    through; it matches this protocol by its methods, without naming it."""
+
+    def pending_state(self) -> CorePendingState: ...
+
+
+@dataclass(frozen=True)
+class SkippedTick:
+    """A tick that stopped at its first step: a Core action was pending."""
+
+    pending: CorePendingState
 
 
 @dataclass(frozen=True)
@@ -203,6 +232,23 @@ def tick_fields(
     }
 
 
+def _utc_time_or_none(seconds: int | None) -> str | None:
+    return None if seconds is None else utc_time(seconds)
+
+
+def skipped_tick_fields(report: SkippedTick) -> dict[str, object]:
+    """The fields of the event a skipped tick logs: what is pending, and until
+    when."""
+    pending = report.pending
+    return {
+        "action_class": pending.action_class.name.lower(),
+        "action_nonce": pending.action_nonce,
+        "pending_until": _utc_time_or_none(pending.pending_until),
+        "timeout_at": _utc_time_or_none(pending.timeout_at),
+        "core_l1_block": pending.current_l1_block,
+    }
+
+
 def check_signer_gas(ctx: Web3Context, logger: FilteringBoundLogger) -> None:
     """Warn if the alpha signer is short of HYPE for the batches ahead.
 
@@ -251,15 +297,20 @@ def spot_leg_from_config(ctx: Web3Context, config: AppConfig) -> SpotLeg:
     )
 
 
-def perp_leg_from_config(ctx: Web3Context, config: AppConfig) -> PerpLeg:
-    """The perp leg on the configured vault's own Hyper Core account,
-    ordering through the vault's `execute` signed by `ctx`.
+def core_venue_from_config(ctx: Web3Context, config: AppConfig) -> CoreVenueVault:
+    """The configured vault's own Hyper Core account, ordering through the
+    vault's `execute` signed by `ctx`.
 
-    Network-bound: resolves the leg's coin on Core. Raises `ValueError` off
-    HyperEVM mainnet and `CoreVenueError` when Core cannot be read (an
+    Network-bound: resolves the perp leg's coin on Core. Raises `ValueError`
+    off HyperEVM mainnet and `CoreVenueError` when Core cannot be read (an
     unstubbed fork among others)."""
-    venue = CoreVenueVault.from_vault(ctx, config.plasma_vault, [config.perp.coin])
-    return PerpLeg(venue, config.perp)
+    return CoreVenueVault.from_vault(ctx, config.plasma_vault, [config.perp.coin])
+
+
+def perp_leg_from_config(ctx: Web3Context, config: AppConfig) -> PerpLeg:
+    """The perp leg on `core_venue_from_config`'s venue, raising as it
+    does."""
+    return PerpLeg(core_venue_from_config(ctx, config), config.perp)
 
 
 class AlphaBot:
@@ -268,19 +319,32 @@ class AlphaBot:
     `start` runs the once-only checks; the scheduler then calls `do_fusion`
     every tick."""
 
-    def __init__(self, spot: SpotLegProtocol, perp: PerpLeg, config: AppConfig):
+    def __init__(
+        self,
+        spot: SpotLegProtocol,
+        perp: PerpLeg,
+        core: CoreAccountProtocol,
+        config: AppConfig,
+    ):
         self._spot = spot
         self._perp = perp
+        self._core = core
         self._config = config
         self.logger = get_logger("AlphaBot")
 
     @classmethod
     def from_config(
-        cls, ctx: Web3Context, venue_perp: PerpLeg, config: AppConfig
+        cls, ctx: Web3Context, venue: CoreVenueVault, config: AppConfig
     ) -> AlphaBot:
-        """Build the spot leg from the vault's own wiring and assemble the bot."""
+        """Build the spot leg from the vault's own wiring and the perp leg on
+        `venue`, and assemble the bot; `venue` is also its Core account, so
+        the pending-state check and the hedge read one account by
+        construction."""
         return cls(
-            spot=spot_leg_from_config(ctx, config), perp=venue_perp, config=config
+            spot=spot_leg_from_config(ctx, config),
+            perp=PerpLeg(venue, config.perp),
+            core=venue,
+            config=config,
         )
 
     def start(self) -> None:
@@ -305,36 +369,47 @@ class AlphaBot:
         """UBTC is wrapped BTC 1:1, so the spot quantity *is* the hedge size."""
         return Decimal(int(ubtc)).scaleb(-self._config.spot.ubtc_decimals)
 
-    def tick(self) -> TickReport:
+    def tick(self) -> TickReport | SkippedTick:
         """One convergent pass over both legs.
 
-        1. assert the Core margin account is funded;
-        2. read the hedge;
-        3. read the vault -- idle USDC, spot position, price;
-        4. compute the spot target, `SPOT_SHARE` of deployable capital;
-        5. hold that target back if the hedge is too far behind;
-        6. step the spot leg toward it;
-        7. re-read the spot position and step the perp leg at it.
+        1. stop here if the vault has a Core action pending;
+        2. assert the Core margin account is funded;
+        3. read the hedge;
+        4. read the vault -- idle USDC, spot position, price;
+        5. compute the spot target, `SPOT_SHARE` of deployable capital;
+        6. hold that target back if the hedge is too far behind;
+        7. step the spot leg toward it;
+        8. re-read the spot position and step the perp leg at it.
 
-        Steps 6 and 7 hand each leg a *target*, and the leg decides whether
+        Steps 7 and 8 hand each leg a *target*, and the leg decides whether
         that warrants a trade and acts, in one call -- there is no separate
         "should we?" anywhere, which is what keeps the loop convergent.
-        Nothing is remembered between ticks: step 7 reads the position back
-        rather than assuming step 6's estimate is what landed."""
-        # Step 1. Assert the Core margin account is funded. Every tick, not
+        Nothing is remembered between ticks: step 8 reads the position back
+        rather than assuming step 7's estimate is what landed."""
+        # Step 1. Stop here if the vault has a Core action pending: until it
+        # settles, the vault's `execute` reverts for every caller. The order
+        # rate limit (one order per Core L1 block) is not checked: a tick
+        # sends at most one order, and the next tick's lands in a later L1
+        # block. A collision (a restart within one L1 block) reverts, shows
+        # as `perp_error`, and the next tick retries.
+        pending = self._core.pending_state()
+        if pending.is_action_pending:
+            return SkippedTick(pending=pending)
+
+        # Step 2. Assert the Core margin account is funded. Every tick, not
         # only at startup: the same read that catches a wrong or never-funded
         # account also catches it being drained mid-run.
         margin_usd = self._perp.require_funded()
 
-        # Step 2. Read the hedge.
+        # Step 3. Read the hedge.
         short_btc = self._perp.read_short_btc()
 
-        # Step 3. Read the vault -- idle USDC, spot position, price.
+        # Step 4. Read the vault -- idle USDC, spot position, price.
         idle_usdc = self._spot.read_idle_usdc()
         held_ubtc = self._spot.read_position_ubtc()
         usdc_per_ubtc = self._spot.usdc_per_ubtc()
 
-        # Step 4. Compute the spot target, SPOT_SHARE of deployable capital.
+        # Step 5. Compute the spot target, SPOT_SHARE of deployable capital.
         target = target_ubtc(
             idle_usdc,
             held_ubtc,
@@ -344,7 +419,7 @@ class AlphaBot:
             ubtc_decimals=self._config.spot.ubtc_decimals,
         )
 
-        # Step 5. Hold that target back if the hedge is too far behind.
+        # Step 6. Hold that target back if the hedge is too far behind.
         #
         # Signed, and the sign matters: positive means the spot leg is ahead of
         # the hedge -- net long, the exposure this guard exists for. Negative
@@ -364,7 +439,7 @@ class AlphaBot:
         # downward and so can never widen the gap this guard is about. It can
         # carry the delta past zero into net short -- a withdrawal shrinks the
         # target while the hedge is still whole -- which the perp leg closes on
-        # the same tick at step 7.
+        # the same tick at step 8.
         #
         # The target is held at the current position rather than the call
         # skipped, which keeps the leg convergent: it is asked for a real
@@ -376,10 +451,10 @@ class AlphaBot:
         if is_spot_held_back:
             spot_target = held_ubtc
 
-        # Step 6. Step the spot leg toward it.
+        # Step 7. Step the spot leg toward it.
         spot = self._spot.step_towards(spot_target, self._config.max_step_usd)
 
-        # Step 7. Re-read the spot position and step the perp leg at it.
+        # Step 8. Re-read the spot position and step the perp leg at it.
         # Hedge the spot the vault actually holds, not the one asked for.
         # The swap either lands whole or reverts, so this is not about partial
         # execution: the step size is a price *estimate*, and fees and impact
@@ -411,11 +486,18 @@ class AlphaBot:
         process and let the container's restart policy bring it back, rather
         than have this loop invent a recovery it has not been designed for.
         The perp leg's own rejections do not raise -- they arrive as `error` on
-        the report and are logged in the event below."""
+        the report and are logged in the event below. A skipped tick logs an
+        event of its own, so a filter on `tick` sees only ticks that ran."""
+        report = self.tick()
+        if isinstance(report, SkippedTick):
+            self.logger.info(
+                "tick skipped: Core action pending", **skipped_tick_fields(report)
+            )
+            return
         self.logger.info(
             "tick",
             **tick_fields(
-                self.tick(),
+                report,
                 spot_decimals=self._config.spot.ubtc_decimals,
                 usdc_decimals=self._config.spot.usdc_decimals,
             ),

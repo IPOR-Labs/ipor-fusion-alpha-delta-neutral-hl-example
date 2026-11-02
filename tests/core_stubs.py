@@ -9,9 +9,12 @@ exist to avoid.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
+
+from ipor_fusion.hypercore import HyperCoreActionClass
+from web3.types import Timestamp
 
 from delta_neutral_alpha.core_venue import (
     FundingEntry,
@@ -19,6 +22,7 @@ from delta_neutral_alpha.core_venue import (
     VenuePerpPosition,
     require_positive,
 )
+from delta_neutral_alpha.core_venue_vault import CorePendingState
 from delta_neutral_alpha.hl_precision import require_on_grid
 from delta_neutral_alpha.sent_tx import SentTx
 
@@ -172,6 +176,38 @@ class StubVenue:
         if self._order_raises is not None:
             raise self._order_raises
         return sent
+
+
+# A vault whose last Core action, a transfer, has settled.
+NOT_PENDING = CorePendingState(
+    is_action_pending=False,
+    action_class=HyperCoreActionClass.TRANSFER,
+    action_nonce=2,
+    pending_until=Timestamp(1_793_000_000),
+    timeout_at=Timestamp(1_793_000_600),
+    current_l1_block=900_000_123,
+)
+PENDING_TRANSFER = replace(NOT_PENDING, is_action_pending=True, action_nonce=3)
+
+
+class StubCoreAccount:
+    """A `CoreAccountProtocol` answering `pending`, recording its reads like
+    `StubVenue`; `read_raises`, when set, is raised instead."""
+
+    def __init__(
+        self,
+        pending: CorePendingState = NOT_PENDING,
+        read_raises: Exception | None = None,
+    ) -> None:
+        self.pending = pending
+        self._read_raises = read_raises
+        self.reads: list[ReadCall] = []
+
+    def pending_state(self) -> CorePendingState:
+        self.reads.append(ReadCall("pending_state", None, None))
+        if self._read_raises is not None:
+            raise self._read_raises
+        return self.pending
 
 
 def funding_entry(

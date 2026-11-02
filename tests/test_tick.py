@@ -12,6 +12,7 @@ since constructing a `SpotLeg` needs four SDK objects and a faked vault is
 exactly the plausible-but-wrong test this repo avoids.
 """
 
+from dataclasses import replace
 from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from typing import cast
 
 import pytest
 from ipor_fusion import Amount, Web3Context
+from ipor_fusion.hypercore import HyperCoreActionClass
 from structlog.testing import capture_logs
 from structlog.typing import EventDict
 
@@ -29,9 +31,11 @@ from delta_neutral_alpha.alpha_bot import (
     MIN_BATCHES_OF_GAS,
     SPOT_SHARE,
     AlphaBot,
+    SkippedTick,
     TickReport,
     check_signer_gas,
     perp_leg_from_config,
+    skipped_tick_fields,
     target_ubtc,
     tick_fields,
 )
@@ -43,6 +47,7 @@ from delta_neutral_alpha.core_venue import (
     VenuePerpPosition,
     cloid_hex,
 )
+from delta_neutral_alpha.core_venue_vault import CorePendingState, CoreVenueVault
 from delta_neutral_alpha.logging_config import get_logger
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
 from delta_neutral_alpha.sent_tx import SentTx
@@ -51,8 +56,11 @@ from tests.constants import TEST_WALLET
 from tests.core_stubs import (
     ACCOUNT_ADDRESS,
     MARK_PX,
+    NOT_PENDING,
+    PENDING_TRANSFER,
     STUB_CLOID,
     STUB_TX,
+    StubCoreAccount,
     StubVenue,
     short_position,
 )
@@ -128,13 +136,26 @@ def config() -> AppConfig:
     return load_config(env(MAX_STEP_USD="25"))
 
 
-def bot(spot: StubSpotLeg, venue: StubVenue | None = None) -> AlphaBot:
-    app = config()
+def bot(
+    spot: StubSpotLeg,
+    venue: StubVenue | None = None,
+    core: StubCoreAccount | None = None,
+    app: AppConfig | None = None,
+) -> AlphaBot:
+    app = app or config()
     return AlphaBot(
         spot=spot,
         perp=PerpLeg(venue or StubVenue(), app.perp),
+        core=core or StubCoreAccount(),
         config=app,
     )
+
+
+def ran(strategy: AlphaBot) -> TickReport:
+    """One tick, which must run rather than skip."""
+    report = strategy.tick()
+    assert isinstance(report, TickReport)
+    return report
 
 
 # --- the 50/50 target -------------------------------------------------------
@@ -202,6 +223,37 @@ def test_the_tick_aims_the_spot_leg_at_that_target() -> None:
 # --- ordering ---------------------------------------------------------------
 
 
+def test_a_pending_core_action_stops_the_tick_before_the_legs() -> None:
+    """While the vault has a Core action pending, its `execute` reverts for
+    everyone: a step would only fail, so the legs are not even read."""
+    venue = StubVenue()
+    spot = StubSpotLeg(idle_usdc=100 * _USDC)
+    report = bot(spot, venue, StubCoreAccount(PENDING_TRANSFER)).tick()
+    assert report == SkippedTick(pending=PENDING_TRANSFER)
+    assert spot.calls == []
+    assert venue.reads == []
+    assert venue.orders == []
+
+
+def test_an_unreadable_pending_state_stops_the_tick() -> None:
+    """Unknown is not "not pending": the tick raises, before the legs."""
+    venue = StubVenue()
+    spot = StubSpotLeg(idle_usdc=100 * _USDC)
+    core = StubCoreAccount(read_raises=CoreVenueError("pendingState() failed"))
+    with pytest.raises(CoreVenueError, match="pendingState"):
+        bot(spot, venue, core).tick()
+    assert spot.calls == []
+    assert venue.reads == []
+
+
+def test_the_pending_state_is_read_on_every_tick() -> None:
+    core = StubCoreAccount()
+    strategy = bot(StubSpotLeg(idle_usdc=100 * _USDC), core=core)
+    ran(strategy)
+    ran(strategy)
+    assert len(core.reads) == 2
+
+
 def test_the_funded_check_runs_before_anything_is_read_or_sent() -> None:
     """Every tick, not only at startup: it catches the margin account being
     drained mid-run, which would otherwise surface as a rejected order."""
@@ -231,7 +283,7 @@ def test_the_hedge_is_sized_from_the_realized_spot_position() -> None:
     realized = wanted - 137  # the swap undershot by a few satoshis
     venue = StubVenue()
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=0, position_after=realized)
-    report = bot(spot, venue).tick()
+    report = ran(bot(spot, venue))
     assert report.perp.target_btc == Decimal(realized).scaleb(-hyperevm.UBTC_DECIMALS)
     assert spot.calls.count("read_position_ubtc") == 2
 
@@ -243,7 +295,7 @@ def test_the_hedge_sells_to_open_the_short() -> None:
         position=0,
         position_after=int(Fraction(50, 100_000) * _UBTC),
     )
-    report = bot(spot, venue).tick()
+    report = ran(bot(spot, venue))
     assert len(venue.orders) == 1
     assert venue.orders[0].is_buy is False
     assert venue.orders[0].reduce_only is False
@@ -259,7 +311,7 @@ def test_a_converged_tick_sends_nothing() -> None:
     held = int(Fraction(50, 100_000) * _UBTC)
     venue = StubVenue(position=short_position(str(Decimal(held).scaleb(-8))))
     spot = StubSpotLeg(idle_usdc=50 * _USDC, position=held)
-    report = bot(spot, venue).tick()
+    report = ran(bot(spot, venue))
     assert report.spot.direction == "none"
     assert report.perp.direction == "none"
     assert venue.orders == []
@@ -279,7 +331,7 @@ def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
     held = int(Fraction(50, 100_000) * _UBTC)
     venue = StubVenue()  # flat: no short at all
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
-    report = bot(spot, venue).tick()
+    report = ran(bot(spot, venue))
 
     assert report.is_spot_held_back is True
     # The leg was still called, with a target equal to what it already holds,
@@ -292,7 +344,7 @@ def test_a_held_back_tick_still_lets_the_hedge_catch_up() -> None:
     held = int(Fraction(50, 100_000) * _UBTC)
     venue = StubVenue()
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
-    report = bot(spot, venue).tick()
+    report = ran(bot(spot, venue))
     # Holding the spot back is pointless if the perp does not then close it.
     assert report.perp.direction == "increase"
     assert len(venue.orders) == 1
@@ -307,7 +359,7 @@ def test_a_decrease_is_never_held_back() -> None:
     venue = StubVenue()
     # No idle USDC, so the 50/50 target is half the held position: a decrease.
     spot = StubSpotLeg(idle_usdc=0, position=held)
-    report = bot(spot, venue).tick()
+    report = ran(bot(spot, venue))
     assert report.is_spot_held_back is False
     assert int(spot.targets[0][0]) < held
 
@@ -319,7 +371,7 @@ def test_a_hedge_lagging_within_tolerance_does_not_hold_the_spot_back() -> None:
     short = Decimal("0.00045")  # $45 hedged against $50 held: $5 lag
     venue = StubVenue(position=short_position(str(short)))
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
-    report = bot(spot, venue).tick()
+    report = ran(bot(spot, venue))
     assert report.is_spot_held_back is False
     assert int(spot.targets[0][0]) > held
 
@@ -328,7 +380,7 @@ def test_the_unhedged_delta_is_measured_before_either_leg_moves() -> None:
     held = int(Fraction(50, 100_000) * _UBTC)
     venue = StubVenue(position=short_position("0.0002"))
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
-    report = bot(spot, venue).tick()
+    report = ran(bot(spot, venue))
     # 0.0005 held - 0.0002 short = 0.0003 BTC at $100k = $30.
     assert report.spot_ahead_usd == Fraction(30)
 
@@ -541,7 +593,7 @@ def test_an_uncertain_perp_error_does_not_kill_the_tick() -> None:
         position=0,
         position_after=int(Fraction(50, 100_000) * _UBTC),
     )
-    report = bot(spot, venue).tick()
+    report = ran(bot(spot, venue))
     assert report.perp.uncertain is True
     assert "gateway 502" in str(fields(report)["perp_error"])
 
@@ -560,7 +612,7 @@ def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
     held = int(Fraction(4950, 100_000) * _UBTC)
     venue = StubVenue()  # flat hedge, so the whole $4,950 is unhedged
     spot = StubSpotLeg(idle_usdc=100_000 * _USDC, position=held)
-    report = AlphaBot(spot=spot, perp=PerpLeg(venue, app.perp), config=app).tick()
+    report = ran(bot(spot, venue, app=app))
 
     assert app.max_step_usd == Decimal(5000)
     assert app.max_hedge_lag_usd == Decimal(10)
@@ -590,7 +642,7 @@ def test_an_over_hedged_position_does_not_hold_the_spot_leg_back() -> None:
     held = int(Fraction(20, 100_000) * _UBTC)  # $20 of spot
     venue = StubVenue(position=short_position("0.0005"))  # $50 short
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
-    report = bot(spot, venue).tick()
+    report = ran(bot(spot, venue))
 
     # Signed: the hedge is ahead, which is a different risk from being behind.
     assert report.spot_ahead_usd == Fraction(-30)
@@ -605,6 +657,48 @@ def test_the_event_says_which_way_the_delta_runs() -> None:
     behind = fields(tick_report(perp_report(), spot_ahead_usd=Fraction(-30)))
     assert ahead["spot_ahead_usd"] == "30.00"
     assert behind["spot_ahead_usd"] == "-30.00"
+
+
+@pytest.mark.parametrize("action_class", list(HyperCoreActionClass))
+def test_a_skipped_tick_says_what_is_pending_and_until_when(
+    action_class: HyperCoreActionClass,
+) -> None:
+    pending = replace(PENDING_TRANSFER, action_class=action_class)
+    assert skipped_tick_fields(SkippedTick(pending=pending)) == {
+        "action_class": action_class.name.lower(),
+        "action_nonce": 3,
+        "pending_until": "2026-10-26T07:33:20Z",
+        "timeout_at": "2026-10-26T07:43:20Z",
+        "core_l1_block": 900_000_123,
+    }
+
+
+def test_a_transfer_with_no_effect_logs_no_timeout() -> None:
+    """A margin transfer waits for no balance effect, so it has a window and
+    no timeout."""
+    pending = replace(PENDING_TRANSFER, timeout_at=None)
+    logged = skipped_tick_fields(SkippedTick(pending=pending))
+    assert (logged["pending_until"], logged["timeout_at"]) == (
+        "2026-10-26T07:33:20Z",
+        None,
+    )
+
+
+def test_a_skipped_tick_logs_its_own_event_not_a_tick() -> None:
+    """A filter on `tick` sees only ticks that ran."""
+    strategy = bot(StubSpotLeg(), core=StubCoreAccount(PENDING_TRANSFER))
+    with capture_logs() as logs:
+        strategy.do_fusion()
+    [entry] = logs
+    assert entry["event"] == "tick skipped: Core action pending"
+    assert entry["action_nonce"] == 3
+
+
+def test_a_tick_that_ran_logs_the_tick_event() -> None:
+    with capture_logs() as logs:
+        bot(StubSpotLeg(idle_usdc=100 * _USDC)).do_fusion()
+    [entry] = logs
+    assert entry["event"] == "tick"
 
 
 # --- startup ------------------------------------------------------------------
@@ -633,6 +727,35 @@ def test_the_perp_leg_trades_the_vault_s_own_core_account(
     app = config()
     perp_leg_from_config(ctx, app)  # the leg checks its account against the venue
     assert built == [(ctx, app.plasma_vault, [app.perp.coin])]
+
+
+class StubVenueWithPending(StubVenue):
+    """One object as both the perp leg's venue and the bot's Core account,
+    as `CoreVenueVault` is."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.core = StubCoreAccount(PENDING_TRANSFER)
+
+    def pending_state(self) -> CorePendingState:
+        return self.core.pending_state()
+
+
+def test_from_config_uses_one_venue_for_the_hedge_and_the_pending_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spot = StubSpotLeg(idle_usdc=100 * _USDC)
+    monkeypatch.setattr(
+        "delta_neutral_alpha.alpha_bot.spot_leg_from_config", lambda *_: spot
+    )
+    venue = StubVenueWithPending()
+    ctx = cast(Web3Context, object())
+    strategy = AlphaBot.from_config(ctx, cast(CoreVenueVault, venue), config())
+
+    assert isinstance(strategy.tick(), SkippedTick)  # it asked this venue
+    venue.core.pending = NOT_PENDING
+    ran(strategy)
+    assert any(read.method == "venue_position" for read in venue.reads)
 
 
 def test_start_logs_the_hedge_account() -> None:

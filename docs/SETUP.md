@@ -429,24 +429,32 @@ Start the alpha bot; what startup checks; what a tick does and logs.
      flat).
 - One tick at start, then one every `SCHEDULE_INTERVAL_SECONDS`.
 - A tick, in `src/delta_neutral_alpha/alpha_bot.py` (`AlphaBot.tick`):
-  1. check the margin account is funded;
-  2. read the short;
-  3. read the vault: idle USDC, UBTC held, the BTC price from the vault's
+  1. if the vault has a Core action pending, stop here and log `tick
+     skipped: Core action pending` (fields below): until it settles, the
+     vault's `execute` reverts for every caller (the pending-action
+     pre-hook, [The Hyper Core market](#the-hyper-core-market));
+  2. check the margin account is funded;
+  3. read the short;
+  4. read the vault: idle USDC, UBTC held, the BTC price from the vault's
      own price oracle;
-  4. spot target: `SPOT_SHARE` (half) of idle USDC plus the UBTC's value.
+  5. spot target: `SPOT_SHARE` (half) of idle USDC plus the UBTC's value.
      The other half stays idle: it stands for the margin on Hyper Core;
-  5. if the spot leg is ahead of the short by more than
+  6. if the spot leg is ahead of the short by more than
      `PERP_MIN_TRADE_USD` ($10), it may not grow this tick (it may shrink);
-  6. spot leg: at most one swap towards the target, at most
+  7. spot leg: at most one swap towards the target, at most
      `MAX_STEP_USD`;
-  7. re-read the UBTC held; perp leg: at most one order towards a short of
+  8. re-read the UBTC held; perp leg: at most one order towards a short of
      the same BTC size, at most `MAX_STEP_USD`.
 - Nothing is remembered between ticks: every tick re-reads both venues, so
   a missed or failed step is corrected by a later one.
 - A deposit into the vault raises the target; the next ticks deploy it.
-- Each tick logs one `tick` event (fields below).
+- Each tick logs one `tick` event, or one `tick skipped: Core action
+  pending` (fields below).
 - A tick that raises stops the process (exit with a traceback); restarting
   it is up to you.
+- The alpha bot assumes it is the only account acting on the vault's Hyper
+  Core account: a Core action another account sends between a tick's step
+  1 and its swap makes the swap revert, which stops the process.
 
 ### Logs
 
@@ -481,7 +489,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | Field | Meaning; watch for |
 |---|---|
 | `spot_ahead_usd` | the unhedged delta at the top of the tick. Positive: spot ahead (net long); negative: hedge ahead (net short). Should stay within about `PERP_MIN_TRADE_USD` ($10). |
-| `spot_held` | `true`: step 5 applied. Once is normal; tick after tick, the perp is not filling. |
+| `spot_held` | `true`: step 6 applied. Once is normal; tick after tick, the perp is not filling. |
 | `spot_direction`, `perp_direction` | what each leg did; `none`: no trade. |
 | `spot_clamped_by`, `perp_clamped_by` | why a step was smaller or skipped: `max_step`, `dust`, or (spot only) `usdc_available`; `null` with no trade: at target. |
 | `perp_error` | set: the exchange refused the order; the tick goes on. Repeated: a real problem. |
@@ -493,3 +501,14 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |
 | `spot_gas_used` | gas used by that transaction; `null` with no swap. A swap batch costs about `GAS_PER_BATCH` (1.6M), near the small-block limit ([Small and big blocks](#small-and-big-blocks)). |
+
+`tick skipped: Core action pending` fields: the vault's last Core action,
+which is still pending, so the tick did nothing.
+
+| Field | Meaning; watch for |
+|---|---|
+| `action_class` | `transfer` (deposit to Core, margin between Core spot and perp): the only class that can be pending, as orders leave no pending record. |
+| `action_nonce` | the vault's count of Core actions; the same nonce tick after tick is one action still waiting. |
+| `pending_until` | the earliest the action can settle (RFC 3339, UTC); `null` when unused. |
+| `timeout_at` | a transfer settles by then at the latest, whether Core shows its effect or not (`TransferTimeoutSeconds`); `null` for an action that waits for no effect. |
+| `core_l1_block` | Core's L1 block at the read. |

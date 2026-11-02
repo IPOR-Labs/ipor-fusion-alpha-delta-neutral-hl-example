@@ -65,7 +65,7 @@ from tests.test_sandbox import (
     CORE_PERP_ACCOUNT_VALUE_USDC,
     install_flat_core_account,
 )
-from tests.test_tick import _UBTC, _USDC, StubSpotLeg, bot
+from tests.test_tick import _UBTC, _USDC, StubSpotLeg, bot, ran
 from tests.test_tick import config as tick_config
 from delta_neutral_alpha.logging_config import units_to_str, usd_to_str
 from delta_neutral_alpha.provisioning import (
@@ -1585,7 +1585,7 @@ def test_status_reads_what_the_tick_reads():
         return StubSpotLeg(idle_usdc=100 * _USDC, position=held), venue
 
     spot, venue = legs()
-    report = bot(spot, venue).tick()
+    report = ran(bot(spot, venue))
     spot, venue = legs()
     read = read_status(
         spot,

@@ -7,7 +7,7 @@ from ipor_fusion import Web3Context
 from delta_neutral_alpha.alpha_bot import (
     AlphaBot,
     check_signer_gas,
-    perp_leg_from_config,
+    core_venue_from_config,
 )
 from delta_neutral_alpha.config import (
     ConfigError,
@@ -58,7 +58,7 @@ def main() -> None:
         private_key=read_secret("PRIVATE_KEY", os.environ),
     )
     try:
-        perp = perp_leg_from_config(ctx, config)
+        venue = core_venue_from_config(ctx, config)
     # Its ValueError (not HyperEVM mainnet) cannot fire past
     # refuse_unless_mainnet above.
     except CoreVenueError as exc:
@@ -76,7 +76,7 @@ def main() -> None:
 
     bot = AlphaBot.from_config(
         ctx=ctx,
-        venue_perp=perp,
+        venue=venue,
         config=config,
     )
     bot.start()
