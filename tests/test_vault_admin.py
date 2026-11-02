@@ -85,6 +85,7 @@ from delta_neutral_alpha.vault_admin import (
     VaultTotalsReads,
     VaultWithdrawReads,
     WithdrawalStatus,
+    WithdrawReads,
     _address,
     big_blocks_flag,
     cmd_deposit,
@@ -884,6 +885,27 @@ class FakeWithdraws:
         return self._request.payout_usdc()
 
 
+def read_stub_status(
+    spot: StubSpotLeg | None = None,
+    venue: StubVenue | None = None,
+    *,
+    since_ms: int = 0,
+    withdrawal: WithdrawReads | None = None,
+) -> Status:
+    """`read_status` over stubs, as `cmd_status` wires it: the tick's
+    config, `FakeTotals` and `DEPOSITOR`."""
+    return read_status(
+        spot or StubSpotLeg(),
+        PerpLeg(venue or StubVenue(), tick_config().perp),
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+        since_ms=since_ms,
+        totals=FakeTotals(),
+        withdrawal=withdrawal,
+        depositor=DEPOSITOR,
+    )
+
+
 def status(
     held: int,
     short: str,
@@ -1208,16 +1230,7 @@ def test_status_reads_the_depositor_s_request(
 ):
     """Only the depositor's own request: another account's is not shown, but
     the released shares are the vault's, whoever requested them."""
-    status_read = read_status(
-        StubSpotLeg(),
-        PerpLeg(StubVenue(), tick_config().perp),
-        usdc_decimals=hyperevm.USDC_DECIMALS,
-        ubtc_decimals=hyperevm.UBTC_DECIMALS,
-        since_ms=0,
-        totals=FakeTotals(),
-        withdrawal=FakeWithdraws(account),
-        depositor=DEPOSITOR,
-    )
+    status_read = read_stub_status(withdrawal=FakeWithdraws(account))
     expected = replace(read, shares_to_release=RELEASED.shares_to_release)
     assert status_read.withdrawal == expected
 
@@ -1253,17 +1266,7 @@ def test_the_vault_s_withdraw_manager_is_read(alpha_ctx: Web3Context, sandbox: S
 
 
 def test_status_reads_the_vault_s_totals():
-    read = read_status(
-        StubSpotLeg(),
-        PerpLeg(StubVenue(), tick_config().perp),
-        usdc_decimals=hyperevm.USDC_DECIMALS,
-        ubtc_decimals=hyperevm.UBTC_DECIMALS,
-        since_ms=0,
-        totals=FakeTotals(),
-        withdrawal=None,
-        depositor=DEPOSITOR,
-    )
-    assert read.totals == TOTALS
+    assert read_stub_status().totals == TOTALS
 
 
 @pytest.mark.usefixtures("restore_chain")  # revert the swap
@@ -1562,16 +1565,7 @@ def test_usage_names_the_command_not_the_file(monkeypatch: pytest.MonkeyPatch):
 def test_status_shows_an_isolated_short_the_tick_refuses():
     # Status sends nothing, so it reports the short the tick will not trade.
     venue = StubVenue(position=short_position("0.0002", is_cross=False))
-    read = read_status(
-        StubSpotLeg(idle_usdc=100 * _USDC),
-        PerpLeg(venue, tick_config().perp),
-        usdc_decimals=hyperevm.USDC_DECIMALS,
-        ubtc_decimals=hyperevm.UBTC_DECIMALS,
-        since_ms=0,
-        totals=FakeTotals(),
-        withdrawal=None,
-        depositor=DEPOSITOR,
-    )
+    read = read_stub_status(StubSpotLeg(idle_usdc=100 * _USDC), venue)
     assert read.short_btc == Decimal("0.0002")
 
 
@@ -1587,16 +1581,7 @@ def test_status_reads_what_the_tick_reads():
     spot, venue = legs()
     report = ran(bot(spot, venue))
     spot, venue = legs()
-    read = read_status(
-        spot,
-        PerpLeg(venue, tick_config().perp),
-        usdc_decimals=hyperevm.USDC_DECIMALS,
-        ubtc_decimals=hyperevm.UBTC_DECIMALS,
-        since_ms=0,
-        totals=FakeTotals(),
-        withdrawal=None,
-        depositor=DEPOSITOR,
-    )
+    read = read_stub_status(spot, venue)
     assert read.spot_ahead_usd == report.spot_ahead_usd == Fraction(30)
     assert read.target_ubtc == report.target_ubtc
     assert read.margin_usd == report.margin_usd
@@ -1614,16 +1599,7 @@ def test_status_reads_the_hedge_s_coin_from_since_on():
             funding_entry(3_000, "0.000445"),
         ],
     )
-    read = read_status(
-        StubSpotLeg(),
-        PerpLeg(venue, tick_config().perp),
-        usdc_decimals=hyperevm.USDC_DECIMALS,
-        ubtc_decimals=hyperevm.UBTC_DECIMALS,
-        since_ms=2_000,
-        totals=FakeTotals(),
-        withdrawal=None,
-        depositor=DEPOSITOR,
-    )
+    read = read_stub_status(venue=venue, since_ms=2_000)
     assert [(e.time_ms, e.usdc) for e in read.funding] == [
         (2_000, Decimal("0.000091")),
         (3_000, Decimal("0.000445")),
