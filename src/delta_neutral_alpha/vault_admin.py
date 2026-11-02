@@ -578,10 +578,10 @@ def cmd_request_withdraw(
         return 1
     manager.request_shares(shares).send(ctx)
     request = manager.request_info(signer).call(ctx)
-    window_ends = datetime.fromtimestamp(request.end_withdraw_window_timestamp)
+    window_ends = local_time(request.end_withdraw_window_timestamp)
     print(
         f"requested: {units_to_str(request.shares, decimals)} shares, window ends"
-        f" {window_ends:%Y-%m-%d %H:%M}"
+        f" {window_ends}"
     )
     return 0
 
@@ -1353,6 +1353,11 @@ def format_vault(status: Status) -> str:
     )
 
 
+def local_time(seconds: int) -> str:
+    """Epoch `seconds` in local time, to the minute, for a person."""
+    return datetime.fromtimestamp(seconds).strftime("%Y-%m-%d %H:%M")
+
+
 def format_total_assets(status: Status) -> str:
     """`totalAssets` as the vault sums it: idle USDC plus the markets' cached
     balances -- the spot leg. `totalAssets` is gross of the accrued management
@@ -1415,8 +1420,8 @@ def format_funding(funding: Sequence[FundingEntry]) -> str | None:
         return None
     total = sum((entry.usdc for entry in funding), Decimal(0))
     count = f"{len(funding)} payment{'' if len(funding) == 1 else 's'}"
-    first = datetime.fromtimestamp(min(e.time_ms for e in funding) / 1000)
-    return f"{format_signed_usd(total, places=4)}, {count} since {first:%Y-%m-%d %H:%M}"
+    first = local_time(min(e.time_ms for e in funding) // 1000)
+    return f"{format_signed_usd(total, places=4)}, {count} since {first}"
 
 
 def format_withdrawal(status: Status) -> str:
@@ -1436,9 +1441,7 @@ def format_withdrawal(status: Status) -> str:
         requested = (
             f"{units_to_str(withdrawal.request_shares, decimals)} shares ({usd})"
         )
-        window_ends = (
-            f"{datetime.fromtimestamp(withdrawal.window_ends_at):%Y-%m-%d %H:%M}"
-        )
+        window_ends = local_time(withdrawal.window_ends_at)
         redeemable = "yes" if withdrawal.can_redeem else "no"
     released = units_to_str(withdrawal.shares_to_release, decimals)
     return format_section(
