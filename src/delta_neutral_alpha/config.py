@@ -59,6 +59,12 @@ SPOT_MIN_TRADE_USD = 5.0
 PERP_MIN_TRADE_USD = Decimal(10)
 
 DEFAULT_TICK_SECONDS = 60
+# Core runs a perp order a few seconds after the vault queues it. A tick that
+# came sooner would read the venue position before the previous order landed,
+# and order the same step again. Orders leave no pending record, so
+# `AlphaBot.tick`'s pending check does not cover this. 30 is a margin over
+# that delay, not a measurement.
+MIN_TICK_SECONDS = 30
 # ~50 bps of offset from the mark against a $1-2 BTC spread, plus however far
 # the mark sits off the book: wide enough that the IOC crosses, narrow enough
 # that it cannot walk the book far.
@@ -90,9 +96,10 @@ class AppConfig:
     perp: PerpLegConfig
 
     def __post_init__(self) -> None:
-        if self.tick_seconds < 1:
+        if self.tick_seconds < MIN_TICK_SECONDS:
             raise ConfigError(
-                f"SCHEDULE_INTERVAL_SECONDS must be at least 1; got {self.tick_seconds}"
+                f"SCHEDULE_INTERVAL_SECONDS must be at least {MIN_TICK_SECONDS}; "
+                f"got {self.tick_seconds}"
             )
         # A cap permanently below a leg's dust floor is a livelock: every tick
         # clamps the step to dust, reports direction="none" with

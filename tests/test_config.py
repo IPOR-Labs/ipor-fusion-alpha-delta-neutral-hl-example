@@ -14,6 +14,7 @@ from delta_neutral_alpha.config import (
     DEFAULT_MAX_STEP_USD,
     DEFAULT_SLIPPAGE_BPS,
     DEFAULT_TICK_SECONDS,
+    MIN_TICK_SECONDS,
     PERP_MIN_TRADE_USD,
     ConfigError,
     LogSettings,
@@ -134,9 +135,14 @@ def test_an_out_of_range_slippage_raises(bad: str) -> None:
         load_config(env(PERP_SLIPPAGE_BPS=bad))
 
 
-def test_a_sub_second_tick_raises() -> None:
-    with pytest.raises(ConfigError, match="SCHEDULE_INTERVAL_SECONDS"):
-        load_config(env(SCHEDULE_INTERVAL_SECONDS="0"))
+def test_a_tick_under_the_minimum_raises() -> None:
+    with pytest.raises(ConfigError, match=f"at least {MIN_TICK_SECONDS}"):
+        load_config(env(SCHEDULE_INTERVAL_SECONDS=str(MIN_TICK_SECONDS - 1)))
+
+
+def test_the_minimum_tick_is_accepted() -> None:
+    config = load_config(env(SCHEDULE_INTERVAL_SECONDS=str(MIN_TICK_SECONDS)))
+    assert config.tick_seconds == MIN_TICK_SECONDS
 
 
 def test_a_cap_below_the_dust_floor_is_rejected_at_startup() -> None:
