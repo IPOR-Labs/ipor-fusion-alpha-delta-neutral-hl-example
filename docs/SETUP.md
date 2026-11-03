@@ -437,7 +437,13 @@ Start the alpha bot; what startup checks; what a tick does and logs.
      `MIN_BATCHES_OF_GAS` (20) batches, where batches = balance /
      (`GAS_PER_BATCH` (1.6M) x gas price, at least `MIN_GAS_PRICE_WEI`,
      0.1 gwei). It logs `signer gas`, or `signer gas low, top it up` below
-     the threshold, with `balance_hype` and `batches_left`;
+     the threshold, with `balance_hype` and `batches_left`. Checked at
+     startup only, while the HYPE drains every tick: each tick without an
+     order sends a market-55 refresh (step 9 below). HYPE per day is about
+     `refresh_gas_used` x gas price x ticks per day (86400 /
+     `SCHEDULE_INTERVAL_SECONDS`), plus each trade's `spot_gas_used` and
+     `perp_gas_used`; watch `balance_hype` across restarts, or the signer's
+     balance directly;
   4. check the margin account is funded, and that the BTC position is a
      short on cross margin, or flat; log `bot started`, with the short
      (`short_btc`) and the leverage it is held at (`leverage`, null while
@@ -461,7 +467,21 @@ Start the alpha bot; what startup checks; what a tick does and logs.
   7. spot leg: at most one swap towards the target, at most
      `MAX_STEP_USD`;
   8. re-read the UBTC held; perp leg: at most one order towards a short of
-     the same BTC size, at most `MAX_STEP_USD`.
+     the same BTC size, at most `MAX_STEP_USD`;
+  9. if step 8 mined no order and none is in doubt (`perp_uncertain`):
+     refresh market 55 (the vault's
+     `updateMarketsBalances([55])`, sent by the alpha bot signer, which
+     holds `UPDATE_MARKETS_BALANCES_ROLE`). The vault stores market 55's
+     value at each refresh; the NAV-jump breaker
+     ([The Hyper Core market](#the-hyper-core-market)) compares the live
+     value with it, and the Core account's value moves with the short's
+     unrealized PnL, so a stale stored value can trip the breaker on the
+     next deposit or exit. An order's `execute` refreshes market 55
+     itself; a swap does not. An order in doubt may still be waiting to
+     be mined, and the refresh would take its nonce (replacing it, or
+     being rejected), so that tick sends none; the next one does. A
+     failed refresh does not stop the tick: it shows as `refresh_error`
+     in the `tick` event, and the next tick retries.
 - Nothing is remembered between ticks: every tick re-reads both venues, so
   a missed or failed step is corrected by a later one.
 - A deposit into the vault raises the target; the next ticks deploy it.
@@ -515,6 +535,10 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `perp_cloid` | the order's client order id: `0x` and 32 hex digits, as Hyper Core shows it. Set on every order the bot attempts, a failed one too: with `perp_uncertain` `true`, it finds the order on Hyper Core. |
 | `perp_tx_hash` | the transaction that sent the order (the vault's `execute`), `0x`-prefixed; `null` with no order, or when sending it raised (see `perp_error`). |
 | `perp_gas_used` | gas used by that transaction; `null` with no transaction. A batch must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
+| `refresh_error` | set: the market-55 refresh of step 9 failed; the next tick retries. Repeated: a real problem, such as the alpha bot signer lacking `UPDATE_MARKETS_BALANCES_ROLE` or the NAV-jump breaker tripping (then deposits and exits revert too). |
+| `refresh_uncertain` | `true`: the outcome of the failed refresh is unknown; it may have applied. `null` without `refresh_error`. |
+| `refresh_tx_hash` | the transaction that sent the market-55 refresh of step 9, `0x`-prefixed; `null` when the tick sent none (the order's transaction refreshed it, or the order is in doubt), or when the refresh failed. |
+| `refresh_gas_used` | gas used by that transaction; `null` with no refresh. Must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
 | `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |
 | `spot_gas_used` | gas used by that transaction; `null` with no swap. A swap batch costs about `GAS_PER_BATCH` (1.6M), near the small-block limit ([Small and big blocks](#small-and-big-blocks)). |

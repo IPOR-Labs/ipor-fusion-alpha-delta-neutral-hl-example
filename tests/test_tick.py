@@ -31,6 +31,7 @@ from delta_neutral_alpha.alpha_bot import (
     MIN_BATCHES_OF_GAS,
     SPOT_SHARE,
     AlphaBot,
+    RefreshReport,
     SkippedTick,
     TickReport,
     check_signer_gas,
@@ -58,6 +59,7 @@ from tests.core_stubs import (
     MARK_PX,
     NOT_PENDING,
     PENDING_TRANSFER,
+    REFRESH_TX,
     STUB_CLOID,
     STUB_TX,
     StubCoreAccount,
@@ -70,6 +72,8 @@ _USDC = 10**hyperevm.USDC_DECIMALS
 _UBTC = 10**hyperevm.UBTC_DECIMALS
 # The stub venue's mark price, so the two sides of a test agree on the price.
 PRICE = Fraction(MARK_PX)
+# What a tick reports for a StubCoreAccount refresh that went through.
+REFRESHED = RefreshReport(tx=REFRESH_TX, error=None, uncertain=False)
 
 
 class StubSpotLeg:
@@ -307,7 +311,7 @@ def test_the_hedge_sells_to_open_the_short() -> None:
     assert report.perp.clamped_by == "max_step"
 
 
-def test_a_converged_tick_sends_nothing() -> None:
+def test_a_converged_tick_trades_nothing() -> None:
     held = int(Fraction(50, 100_000) * _UBTC)
     venue = StubVenue(position=short_position(str(Decimal(held).scaleb(-8))))
     spot = StubSpotLeg(idle_usdc=50 * _USDC, position=held)
@@ -315,6 +319,98 @@ def test_a_converged_tick_sends_nothing() -> None:
     assert report.spot.direction == "none"
     assert report.perp.direction == "none"
     assert venue.orders == []
+
+
+# --- the market-55 refresh ---------------------------------------------------
+
+
+def test_a_tick_with_no_order_refreshes_market_55() -> None:
+    core = StubCoreAccount()
+    report = ran(bot(StubSpotLeg(), core=core))
+    assert report.perp.sent is None
+    assert core.refreshes == 1
+    assert report.refresh == REFRESHED
+
+
+def test_a_sent_order_refreshes_market_55_itself() -> None:
+    core = StubCoreAccount()
+    spot = StubSpotLeg(idle_usdc=100 * _USDC, position_after=50_000)
+    report = ran(bot(spot, core=core))
+    assert report.perp.sent is not None
+    assert core.refreshes == 0
+    assert report.refresh is None
+
+
+def test_a_refused_order_still_refreshes_market_55() -> None:
+    core = StubCoreAccount()
+    venue = StubVenue(order_raises=CoreVenueError("order refused"))
+    spot = StubSpotLeg(idle_usdc=100 * _USDC, position_after=50_000)
+    report = ran(bot(spot, venue, core))
+    assert report.perp.sent is None
+    assert core.refreshes == 1
+    # The event carries both: the order's failure and the refresh.
+    logged = fields(report)
+    assert logged["perp_error"] == "order refused"
+    assert logged["perp_uncertain"] is False
+    assert logged["refresh_tx_hash"] == REFRESH_TX.tx_hash
+
+
+def test_an_uncertain_order_skips_the_refresh() -> None:
+    # The order may still be unmined, and the refresh would take its nonce.
+    core = StubCoreAccount()
+    venue = StubVenue(order_raises=CoreVenueUncertainError("gateway 502"))
+    spot = StubSpotLeg(idle_usdc=100 * _USDC, position_after=50_000)
+    report = ran(bot(spot, venue, core))
+    assert report.perp.uncertain is True
+    assert core.refreshes == 0
+    assert report.refresh is None
+    logged = fields(report)
+    assert logged["perp_uncertain"] is True
+    assert logged["refresh_tx_hash"] is None
+    assert logged["refresh_error"] is None
+
+
+def test_a_swap_only_tick_refreshes_market_55() -> None:
+    # The swap's `execute` refreshes the spot markets, not market 55.
+    core = StubCoreAccount()
+    report = ran(bot(StubSpotLeg(report=SWAPPED), core=core))
+    assert report.perp.direction == "none"
+    assert core.refreshes == 1
+
+
+def test_a_skipped_tick_does_not_refresh() -> None:
+    # Pending, `updateMarketsBalances` reverts like `execute`.
+    core = StubCoreAccount(PENDING_TRANSFER)
+    assert isinstance(bot(StubSpotLeg(), core=core).tick(), SkippedTick)
+    assert core.refreshes == 0
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [CoreVenueError("refresh reverts"), CoreVenueUncertainError("gateway 502")],
+    ids=["refused", "uncertain"],
+)
+def test_a_failed_refresh_is_reported_not_raised(failure: Exception) -> None:
+    # A raise would lose the tick's event, the swap's hash and the order's
+    # cloid included.
+    core = StubCoreAccount(refresh_raises=failure)
+    with capture_logs() as logs:
+        bot(StubSpotLeg(report=SWAPPED), core=core).do_fusion()
+    [entry] = logs
+    assert entry["event"] == "tick"
+    assert entry["spot_tx_hash"] == SWAP_TX.tx_hash
+    assert entry["refresh_error"] == str(failure)
+    assert entry["refresh_uncertain"] is isinstance(failure, CoreVenueUncertainError)
+    assert entry["refresh_tx_hash"] is None
+    assert entry["refresh_gas_used"] is None
+
+
+def test_the_next_tick_retries_a_failed_refresh() -> None:
+    core = StubCoreAccount(refresh_raises=CoreVenueError("refresh reverts"))
+    strategy = bot(StubSpotLeg(), core=core)
+    ran(strategy)
+    ran(strategy)
+    assert core.refreshes == 2
 
 
 # --- the spot leg may not outrun the hedge ----------------------------------
@@ -393,6 +489,7 @@ def tick_report(
     spot: StepReport | None = None,
     spot_ahead_usd: Fraction = Fraction(0),
     is_spot_held_back: bool = False,
+    refresh: RefreshReport | None = None,
 ) -> TickReport:
     target = Amount(50_000)
     return TickReport(
@@ -405,6 +502,7 @@ def tick_report(
         is_spot_held_back=is_spot_held_back,
         spot=spot or no_spot_trade(target, Amount(0)),
         perp=perp,
+        refresh=refresh,
     )
 
 
@@ -414,6 +512,10 @@ SENT_OFF_CHAIN = SentOrder(cloid=STUB_CLOID, tx=None)
 # A swap's transaction, distinct from the perp order's so a test can tell
 # which one a field came from.
 SWAP_TX = SentTx(tx_hash="0x" + "ab" * 32, gas_used=1_200_000)
+# A spot step that swapped, for ticks that trade spot and send no order.
+SWAPPED = replace(
+    no_spot_trade(Amount(50_000), Amount(0)), direction="increase", tx=SWAP_TX
+)
 
 
 def perp_report(**overrides) -> PerpStepReport:
@@ -499,6 +601,22 @@ def test_the_event_carries_no_order_when_none_was_sent() -> None:
     assert logged["perp_cloid"] is None
     assert logged["perp_tx_hash"] is None
     assert logged["perp_gas_used"] is None
+
+
+def test_the_event_carries_the_refresh() -> None:
+    logged = fields(tick_report(perp_report(**NO_PERP_TRADE), refresh=REFRESHED))
+    assert logged["refresh_tx_hash"] == REFRESH_TX.tx_hash
+    assert logged["refresh_gas_used"] == REFRESH_TX.gas_used
+    assert logged["refresh_error"] is None
+    assert logged["refresh_uncertain"] is None
+
+
+def test_the_event_carries_no_refresh_after_an_order() -> None:
+    logged = fields(tick_report(perp_report()))
+    assert logged["refresh_tx_hash"] is None
+    assert logged["refresh_gas_used"] is None
+    assert logged["refresh_error"] is None
+    assert logged["refresh_uncertain"] is None
 
 
 def test_the_event_names_what_capped_a_step() -> None:
@@ -740,8 +858,11 @@ class StubVenueWithPending(StubVenue):
     def pending_state(self) -> CorePendingState:
         return self.core.pending_state()
 
+    def refresh_core_market(self) -> SentTx:
+        return self.core.refresh_core_market()
 
-def test_from_config_uses_one_venue_for_the_hedge_and_the_pending_check(
+
+def test_from_config_uses_one_venue_for_the_hedge_and_the_core_account(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     spot = StubSpotLeg(idle_usdc=100 * _USDC)
@@ -754,8 +875,10 @@ def test_from_config_uses_one_venue_for_the_hedge_and_the_pending_check(
 
     assert isinstance(strategy.tick(), SkippedTick)  # it asked this venue
     venue.core.pending = NOT_PENDING
-    ran(strategy)
+    report = ran(strategy)
     assert any(read.method == "venue_position" for read in venue.reads)
+    assert report.perp.sent is None
+    assert venue.core.refreshes == 1  # the refresh went to this venue too
 
 
 def test_start_logs_the_hedge_account() -> None:

@@ -34,6 +34,8 @@ MARK_PX = Decimal("100000")
 # StubVenue order reports.
 STUB_CLOID = 0x1234
 STUB_TX = SentTx(tx_hash="0x" + "cd" * 32, gas_used=400_000)
+# The transaction every StubCoreAccount refresh reports, distinct from STUB_TX.
+REFRESH_TX = SentTx(tx_hash="0x" + "ef" * 32, gas_used=300_000)
 
 # The account a StubVenue writes on, and so the address a PerpLeg config must
 # carry to construct against it.
@@ -192,22 +194,33 @@ PENDING_TRANSFER = replace(NOT_PENDING, is_action_pending=True, action_nonce=3)
 
 class StubCoreAccount:
     """A `CoreAccountProtocol` answering `pending`, recording its reads like
-    `StubVenue`; `read_raises`, when set, is raised instead."""
+    `StubVenue`; `read_raises`, when set, is raised instead. A refresh is
+    counted in `refreshes` and returns `REFRESH_TX`, or raises
+    `refresh_raises` when set."""
 
     def __init__(
         self,
         pending: CorePendingState = NOT_PENDING,
         read_raises: Exception | None = None,
+        refresh_raises: Exception | None = None,
     ) -> None:
         self.pending = pending
         self._read_raises = read_raises
+        self._refresh_raises = refresh_raises
         self.reads: list[ReadCall] = []
+        self.refreshes = 0
 
     def pending_state(self) -> CorePendingState:
         self.reads.append(ReadCall("pending_state", None, None))
         if self._read_raises is not None:
             raise self._read_raises
         return self.pending
+
+    def refresh_core_market(self) -> SentTx:
+        self.refreshes += 1
+        if self._refresh_raises is not None:
+            raise self._refresh_raises
+        return REFRESH_TX
 
 
 def funding_entry(

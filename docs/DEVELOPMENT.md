@@ -192,9 +192,20 @@ changing the strategy. What a tick does, step by step, is in
   `AlphaBot.do_fusion` every tick.
 - `AlphaBot.from_config` hands the one venue to the perp leg and to the
   bot itself, as its `CoreAccountProtocol`: the vault-wide state no leg
-  owns. It has one method, `pending_state()`, the tick's first step:
-  while the vault has a Core action pending, its `execute` reverts for
-  every caller, spot swaps included, so the tick stops there.
+  owns. Two methods:
+  - `pending_state()`, the tick's first step: while the vault has a Core
+    action pending, its `execute` reverts for every caller, spot swaps
+    included, so the tick stops there;
+  - `refresh_core_market()`, the tick's last step, sent only when the
+    perp leg mined no order (an order's `execute` refreshes market 55
+    itself) and none is uncertain: an uncertain order may be unmined,
+    and the SDK reads the nonce at `"latest"`, so the refresh would
+    reuse it. The tick wraps its outcome in a `RefreshReport`, logged as
+    `refresh_tx_hash` and `refresh_gas_used`. A `CoreVenueError` from it
+    is reported as `refresh_error` (`refresh_uncertain` for an unknown
+    outcome), as the perp leg reports an order's: raising would lose the
+    tick's event, and a refresh the NAV-jump breaker refuses would
+    refuse again after every restart.
 - `AlphaBot.tick` returns a `TickReport`, or a `SkippedTick` when it
   stopped at a pending action. `do_fusion` logs the first as one `tick`
   event, its fields from `tick_fields`, and the second as `tick skipped:
@@ -236,8 +247,8 @@ changing the strategy. What a tick does, step by step, is in
   `CoreVenue`, and the bot's Core account is a `StubCoreAccount`
   (`tests/core_stubs.py`).
 - Nothing is caught in `do_fusion`: a tick that raises stops the process.
-  The perp leg's order errors do not raise; they appear in the `tick`
-  event (`perp_error`).
+  The perp leg's order errors and a failed refresh do not raise; they
+  appear in the `tick` event (`perp_error`, `refresh_error`).
 - `check_signer_gas`: the alpha bot signer's HYPE, once at startup.
 
 ## The spot leg
@@ -382,6 +393,10 @@ of it.
     (`CorePendingState`), read through the vault's `UniversalReader` with
     the SDK's `HyperCorePendingReader`. The alpha bot's tick stops while
     an action is pending ([The tick loop](#the-tick-loop)).
+  - Also beyond `CoreVenue`: `refresh_core_market()`, the vault's
+    `updateMarketsBalances([55])` signed by `ctx`. Its errors split as
+    `order`'s: a revert is `CoreVenueError`, an unknown outcome
+    `CoreVenueUncertainError`.
   - Build it with `CoreVenueVault.from_vault(ctx, vault, coins)`; HyperEVM
     mainnet only (by chain id, so an anvil fork of it passes).
   - On a fork, orders stay on the fork (no node relays them to Core), and

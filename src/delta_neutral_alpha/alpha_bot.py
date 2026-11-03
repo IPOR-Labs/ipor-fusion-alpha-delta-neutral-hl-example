@@ -32,7 +32,11 @@ from ipor_fusion import Amount, PlasmaVault, PriceOracleMiddlewareManager, Web3C
 from structlog.typing import FilteringBoundLogger
 
 from delta_neutral_alpha.config import AppConfig
-from delta_neutral_alpha.core_venue import cloid_hex
+from delta_neutral_alpha.core_venue import (
+    CoreVenueError,
+    CoreVenueUncertainError,
+    cloid_hex,
+)
 from delta_neutral_alpha.core_venue_vault import CorePendingState, CoreVenueVault
 from delta_neutral_alpha.logging_config import (
     get_logger,
@@ -83,16 +87,21 @@ class SpotLegProtocol(Protocol):
 
 
 class CoreAccountProtocol(Protocol):
-    """What the tick reads about the vault itself before either leg: whether
-    a Core action is pending (`pending_state`).
+    """What the tick needs from the vault's Core account beyond the perp leg:
+    whether a Core action is pending (`pending_state`), read before either
+    leg, and the refresh of market 55 (`refresh_core_market`), sent after
+    both.
 
-    That state belongs to the vault, not to a leg: while an action is
-    pending, the vault's `execute` reverts for both legs, the spot leg's
-    swaps included. So the tick reads it here, not through `PerpLeg`.
-    `CoreVenueVault` provides it, the same object the perp leg trades
-    through; it matches this protocol by its methods, without naming it."""
+    Both belong to the vault, not to a leg: while an action is pending, the
+    vault's `execute` reverts for both legs, the spot leg's swaps included,
+    and market 55 is a market of the vault. So the tick reaches them here,
+    not through `PerpLeg`. `CoreVenueVault` provides them, the same object
+    the perp leg trades through; it matches this protocol by its methods,
+    without naming it."""
 
     def pending_state(self) -> CorePendingState: ...
+
+    def refresh_core_market(self) -> SentTx: ...
 
 
 @dataclass(frozen=True)
@@ -100,6 +109,22 @@ class SkippedTick:
     """A tick that stopped at its first step: a Core action was pending."""
 
     pending: CorePendingState
+
+
+@dataclass(frozen=True)
+class RefreshReport:
+    """The outcome of the tick's market-55 refresh.
+
+    `error` is set when the refresh raised, and the tick reports it rather
+    than propagating it, as the perp leg does an order's: a raise would lose
+    the tick's event, the order's cloid included, and a refresh refused by
+    the NAV-jump breaker would refuse again after every restart. The next
+    tick retries. `uncertain` splits the two kinds as `PerpStepReport`'s
+    does."""
+
+    tx: SentTx | None  # None when sending raised
+    error: str | None
+    uncertain: bool
 
 
 @dataclass(frozen=True)
@@ -125,6 +150,9 @@ class TickReport:
     is_spot_held_back: bool
     spot: StepReport
     perp: PerpStepReport
+    # The market-55 refresh; None when the tick sent none: the order's
+    # `execute` refreshed the market, or the order's outcome is unknown.
+    refresh: RefreshReport | None
 
 
 def target_ubtc(
@@ -229,6 +257,21 @@ def tick_fields(
         "spot_held": report.is_spot_held_back,
         **_spot_fields(report.spot, report.usdc_per_ubtc, spot_decimals),
         **_perp_fields(report.perp),
+        **_refresh_fields(report.refresh),
+    }
+
+
+def _refresh_fields(report: RefreshReport | None) -> dict[str, object]:
+    # None: the tick sent no refresh.
+    report = report or RefreshReport(tx=None, error=None, uncertain=False)
+    return {
+        # Set: the refresh failed; the next tick retries. Repeated: a real
+        # problem (a missing role, or the NAV-jump breaker tripping).
+        "refresh_error": report.error,
+        # Three values, as `perp_uncertain`: true, the outcome is unknown;
+        # false, a certain refusal; None, no error to qualify.
+        "refresh_uncertain": report.uncertain if report.error is not None else None,
+        **_tx_fields("refresh", report.tx),
     }
 
 
@@ -263,11 +306,13 @@ def action_class_name(pending: CorePendingState) -> str:
 def check_signer_gas(ctx: Web3Context, logger: FilteringBoundLogger) -> None:
     """Warn if the alpha signer is short of HYPE for the batches ahead.
 
-    Once, at startup, not per tick: gas drains slowly and predictably, and the
-    failure this catches is a wallet that was never topped up -- which would
-    otherwise arrive as a transaction error mid-batch and read as a broken
-    rebalance. The Core side gets the equivalent check every tick instead,
-    because margin can be drained by the market and not only by us.
+    Once, at startup, not per tick: the failure this catches is a wallet that
+    was never topped up -- which would otherwise arrive as a transaction error
+    mid-batch and read as a broken rebalance. The drain after startup is
+    steady (a market-55 refresh every tick without an order, see `tick` step
+    9), so a pass here says nothing about how long the HYPE lasts. The Core
+    side gets the equivalent check every tick instead, because margin can be
+    drained by the market and not only by us.
 
     A property of the signing context rather than of the strategy, so it lives
     beside the tick rather than inside it."""
@@ -384,7 +429,9 @@ class AlphaBot:
         5. compute the spot target, `SPOT_SHARE` of deployable capital;
         6. hold that target back if the hedge is too far behind;
         7. step the spot leg toward it;
-        8. re-read the spot position and step the perp leg at it.
+        8. re-read the spot position and step the perp leg at it;
+        9. refresh market 55, unless step 8 sent an order or cannot tell
+           whether it did (an uncertain send).
 
         Steps 7 and 8 hand each leg a *target*, and the leg decides whether
         that warrants a trade and acts, in one call -- there is no separate
@@ -472,6 +519,15 @@ class AlphaBot:
             self._ubtc_to_btc(realized_ubtc), self._config.max_step_usd
         )
 
+        # Step 9. Refresh market 55 unless step 8's order already did, so its
+        # stored value keeps up with the hedge's uPnL (the NAV-jump breaker
+        # compares against it). A swap's `execute` does not refresh it. Runs
+        # with no order and after a refused one; not after an uncertain one,
+        # which may still be unmined: the SDK takes the nonce at "latest", so
+        # the refresh would replace the order or be rejected. The next tick
+        # refreshes then. A failed refresh is reported (`RefreshReport`).
+        refresh = self._refresh() if perp.sent is None and not perp.uncertain else None
+
         return TickReport(
             idle_usdc=idle_usdc,
             held_ubtc=held_ubtc,
@@ -482,7 +538,19 @@ class AlphaBot:
             is_spot_held_back=is_spot_held_back,
             spot=spot,
             perp=perp,
+            refresh=refresh,
         )
+
+    def _refresh(self) -> RefreshReport:
+        try:
+            tx = self._core.refresh_core_market()
+        except CoreVenueError as exc:
+            return RefreshReport(
+                tx=None,
+                error=str(exc),
+                uncertain=isinstance(exc, CoreVenueUncertainError),
+            )
+        return RefreshReport(tx=tx, error=None, uncertain=False)
 
     def do_fusion(self) -> None:
         """One tick, as the scheduler calls it.
@@ -490,9 +558,10 @@ class AlphaBot:
         Nothing is caught here on purpose: a raising tick should stop the
         process and let the container's restart policy bring it back, rather
         than have this loop invent a recovery it has not been designed for.
-        The perp leg's own rejections do not raise -- they arrive as `error` on
-        the report and are logged in the event below. A skipped tick logs an
-        event of its own, so a filter on `tick` sees only ticks that ran."""
+        The perp leg's rejections and a failed refresh do not raise -- they
+        arrive as `error` on the report and are logged in the event below. A
+        skipped tick logs an event of its own, so a filter on `tick` sees only
+        ticks that ran."""
         report = self.tick()
         if isinstance(report, SkippedTick):
             self.logger.info(

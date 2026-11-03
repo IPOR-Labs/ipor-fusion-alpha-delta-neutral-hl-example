@@ -23,9 +23,17 @@ import pytest
 from eth_abi.abi import decode, encode
 from eth_typing import ChecksumAddress
 from hyperliquid.utils.constants import MAINNET_API_URL
-from ipor_fusion import Call, Decimals, Multicall3, TransactionError, Web3Context
+from ipor_fusion import (
+    Call,
+    Decimals,
+    Multicall3,
+    Roles,
+    TransactionError,
+    Web3Context,
+)
 from ipor_fusion.fuses.hypercore import HyperCoreOrderFuse, TimeInForce
 from ipor_fusion.hypercore import (
+    HYPERCORE_MARKET,
     HyperCoreAccountMarginSummary,
     HyperCoreAsset,
     HyperCoreClientOrderId,
@@ -68,7 +76,7 @@ from tests.core_stubs import (
     funding_record,
 )
 from tests.test_config import env
-from tests.test_sandbox import install_core_account
+from tests.test_sandbox import CORE_ACCOUNT_USDC, install_core_account
 
 VAULT = Web3.to_checksum_address("0x" + "5a" * 20)
 # Another account, for the reads that take an address.
@@ -555,6 +563,28 @@ def _nonce(ctx: Web3Context) -> int:
     return mined_nonce(ctx, TEST_WALLET)
 
 
+def _assert_refused_before_send(
+    ctx: Web3Context, write: Callable[[], object], match: str
+) -> None:
+    """`write` raises a refusal, never an uncertain error, and sends nothing."""
+    nonce = _nonce(ctx)
+    with pytest.raises(CoreVenueError, match=match) as caught:
+        write()
+    assert not isinstance(caught.value, CoreVenueUncertainError)
+    assert _nonce(ctx) == nonce
+
+
+# Each venue write, called with valid arguments, for the error-path tests both
+# writes share.
+WRITES: dict[str, Callable[[CoreVenueVault], object]] = {
+    "order": lambda venue: venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID),
+    "refresh": lambda venue: venue.refresh_core_market(),
+}
+each_write = pytest.mark.parametrize(
+    "write", list(WRITES.values()), ids=list(WRITES.keys())
+)
+
+
 def _limit_order(
     asset: int, is_buy: bool, limit_px: int, sz: int, reduce_only: bool, cloid: int
 ) -> bytes:
@@ -646,11 +676,11 @@ def test_order_refusals_are_certain(
     # again.
     first = sandbox_venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
     assert_sent_fits_small_block(first.tx)
-    nonce = _nonce(alpha_ctx)
-    with pytest.raises(CoreVenueError, match="reverts, not sent") as caught:
-        sandbox_venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID + 1)
-    assert not isinstance(caught.value, CoreVenueUncertainError)
-    assert _nonce(alpha_ctx) == nonce
+    _assert_refused_before_send(
+        alpha_ctx,
+        lambda: sandbox_venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID + 1),
+        "reverts, not sent",
+    )
 
 
 @pytest.mark.parametrize(
@@ -673,24 +703,47 @@ def test_order_the_fuse_refuses(
     size: Decimal,
 ):
     setup(trading_stubs)
-    nonce = _nonce(alpha_ctx)
-    with pytest.raises(CoreVenueError, match="reverts, not sent") as caught:
-        sandbox_venue.order("BTC", False, size, SELL_PX, cloid=CLOID)
-    assert not isinstance(caught.value, CoreVenueUncertainError)
-    assert _nonce(alpha_ctx) == nonce
+    _assert_refused_before_send(
+        alpha_ctx,
+        lambda: sandbox_venue.order("BTC", False, size, SELL_PX, cloid=CLOID),
+        "reverts, not sent",
+    )
 
 
-def test_order_reverted_on_chain_is_a_refusal(
+@each_write
+def test_a_write_reverted_on_chain_is_a_refusal(
     sandbox_venue: CoreVenueVault,
     failing_send: Callable[[Exception], list[bytes]],
+    write: Callable[[CoreVenueVault], object],
 ):
     # A transaction that passed its gas estimate and reverted when mined.
     failing_send(TransactionError("Transaction failed", revert_reason="no"))
     with pytest.raises(CoreVenueError, match="reverted on chain") as caught:
-        sandbox_venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
+        write(sandbox_venue)
     assert not isinstance(caught.value, CoreVenueUncertainError)
 
 
+def test_refresh_stores_the_core_account_value(
+    alpha_ctx: Web3Context, funded_sandbox: Sandbox, sandbox_venue: CoreVenueVault
+):
+    market_value = funded_sandbox.vault.total_assets_in_market(HYPERCORE_MARKET)
+    assert market_value.call(alpha_ctx) != CORE_ACCOUNT_USDC
+    assert_sent_fits_small_block(sandbox_venue.refresh_core_market())
+    assert market_value.call(alpha_ctx) == CORE_ACCOUNT_USDC
+
+
+def test_refresh_refused_is_certain(
+    alpha_ctx: Web3Context, funded_sandbox: Sandbox, sandbox_venue: CoreVenueVault
+):
+    funded_sandbox.access_manager.revoke_role(
+        Roles.UPDATE_MARKETS_BALANCES_ROLE, TEST_WALLET
+    ).send(alpha_ctx)
+    _assert_refused_before_send(
+        alpha_ctx, sandbox_venue.refresh_core_market, "refresh reverts, not sent"
+    )
+
+
+@each_write
 @pytest.mark.parametrize(
     "failure",
     [
@@ -702,14 +755,15 @@ def test_order_reverted_on_chain_is_a_refusal(
     ],
     ids=["no receipt", "transport", "unparsable answer"],
 )
-def test_order_with_no_outcome_is_uncertain(
+def test_a_write_with_no_outcome_is_uncertain(
     sandbox_venue: CoreVenueVault,
     failing_send: Callable[[Exception], list[bytes]],
     failure: Exception,
+    write: Callable[[CoreVenueVault], object],
 ):
     failing_send(failure)
     with pytest.raises(CoreVenueUncertainError, match="outcome unknown"):
-        sandbox_venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
+        write(sandbox_venue)
 
 
 @pytest.mark.parametrize(
@@ -743,27 +797,32 @@ def test_order_a_bad_argument_sends_nothing(
 def test_order_refuses_a_coin_not_resolved(
     alpha_ctx: Web3Context, sandbox_venue: CoreVenueVault
 ):
-    nonce = _nonce(alpha_ctx)
-    with pytest.raises(CoreVenueError, match="'ETH' was not resolved"):
-        sandbox_venue.order("ETH", False, SIZE, SELL_PX, cloid=CLOID)
-    assert _nonce(alpha_ctx) == nonce
+    _assert_refused_before_send(
+        alpha_ctx,
+        lambda: sandbox_venue.order("ETH", False, SIZE, SELL_PX, cloid=CLOID),
+        "'ETH' was not resolved",
+    )
 
 
-def test_order_needs_a_signer(
+@each_write
+def test_a_write_needs_a_signer(
     anvil: AnvilForkContainer,
     funded_sandbox: Sandbox,
     trading_stubs: AnvilForkContainer,
+    write: Callable[[CoreVenueVault], object],
 ):
     read_only = Web3Context.from_url(url=anvil.http_url)
     venue = _venue(read_only, vault=funded_sandbox.instance.plasma_vault)
     with pytest.raises(ValueError, match="no signer"):
-        venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
+        write(venue)
 
 
-def test_order_with_no_key_is_uncertain(
+@each_write
+def test_a_write_with_no_key_is_uncertain(
     alpha_ctx: Web3Context,
     funded_sandbox: Sandbox,
     trading_stubs: AnvilForkContainer,
+    write: Callable[[CoreVenueVault], object],
 ):
     # A signer address with no key passes the signer check, and the send's
     # refusal is a ValueError like those after the broadcast: the safe
@@ -772,7 +831,7 @@ def test_order_with_no_key_is_uncertain(
     venue = _venue(keyless, vault=funded_sandbox.instance.plasma_vault)
     nonce = _nonce(alpha_ctx)
     with pytest.raises(CoreVenueUncertainError, match="Private key required"):
-        venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID)
+        write(venue)
     assert _nonce(alpha_ctx) == nonce
 
 
@@ -876,6 +935,8 @@ def test_the_tick_hedges_the_sandbox_vault(
     is_buy = direction == "decrease"
     assert (perp.limit_px > mark_px) if is_buy else (perp.limit_px < mark_px)
     assert_sent_fits_small_block(perp.sent.tx)
+    # The order's `execute` refreshed market 55; the tick sent no refresh.
+    assert report.refresh is None
 
     # What the operator reads is checked against the chain: the logged
     # hashes find the transactions, the logged cloid is in the order sent.

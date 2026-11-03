@@ -5,15 +5,16 @@ Core state comes from the read precompiles on HyperEVM, through the SDK's
 info API (`hl_info`). Orders are the vault's `execute` with the market-55
 order fuse (`HyperCoreOrderFuse`), sent by the context's signer. Beyond
 `CoreVenue`, the vault's pending-action state comes from the SDK's
-`HyperCorePendingReader`, through the vault's `UniversalReader`.
+`HyperCorePendingReader`, through the vault's `UniversalReader`, and the
+refresh of market 55 is the vault's `updateMarketsBalances`.
 
 Every failure of a read raises `CoreVenueError` (through `hl_info.read_venue`),
 and so does a venue value that does not parse (a zero mark price, a coin Core
-names differently from the info API). An order the vault or its fuse refuses
-raises `CoreVenueError` too; one whose outcome is unknown (no receipt, a
-transport failure) raises `CoreVenueUncertainError`. An argument error (a
-malformed address, an off-grid order, a context with no signer) raises
-`ValueError`.
+names differently from the info API). A write (an order, the refresh) the
+vault or its fuse refuses raises `CoreVenueError` too; one whose outcome is
+unknown (no receipt, a transport failure) raises `CoreVenueUncertainError`.
+An argument error (a malformed address, an off-grid order, a context with no
+signer) raises `ValueError`.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from ipor_fusion.fuses.hypercore import (
     perp_dex_of,
 )
 from ipor_fusion.hypercore import (
+    HYPERCORE_MARKET,
     HYPERCORE_PENDING_READERS,
     HyperCoreActionClass,
     HyperCoreAsset,
@@ -370,13 +372,36 @@ class CoreVenueVault:
             cloid=HyperCoreClientOrderId(cloid),
             reduce_only=reduce_only,
         )
-        what = f"{coin} order {cloid_hex(cloid)}"
+        tx = self._send(
+            self._plasma_vault.execute([action]), f"{coin} order {cloid_hex(cloid)}"
+        )
+        return replace(sent, tx=tx)
+
+    def refresh_core_market(self) -> SentTx:
+        """Send the vault's `updateMarketsBalances([55])`, so the value it
+        stores for market 55 is the Core account's now; return once mined.
+        Not part of `CoreVenue`: the market is the vault's.
+
+        An `execute` through a market-55 fuse (an order) refreshes the market
+        itself; this is for a tick that sends none. Errors as for `order`: a
+        revert (a missing `UPDATE_MARKETS_BALANCES_ROLE`, a pending Core
+        action) is a `CoreVenueError`, anything else raised while sending a
+        `CoreVenueUncertainError`."""
+        if self._ctx.signer is None:
+            raise ValueError("a refresh needs a signing context; ctx has no signer")
+        return self._send(
+            self._plasma_vault.update_markets_balances([HYPERCORE_MARKET]),
+            f"market {HYPERCORE_MARKET} refresh",
+        )
+
+    def _send(self, call: Call[None], what: str) -> SentTx:
+        """Send `call` signed by `ctx`, the errors split as `order` describes."""
         try:
-            receipt = self._plasma_vault.execute([action]).send(self._ctx)
+            receipt = call.send(self._ctx)
         except ContractLogicError as exc:
             raise CoreVenueError(f"{what} reverts, not sent: {exc!r}") from exc
         except TransactionError as exc:
             raise CoreVenueError(f"{what} reverted on chain: {exc!r}") from exc
         except Exception as exc:
             raise CoreVenueUncertainError(f"{what}: outcome unknown: {exc!r}") from exc
-        return replace(sent, tx=SentTx.from_receipt(receipt))
+        return SentTx.from_receipt(receipt)
