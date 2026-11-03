@@ -192,10 +192,13 @@ changing the strategy. What a tick does, step by step, is in
   `AlphaBot.do_fusion` every tick.
 - `AlphaBot.from_config` hands the one venue to the perp leg and to the
   bot itself, as its `CoreAccountProtocol`: the vault-wide state no leg
-  owns. Two methods:
+  owns. Three methods:
   - `pending_state()`, the tick's first step: while the vault has a Core
     action pending, its `execute` reverts for every caller, spot swaps
     included, so the tick stops there;
+  - `core_usdc()`, read in step 2: the vault's USDC on Core spot, deposited
+    but not yet perp margin, logged as `core_usdc`. A failed read raises,
+    like every Core read before the legs: nothing has been sent yet;
   - `refresh_core_market()`, the tick's last step, sent only when the
     perp leg mined no order (an order's `execute` refreshes market 55
     itself) and none is uncertain: an uncertain order may be unmined,
@@ -384,8 +387,10 @@ of it.
   value to the order fuse's `ORDER_DECIMALS` (8) and raise on a value off
   that scale, never round. `perp_px_from_raw` (mark and oracle:
   `perp_px_decimals`, `PERP_MAX_DECIMALS` (6) - `sz_decimals` decimals),
-  `szi_from_raw` (`sz_decimals` decimals, negative for a short) and
-  `usd_from_raw` (`USD6_DECIMALS`, 6) convert precompile reads to `Decimal`.
+  `szi_from_raw` (`sz_decimals` decimals, negative for a short),
+  `usd_from_raw` (`USD6_DECIMALS`, 6) and `spot_from_raw` (the token's
+  `weiDecimals` from `tokenInfo`; USDC: 8) convert precompile reads to
+  `Decimal`.
 - `CoreVenueVault` (`core_venue_vault.py`): a `CoreVenue` for a Plasma
   Vault's own Core account, from HyperEVM. The alpha bot and `vault-admin
   status` build it through `alpha_bot.core_venue_from_config`.
@@ -393,6 +398,12 @@ of it.
     (`CorePendingState`), read through the vault's `UniversalReader` with
     the SDK's `HyperCorePendingReader`. The alpha bot's tick stops while
     an action is pending ([The tick loop](#the-tick-loop)).
+  - Also beyond `CoreVenue`: `core_usdc()`, the vault's Core spot USDC
+    (`spotBalance` of token 0), scaled by `tokenInfo`'s wei decimals; both
+    read on each call, in one Multicall3 batch (`_read_batch`, as
+    `venue_position`). A Core account that does not exist yet reads as 0
+    (probed on mainnet: no revert), so `vault-admin status` works before
+    the first deposit.
   - Also beyond `CoreVenue`: `refresh_core_market()`, the vault's
     `updateMarketsBalances([55])` signed by `ctx`. Its errors split as
     `order`'s: a revert is `CoreVenueError`, an unknown outcome
@@ -479,8 +490,9 @@ it is in [SETUP.md](SETUP.md#logs).
   tick event.
 - Amounts are decimal strings, the unit in the key, sign kept:
   `units_to_str(raw, decimals)` for token units at the token's full
-  precision (`idle_usdc`, `balance_hype`), `usd_to_str` for USD values to
-  the cent (`margin_usd`).
+  precision (`idle_usdc`, `balance_hype`), `decimal_to_str` for a
+  `Decimal` amount at the precision it carries (`core_usdc`,
+  `funding_usdc`), `usd_to_str` for USD values to the cent (`margin_usd`).
 - `config.py` parses the settings (`load_log_settings`: `LOG_FORMAT` and
   `LOG_LEVEL` are validated, an unknown value refused) and passes
   `logging_config.configure` the secrets to mask (`SECRET_VARS`) and the

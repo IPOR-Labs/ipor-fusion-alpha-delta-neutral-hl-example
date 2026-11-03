@@ -4,9 +4,12 @@ Core state comes from the read precompiles on HyperEVM, through the SDK's
 `HyperCoreReader`; the funding ledger, which no precompile carries, from the
 info API (`hl_info`). Orders are the vault's `execute` with the market-55
 order fuse (`HyperCoreOrderFuse`), sent by the context's signer. Beyond
-`CoreVenue`, the vault's pending-action state comes from the SDK's
-`HyperCorePendingReader`, through the vault's `UniversalReader`, and the
-refresh of market 55 is the vault's `updateMarketsBalances`.
+`CoreVenue`:
+
+- the vault's pending-action state: the SDK's `HyperCorePendingReader`,
+  through the vault's `UniversalReader`;
+- the vault's USDC on Core spot: the spot-balance precompile;
+- the refresh of market 55: the vault's `updateMarketsBalances`.
 
 Every failure of a read raises `CoreVenueError` (through `hl_info.read_venue`),
 and so does a venue value that does not parse (a zero mark price, a coin Core
@@ -46,6 +49,7 @@ from ipor_fusion.fuses.hypercore import (
 from ipor_fusion.hypercore import (
     HYPERCORE_MARKET,
     HYPERCORE_PENDING_READERS,
+    USDC_TOKEN_INDEX,
     HyperCoreActionClass,
     HyperCoreAsset,
     HyperCoreClientOrderId,
@@ -62,6 +66,7 @@ from delta_neutral_alpha.core_scales import (
     order_px_int,
     order_sz_int,
     perp_px_from_raw,
+    spot_from_raw,
     szi_from_raw,
     usd_from_raw,
 )
@@ -191,6 +196,20 @@ class CoreVenueVault:
     def _read(self, call: Call[_T], what: str) -> _T:
         return hl_info.read_venue(lambda: call.call(self._ctx), what)
 
+    def _read_batch(
+        self, calls: Sequence[Call[object]], what: str
+    ) -> list[tuple[bool, bytes]]:
+        """`calls` in one Multicall3 `aggregate3` call: one round trip, one
+        Core state. Decode each answer with `_decoded`. The raw call, not
+        `Multicall3Batch`: the batch re-reads each value alone when
+        `aggregate3` answers nothing, and this raises instead."""
+        results = self._read(Multicall3(self._ctx).aggregate3(calls), what)
+        if len(results) != len(calls):
+            raise CoreVenueError(
+                f"{what}: {len(results)} answers to {len(calls)} reads"
+            )
+        return results
+
     def _resolve(self, coin: str) -> _Market:
         """The read index of `coin`, checked against Core's own name for it.
 
@@ -250,11 +269,9 @@ class CoreVenueVault:
         """The `coin` venue position of `address`, or None when flat in it.
 
         Its three reads -- the venue position, the account's margin summary and
-        the mark -- go in one Multicall3 `aggregate3` call, so they see one Core
+        the mark -- go in one batch (`_read_batch`), so they see one Core
         state: read apart, a fill between them would pair a new size with an
-        old margin. The raw call, not `Multicall3Batch`: the batch re-reads
-        each value alone when `aggregate3` answers nothing, and this raises
-        instead. No precompile reports a liquidation price, so it is None.
+        old margin. No precompile reports a liquidation price, so it is None.
 
         `margin_used` is the account's, across all its venue positions, also
         for an isolated one: the same as the venue position's while the
@@ -265,12 +282,7 @@ class CoreVenueVault:
         position_call = _READER.position(user, market.read_index)
         summary_call = _READER.account_margin_summary(NATIVE_PERP_DEX, user)
         mark_call = _READER.mark_px(market.read_index)
-        results = self._read(
-            Multicall3(self._ctx).aggregate3([position_call, summary_call, mark_call]),
-            what,
-        )
-        if len(results) != 3:
-            raise CoreVenueError(f"{what}: {len(results)} answers to 3 reads")
+        results = self._read_batch([position_call, summary_call, mark_call], what)
         position = _decoded(position_call, results[0], f"{what}: position")
         summary = _decoded(summary_call, results[1], f"{what}: margin summary")
         raw_mark = _decoded(mark_call, results[2], f"{what}: mark price")
@@ -329,6 +341,27 @@ class CoreVenueVault:
             timeout_at=_time_or_none(state.timeout_at),
             current_l1_block=state.current_l1_block,
         )
+
+    def core_usdc(self) -> Decimal:
+        """The vault's USDC on Core spot (`spotBalance` of token 0, `total`):
+        deposited to Core, not yet moved to perp margin. Not part of
+        `CoreVenue`, which is perp-only.
+
+        The scale is read from `tokenInfo` on every call, as the SDK's
+        market-55 valuation does; the constructor resolves perp metadata
+        only. Both reads go in one batch (`_read_batch`).
+
+        An account Core does not know reads as 0: probed on mainnet
+        (2026-11-03), a random address answers `coreUserExists` false and
+        `spotBalance` all zeros, no revert. So `vault-admin status` works
+        before the vault's first deposit to Core."""
+        what = f"core_usdc({self._vault})"
+        balance_call = _READER.spot_balance(self._vault, USDC_TOKEN_INDEX)
+        token_call = _READER.token_info(USDC_TOKEN_INDEX)
+        results = self._read_batch([balance_call, token_call], what)
+        balance = _decoded(balance_call, results[0], f"{what}: spotBalance")
+        token = _decoded(token_call, results[1], f"{what}: tokenInfo")
+        return spot_from_raw(balance.total, token.wei_decimals)
 
     # writes
 

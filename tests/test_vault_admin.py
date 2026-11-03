@@ -927,6 +927,7 @@ def status(
     withdrawal: WithdrawalStatus | None = None,
     pending: CorePendingState = NOT_PENDING,
     margin: Decimal = Decimal("42.96"),
+    core_usdc: Decimal = Decimal("1.50000000"),
 ) -> Status:
     return Status(
         pending=pending,
@@ -935,6 +936,7 @@ def status(
         usdc_per_ubtc=Fraction("84221.87"),
         short_btc=Decimal(short),
         margin_usd=margin,
+        core_usdc=core_usdc,
         funding=funding,
         totals=totals,
         withdrawal=withdrawal,
@@ -978,6 +980,7 @@ def test_the_status_of_a_converged_vault(warsaw: None):
         "  short:           0.00051000 BTC ($42.95)\n"
         "  delta:           $0.56 spot ahead\n"
         "  margin:          $42.96\n"
+        "  core spot:       $1.50\n"
         "  funding:         +$0.0010, 3 payments since 2026-09-29 13:00\n"
         "\n"
         "withdrawal\n"
@@ -1058,6 +1061,7 @@ def test_the_status_fields_of_a_converged_vault(warsaw: None):
         "spot_ahead_usd": "0.56",
         "spot_target_ubtc": "0.00051657",
         "margin_usd": "42.96",
+        "core_usdc": "1.50000000",
         "btc_usd": "84221.87",
         "funding_usdc": "0.001029",
         "funding_payments": 3,
@@ -1096,6 +1100,7 @@ FIELD_LABELS: dict[str, str | None] = {
     "spot_ahead_usd": "delta",
     "spot_target_ubtc": "target",
     "margin_usd": "margin",
+    "core_usdc": "core spot",
     "btc_usd": "BTC",
     "funding_usdc": "funding",
     "funding_payments": "funding",
@@ -1686,13 +1691,18 @@ def test_status_reads_what_the_tick_reads():
         venue = StubVenue(position=short_position("0.0002"))
         return StubSpotLeg(idle_usdc=100 * _USDC, position=held), venue
 
-    spot, venue = legs()
-    report = ran(bot(spot, venue))
-    spot, venue = legs()
-    read = read_stub_status(spot, venue)
+    def core() -> StubCoreAccount:
+        return StubCoreAccount(core_usdc=Decimal("7.5"))
+
+    spot, venue, tick_core = *legs(), core()
+    report = ran(bot(spot, venue, tick_core))
+    spot, venue, status_core = *legs(), core()
+    read = read_stub_status(spot, venue, status_core)
     assert read.spot_ahead_usd == report.spot_ahead_usd == Fraction(30)
     assert read.target_ubtc == report.target_ubtc
     assert read.margin_usd == report.margin_usd
+    assert read.core_usdc == report.core_usdc == Decimal("7.5")
+    assert status_core.read_methods == tick_core.read_methods
     assert read.short_btc == Decimal("0.0002")
     assert "step_towards" not in spot.calls
     assert venue.orders == []
@@ -1719,6 +1729,15 @@ def test_status_reads_the_pending_state_before_either_leg():
     with pytest.raises(CoreVenueError, match="unreadable"):
         read_stub_status(spot, venue, unreadable)
     assert (spot.calls, venue.reads) == ([], [])
+
+
+def test_status_stops_at_an_unreadable_core_spot_usdc_as_the_tick_does():
+    spot, venue = StubSpotLeg(), StubVenue(position=short_position("0.0002"))
+    unreadable = StubCoreAccount(core_usdc_raises=CoreVenueError("spotBalance"))
+    with pytest.raises(CoreVenueError, match="spotBalance"):
+        read_stub_status(spot, venue, unreadable)
+    assert "venue_position" not in venue.read_methods
+    assert spot.calls == []
 
 
 def test_status_reads_the_hedge_s_coin_from_since_on():

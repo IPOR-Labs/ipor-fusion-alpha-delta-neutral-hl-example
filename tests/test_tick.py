@@ -255,7 +255,34 @@ def test_the_pending_state_is_read_on_every_tick() -> None:
     strategy = bot(StubSpotLeg(idle_usdc=100 * _USDC), core=core)
     ran(strategy)
     ran(strategy)
-    assert len(core.reads) == 2
+    assert core.read_methods.count("pending_state") == 2
+
+
+def test_the_tick_reports_the_core_spot_usdc() -> None:
+    core = StubCoreAccount(core_usdc=Decimal("7.5"))
+    report = ran(bot(StubSpotLeg(idle_usdc=100 * _USDC), core=core))
+    assert report.core_usdc == Decimal("7.5")
+    assert core.read_methods == ["pending_state", "core_usdc"]
+
+
+def test_an_unreadable_core_spot_usdc_stops_the_tick_before_the_hedge() -> None:
+    """As an unreadable pending state does: nothing is sent, and the hedge is
+    not read."""
+    venue = StubVenue()
+    spot = StubSpotLeg(idle_usdc=100 * _USDC)
+    core = StubCoreAccount(core_usdc_raises=CoreVenueError("spotBalance failed"))
+    with pytest.raises(CoreVenueError, match="spotBalance"):
+        bot(spot, venue, core).tick()
+    assert "venue_position" not in venue.read_methods
+    assert spot.calls == []
+    assert venue.orders == []
+    assert core.refreshes == 0
+
+
+def test_a_skipped_tick_reads_no_core_spot_usdc() -> None:
+    core = StubCoreAccount(PENDING_TRANSFER)
+    bot(StubSpotLeg(), core=core).tick()
+    assert core.read_methods == ["pending_state"]
 
 
 def test_the_funded_check_runs_before_anything_is_read_or_sent() -> None:
@@ -263,10 +290,12 @@ def test_the_funded_check_runs_before_anything_is_read_or_sent() -> None:
     drained mid-run, which would otherwise surface as a rejected order."""
     venue = StubVenue(account_value=Decimal(0))
     spot = StubSpotLeg(idle_usdc=100 * _USDC)
+    core = StubCoreAccount()
     with pytest.raises(CoreVenueError, match="no funded Core account"):
-        bot(spot, venue).tick()
+        bot(spot, venue, core).tick()
     assert spot.calls == []
     assert venue.orders == []
+    assert core.read_methods == ["pending_state"]
 
 
 def test_the_funded_check_runs_on_every_tick_not_just_the_first() -> None:
@@ -498,6 +527,7 @@ def tick_report(
         target_ubtc=target,
         usdc_per_ubtc=PRICE,
         margin_usd=Decimal("43.07"),
+        core_usdc=Decimal("12.34567800"),
         spot_ahead_usd=spot_ahead_usd,
         is_spot_held_back=is_spot_held_back,
         spot=spot or no_spot_trade(target, Amount(0)),
@@ -635,6 +665,8 @@ def test_the_event_carries_the_money() -> None:
     logged = fields(tick_report(perp_report()))
     assert logged["idle_usdc"] == "100.000000"
     assert logged["margin_usd"] == "43.07"
+    # Exact, as `idle_usdc`: not rounded to the cent.
+    assert logged["core_usdc"] == "12.34567800"
     assert logged["btc_usd"] == "100000.00"
     assert logged["spot_ahead_usd"] == "0.00"
 
@@ -857,6 +889,9 @@ class StubVenueWithPending(StubVenue):
 
     def pending_state(self) -> CorePendingState:
         return self.core.pending_state()
+
+    def core_usdc(self) -> Decimal:
+        return self.core.core_usdc()
 
     def refresh_core_market(self) -> SentTx:
         return self.core.refresh_core_market()

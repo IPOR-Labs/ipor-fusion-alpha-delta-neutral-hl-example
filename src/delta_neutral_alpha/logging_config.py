@@ -43,7 +43,14 @@ def get_logger(name: str) -> FilteringBoundLogger:
 def units_to_str(raw: int, decimals: int) -> str:
     """An on-chain amount as the logs carry it: a decimal string at the token's
     full precision, the unit named by the key (`value_usdc`)."""
-    return f"{Decimal(raw).scaleb(-decimals):.{decimals}f}"
+    return decimal_to_str(Decimal(raw).scaleb(-decimals))
+
+
+def decimal_to_str(value: Decimal) -> str:
+    """A `Decimal` amount as the logs carry it: exact, at the precision it
+    carries (`Decimal("1.50000000")` keeps its zeros), never in exponent
+    notation."""
+    return f"{value:f}"
 
 
 def usd_to_str(value: Fraction | Decimal) -> str:

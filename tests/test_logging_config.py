@@ -259,6 +259,13 @@ def test_units_to_str_keeps_the_full_precision() -> None:
     assert logging_config.units_to_str(-1_234_567, 6) == "-1.234567"
 
 
+def test_decimal_to_str_keeps_the_value_s_own_precision() -> None:
+    assert logging_config.decimal_to_str(Decimal("1.50000000")) == "1.50000000"
+    # What a zero Core balance scales to: no exponent notation.
+    assert logging_config.decimal_to_str(Decimal(0).scaleb(-8)) == "0.00000000"
+    assert logging_config.decimal_to_str(Decimal("-0.0123")) == "-0.0123"
+
+
 def test_usd_to_str_rounds_to_the_cent() -> None:
     assert logging_config.usd_to_str(Fraction(100_000)) == "100000.00"
     assert logging_config.usd_to_str(Fraction(1, 3)) == "0.33"

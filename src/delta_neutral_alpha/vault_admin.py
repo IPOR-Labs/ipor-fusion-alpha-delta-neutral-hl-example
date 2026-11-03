@@ -88,7 +88,12 @@ from delta_neutral_alpha.config import (
 )
 from delta_neutral_alpha.core_venue import FundingEntry, is_funded
 from delta_neutral_alpha.core_venue_vault import CorePendingState
-from delta_neutral_alpha.logging_config import units_to_str, usd_to_str, utc_time
+from delta_neutral_alpha.logging_config import (
+    decimal_to_str,
+    units_to_str,
+    usd_to_str,
+    utc_time,
+)
 from delta_neutral_alpha.perp_leg import PerpLeg
 from delta_neutral_alpha.provisioning import (
     BALANCE_FUSES,
@@ -1150,6 +1155,7 @@ class Status:
     usdc_per_ubtc: Fraction
     short_btc: Decimal
     margin_usd: Decimal
+    core_usdc: Decimal
     # the hedge's funding payments on its coin, in time order
     funding: tuple[FundingEntry, ...]
     totals: VaultTotals
@@ -1225,6 +1231,7 @@ def read_status(
     leg's reads and the totals shows part of its trade as cache drift."""
     pending = core.pending_state()
     margin_usd = perp.account_value()
+    core_usdc = core.core_usdc()
     # An isolated short is shown, not refused: nothing here trades on it.
     short_btc = perp.read_short_btc(cross_required=False)
     idle_usdc = spot.read_idle_usdc()
@@ -1242,6 +1249,7 @@ def read_status(
         usdc_per_ubtc=usdc_per_ubtc,
         short_btc=short_btc,
         margin_usd=margin_usd,
+        core_usdc=core_usdc,
         funding=funding,
         totals=vault_totals,
         withdrawal=withdrawal_status,
@@ -1428,6 +1436,7 @@ def format_hedge(status: Status) -> str:
             format_field("short", short),
             format_field("delta", format_delta(status.spot_ahead_usd)),
             format_field("margin", format_usd(status.margin_usd)),
+            format_field("core spot", format_usd(status.core_usdc)),
             format_field("funding", format_funding(status.funding)),
         ],
     )
@@ -1629,9 +1638,10 @@ def status_fields(status: Status) -> dict[str, object]:
         "spot_ahead_usd": usd_to_str(status.spot_ahead_usd),
         "spot_target_ubtc": units_to_str(int(status.target_ubtc), status.ubtc_decimals),
         "margin_usd": usd_to_str(status.margin_usd),
+        "core_usdc": decimal_to_str(status.core_usdc),
         "btc_usd": usd_to_str(status.usdc_per_ubtc),
         # Exact: an hourly payment on a small hedge is a fraction of a cent.
-        "funding_usdc": f"{sum((e.usdc for e in funding), Decimal(0)):f}",
+        "funding_usdc": decimal_to_str(sum((e.usdc for e in funding), Decimal(0))),
         "funding_payments": len(funding),
         "funding_since": (
             utc_time(min(e.time_ms for e in funding) // 1000) if funding else None

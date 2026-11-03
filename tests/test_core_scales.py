@@ -15,10 +15,12 @@ from delta_neutral_alpha.core_scales import (
     order_px_int,
     order_sz_int,
     perp_px_from_raw,
+    spot_from_raw,
     szi_from_raw,
     usd_from_raw,
 )
 from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
+from delta_neutral_alpha.logging_config import decimal_to_str
 from tests.core_stubs import BTC_SZ_DECIMALS
 
 
@@ -176,6 +178,23 @@ def test_szi_from_raw_sz_decimals_bounds(sz_decimals: int, expected: str) -> Non
 )
 def test_usd_from_raw(raw: int, expected: str) -> None:
     assert usd_from_raw(raw) == Decimal(expected)
+
+
+@pytest.mark.parametrize(
+    "raw, wei_decimals, logged",
+    [
+        (12_345_678_900, 8, "123.45678900"),  # USDC
+        (1, 8, "0.00000001"),  # one Core wei
+        (0, 8, "0.00000000"),
+        (5, 0, "5"),
+    ],
+)
+def test_spot_from_raw(raw: int, wei_decimals: int, logged: str) -> None:
+    # The log shows every wei digit: a value equal to the expected one but
+    # at another exponent would render differently.
+    value = spot_from_raw(raw, wei_decimals)
+    assert value == Decimal(logged)
+    assert decimal_to_str(value) == logged
 
 
 @pytest.mark.parametrize("szi_raw", [77_193, -77_193])

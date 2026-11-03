@@ -39,6 +39,7 @@ from delta_neutral_alpha.core_venue import (
 )
 from delta_neutral_alpha.core_venue_vault import CorePendingState, CoreVenueVault
 from delta_neutral_alpha.logging_config import (
+    decimal_to_str,
     get_logger,
     units_to_str,
     usd_to_str,
@@ -89,17 +90,20 @@ class SpotLegProtocol(Protocol):
 class CoreAccountProtocol(Protocol):
     """What the tick needs from the vault's Core account beyond the perp leg:
     whether a Core action is pending (`pending_state`), read before either
-    leg, and the refresh of market 55 (`refresh_core_market`), sent after
-    both.
+    leg; the USDC on Core spot (`core_usdc`), not yet margin; and the
+    refresh of market 55 (`refresh_core_market`), sent after both legs.
 
-    Both belong to the vault, not to a leg: while an action is pending, the
-    vault's `execute` reverts for both legs, the spot leg's swaps included,
-    and market 55 is a market of the vault. So the tick reaches them here,
-    not through `PerpLeg`. `CoreVenueVault` provides them, the same object
-    the perp leg trades through; it matches this protocol by its methods,
-    without naming it."""
+    All three belong to the vault, not to a leg: while an action is pending,
+    the vault's `execute` reverts for both legs, the spot leg's swaps
+    included; Core spot USDC is the vault's capital in transit to the perp
+    margin; and market 55 is a market of the vault. So the tick reaches them
+    here, not through `PerpLeg`. `CoreVenueVault` provides them, the same
+    object the perp leg trades through; it matches this protocol by its
+    methods, without naming it."""
 
     def pending_state(self) -> CorePendingState: ...
+
+    def core_usdc(self) -> Decimal: ...
 
     def refresh_core_market(self) -> SentTx: ...
 
@@ -140,6 +144,7 @@ class TickReport:
     target_ubtc: Amount
     usdc_per_ubtc: Fraction
     margin_usd: Decimal
+    core_usdc: Decimal
     # Unhedged delta at the top of the tick, before either leg moved: the
     # number a delta-neutral strategy exists to keep near zero, so it goes in
     # the tick event whether or not it bound anything. Signed -- positive is the spot
@@ -246,6 +251,9 @@ def tick_fields(
     return {
         "idle_usdc": units_to_str(int(report.idle_usdc), usdc_decimals),
         "margin_usd": usd_to_str(report.margin_usd),
+        # Exact, as `idle_usdc`: USDC to Core's wei precision (`weiDecimals`;
+        # USDC: 8).
+        "core_usdc": decimal_to_str(report.core_usdc),
         "btc_usd": usd_to_str(report.usdc_per_ubtc),
         # The unhedged delta is the strategy's whole point, so it is always
         # there. Positive is spot ahead (net long), negative hedge ahead (net
@@ -423,7 +431,8 @@ class AlphaBot:
         """One convergent pass over both legs.
 
         1. stop here if the vault has a Core action pending;
-        2. assert the Core margin account is funded;
+        2. read the Core account: assert its margin is funded, read its spot
+           USDC;
         3. read the hedge;
         4. read the vault -- idle USDC, spot position, price;
         5. compute the spot target, `SPOT_SHARE` of deployable capital;
@@ -448,10 +457,15 @@ class AlphaBot:
         if pending.is_action_pending:
             return SkippedTick(pending=pending)
 
-        # Step 2. Assert the Core margin account is funded. Every tick, not
-        # only at startup: the same read that catches a wrong or never-funded
-        # account also catches it being drained mid-run.
+        # Step 2. Read the Core account. Its margin must be funded, checked
+        # every tick, not only at startup: the same read that catches a wrong
+        # or never-funded account also catches it being drained mid-run.
+        # Then its USDC on Core spot: deposited to Core, not yet margin.
+        # Either read failing raises, as step 1's does: nothing has been sent
+        # yet, and a failed read here is almost always the RPC or Core
+        # failing, which step 3's reads go through too.
         margin_usd = self._perp.require_funded()
+        core_usdc = self._core.core_usdc()
 
         # Step 3. Read the hedge.
         short_btc = self._perp.read_short_btc()
@@ -534,6 +548,7 @@ class AlphaBot:
             target_ubtc=target,
             usdc_per_ubtc=usdc_per_ubtc,
             margin_usd=margin_usd,
+            core_usdc=core_usdc,
             spot_ahead_usd=spot_ahead_usd,
             is_spot_held_back=is_spot_held_back,
             spot=spot,

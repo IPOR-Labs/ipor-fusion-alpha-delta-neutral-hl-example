@@ -279,8 +279,20 @@ def test_verify_names_a_delayed_vault_role(
 CORE_SPOT_USDC = 123_456_789
 CORE_PERP_ACCOUNT_VALUE_USDC = 50_000_000
 CORE_ACCOUNT_USDC = CORE_SPOT_USDC + CORE_PERP_ACCOUNT_VALUE_USDC
+# CORE_SPOT_USDC as `CoreVenueVault.core_usdc` reads it.
+CORE_SPOT_USDC_DECIMAL = Decimal(CORE_SPOT_USDC).scaleb(-hyperevm.USDC_DECIMALS)
 # Core wei: Core's USDC has 8 decimals, 2 more than the EVM token.
 CORE_USDC_WEI_DECIMALS = 8
+USDC_TOKEN_INFO = HyperCoreTokenInfo(
+    name="USDC",
+    spots=(),
+    deployer_trading_fee_share=0,
+    deployer=ZERO_ADDRESS,
+    evm_contract=hyperevm.USDC,
+    sz_decimals=Decimals(8),
+    wei_decimals=Decimals(CORE_USDC_WEI_DECIMALS),
+    evm_extra_wei_decimals=Decimals(hyperevm.USDC_DECIMALS - CORE_USDC_WEI_DECIMALS),
+)
 
 
 def install_core_account(anvil: AnvilForkContainer) -> None:
@@ -291,21 +303,7 @@ def install_core_account(anvil: AnvilForkContainer) -> None:
     core_precompiles.install_spot_balance(
         anvil, HyperCoreSpotBalance(total=spot_wei, hold=0, entry_ntl=0)
     )
-    core_precompiles.install_token_info(
-        anvil,
-        HyperCoreTokenInfo(
-            name="USDC",
-            spots=(),
-            deployer_trading_fee_share=0,
-            deployer=ZERO_ADDRESS,
-            evm_contract=hyperevm.USDC,
-            sz_decimals=Decimals(8),
-            wei_decimals=Decimals(CORE_USDC_WEI_DECIMALS),
-            evm_extra_wei_decimals=Decimals(
-                hyperevm.USDC_DECIMALS - CORE_USDC_WEI_DECIMALS
-            ),
-        ),
-    )
+    core_precompiles.install_token_info(anvil, USDC_TOKEN_INFO)
     # Core reports the account value with 6 decimals, as USDC on the EVM.
     core_precompiles.install_account_margin_summary(
         anvil,

@@ -10,7 +10,9 @@ SDK's, from `ipor_fusion.hypercore`):
 - perp mark and oracle price: ``PERP_MAX_DECIMALS - sz_decimals`` (6 -
   `sz_decimals`) decimals (`perp_px_decimals`; BTC: 1);
 - position `szi`: `sz_decimals` decimals, signed (negative for a short);
-- USD (`accountValue`, `marginUsed`, `entryNtl`): 6 decimals (`USD6_DECIMALS`).
+- USD (`accountValue`, `marginUsed`, `entryNtl`): 6 decimals (`USD6_DECIMALS`);
+- spot balance (`spotBalance`'s `total`): the token's `weiDecimals`, from
+  `tokenInfo` (USDC: 8).
 
 Converting to an integer raises on a value off the scale, never rounds:
 rounding to the venue's grid is `hl_precision`'s job, and every value on that
@@ -77,6 +79,12 @@ def usd_from_raw(raw: int) -> Decimal:
     """A USD amount from a precompile integer (`USD6_DECIMALS`); keeps the
     sign."""
     return Decimal(raw).scaleb(-USD6_DECIMALS)
+
+
+def spot_from_raw(raw: int, wei_decimals: int) -> Decimal:
+    """A Core spot balance in token units, from its precompile integer in the
+    token's Core wei (`weiDecimals`)."""
+    return Decimal(raw).scaleb(-wei_decimals)
 
 
 def entry_px_from_raw(entry_ntl: int, szi_raw: int, sz_decimals: int) -> Decimal:

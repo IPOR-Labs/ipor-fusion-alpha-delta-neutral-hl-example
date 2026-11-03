@@ -127,6 +127,11 @@ class StubVenue:
         return self._account_address
 
     @property
+    def read_methods(self) -> list[str]:
+        """The methods of `reads`, in order."""
+        return [read.method for read in self.reads]
+
+    @property
     def position_reads(self) -> int:
         """How many times `venue_position` was called -- the convergent design
         promises exactly one per `step_towards`."""
@@ -193,8 +198,9 @@ PENDING_TRANSFER = replace(NOT_PENDING, is_action_pending=True, action_nonce=3)
 
 
 class StubCoreAccount:
-    """A `CoreAccountProtocol` answering `pending`, recording its reads like
-    `StubVenue`; `read_raises`, when set, is raised instead. A refresh is
+    """A `CoreAccountProtocol` answering `pending` and `core_usdc`, recording
+    its reads like `StubVenue`; `read_raises`, when set, is raised by every
+    read instead, `core_usdc_raises` by `core_usdc` alone. A refresh is
     counted in `refreshes` and returns `REFRESH_TX`, or raises
     `refresh_raises` when set."""
 
@@ -203,18 +209,35 @@ class StubCoreAccount:
         pending: CorePendingState = NOT_PENDING,
         read_raises: Exception | None = None,
         refresh_raises: Exception | None = None,
+        core_usdc: Decimal = Decimal(0),
+        core_usdc_raises: Exception | None = None,
     ) -> None:
         self.pending = pending
+        self._core_usdc = core_usdc
         self._read_raises = read_raises
+        self._core_usdc_raises = core_usdc_raises
         self._refresh_raises = refresh_raises
         self.reads: list[ReadCall] = []
         self.refreshes = 0
 
+    @property
+    def read_methods(self) -> list[str]:
+        """The methods of `reads`, in order."""
+        return [read.method for read in self.reads]
+
+    def _record(self, method: str, raises: Exception | None = None) -> None:
+        self.reads.append(ReadCall(method, None, None))
+        raises = self._read_raises or raises
+        if raises is not None:
+            raise raises
+
     def pending_state(self) -> CorePendingState:
-        self.reads.append(ReadCall("pending_state", None, None))
-        if self._read_raises is not None:
-            raise self._read_raises
+        self._record("pending_state")
         return self.pending
+
+    def core_usdc(self) -> Decimal:
+        self._record("core_usdc", self._core_usdc_raises)
+        return self._core_usdc
 
     def refresh_core_market(self) -> SentTx:
         self.refreshes += 1

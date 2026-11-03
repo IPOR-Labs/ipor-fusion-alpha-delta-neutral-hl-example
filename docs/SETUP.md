@@ -185,9 +185,10 @@ and the rest at any time.
     pending Core action, below), `spot` (UBTC held and its USD value, the
     spot target, the BTC feed price), `hedge` (the short in BTC and USD,
     the delta: "spot ahead" = net long, "hedge ahead" = net short; the
-    Core margin; the funding), `withdrawal` (below). Every USD value is at
-    the vault's feed price, the price the tick measures the delta at. A
-    field with nothing to show reads `none`, so the layout stays the same.
+    Core margin; the Core spot USDC; the funding), `withdrawal` (below).
+    Every USD value is at the vault's feed price, the price the tick
+    measures the delta at. A field with nothing to show reads `none`, so
+    the layout stays the same.
     Sends nothing: safe beside a running alpha bot.
     - `margin`: the vault's Core account value; unfunded at `$0.00` or
       below (negative equity, shown as `-$1.00`). The tick refuses an
@@ -195,6 +196,10 @@ and the rest at any time.
       stderr when no Core action is pending either (a pending one may be
       the transfer that funds it): the account was never funded, or
       `PLASMA_VAULT_ADDRESS` names another vault.
+    - `core spot`: the vault's USDC on Hyper Core's spot side: deposited
+      from HyperEVM, not yet moved to the perp margin (Core keeps the two
+      balances apart, [Hyper Core: the vault's own
+      account](#hyper-core-the-vaults-own-account)).
     - `funding`: what the hedge has received on its coin (Hyper Core pays
       or charges it every hour): the signed total to four decimals (an
       hourly payment on a small hedge is a fraction of a cent), the number
@@ -240,7 +245,7 @@ and the rest at any time.
       balance), `cache_drift_usd`, `total_supply_shares`,
       `share_price_usdc`, `spot_ubtc`, `spot_usd`, `perp_short_btc`,
       `perp_short_usd`, `spot_ahead_usd`, `spot_target_ubtc`, `margin_usd`,
-      `btc_usd`, then
+      `core_usdc`, `btc_usd`, then
       `funding_usdc` (the exact signed sum), `funding_payments` and
       `funding_since` (RFC 3339 UTC, `null` without payments), then
       `withdraw_manager_configured`, `withdraw_request_shares`,
@@ -456,7 +461,8 @@ Start the alpha bot; what startup checks; what a tick does and logs.
      skipped: Core action pending` (fields below): until it settles, the
      vault's `execute` reverts for every caller (the pending-action
      pre-hook, [The Hyper Core market](#the-hyper-core-market));
-  2. check the margin account is funded;
+  2. check the margin account is funded; read the vault's USDC on Core
+     spot;
   3. read the short;
   4. read the vault: idle USDC, UBTC held, the BTC price from the vault's
      own price oracle;
@@ -540,6 +546,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `refresh_tx_hash` | the transaction that sent the market-55 refresh of step 9, `0x`-prefixed; `null` when the tick sent none (the order's transaction refreshed it, or the order is in doubt), or when the refresh failed. |
 | `refresh_gas_used` | gas used by that transaction; `null` with no refresh. Must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
 | `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
+| `core_usdc` | the vault's USDC on Core spot, exact to Core's wei decimals for USDC (`weiDecimals`, 8): deposited, not yet margin. |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |
 | `spot_gas_used` | gas used by that transaction; `null` with no swap. A swap batch costs about `GAS_PER_BATCH` (1.6M), near the small-block limit ([Small and big blocks](#small-and-big-blocks)). |
 

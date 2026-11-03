@@ -34,12 +34,14 @@ from ipor_fusion import (
 from ipor_fusion.fuses.hypercore import HyperCoreOrderFuse, TimeInForce
 from ipor_fusion.hypercore import (
     HYPERCORE_MARKET,
+    USDC_TOKEN_INDEX,
     HyperCoreAccountMarginSummary,
     HyperCoreAsset,
     HyperCoreClientOrderId,
     HyperCorePerpAssetInfo,
     HyperCorePosition,
     HyperCoreReader,
+    HyperCoreSpotBalance,
     MarginTableId,
 )
 from web3 import Web3
@@ -76,7 +78,12 @@ from tests.core_stubs import (
     funding_record,
 )
 from tests.test_config import env
-from tests.test_sandbox import CORE_ACCOUNT_USDC, install_core_account
+from tests.test_sandbox import (
+    CORE_ACCOUNT_USDC,
+    CORE_SPOT_USDC_DECIMAL,
+    USDC_TOKEN_INFO,
+    install_core_account,
+)
 
 VAULT = Web3.to_checksum_address("0x" + "5a" * 20)
 # Another account, for the reads that take an address.
@@ -242,6 +249,23 @@ def test_from_vault_builds_the_mainnet_info(monkeypatch: pytest.MonkeyPatch):
     ]
 
 
+def test_a_batch_short_of_answers_raises(monkeypatch: pytest.MonkeyPatch):
+    # Decoding would pair the answers with the wrong reads, or index past them.
+    class ShortMulticall:
+        def __init__(self, ctx: object) -> None:
+            pass
+
+        def aggregate3(self, calls: object) -> SimpleNamespace:
+            return SimpleNamespace(call=lambda ctx: [(True, b"\x00" * 32)])
+
+    monkeypatch.setattr(core_venue_vault, "Multicall3", ShortMulticall)
+    ctx = SimpleNamespace(chain_id=hyperevm.CHAIN_ID)
+    # No coins: construction reads nothing on-chain.
+    venue = CoreVenueVault(ctx, VAULT, FakeInfo(), ())  # pyright: ignore[reportArgumentType]
+    with pytest.raises(CoreVenueError, match="1 answers to 2 reads"):
+        venue.core_usdc()
+
+
 def test_from_vault_wraps_a_failing_metadata_load(monkeypatch: pytest.MonkeyPatch):
     def info(*args: Any, **kwargs: Any) -> FakeInfo:
         raise OSError("connection reset")
@@ -297,6 +321,56 @@ def test_the_reads_name_the_account_and_market(
         reader.mark_px(3).calldata,
     ):
         assert data in batch
+
+
+def test_core_usdc_reads_the_vault_s_spot_usdc(
+    alpha_ctx: Web3Context,
+    btc_stubs: AnvilForkContainer,
+    eth_calls: list[Call[Any]],
+):
+    install_core_account(btc_stubs)
+    venue = _venue(alpha_ctx)
+    eth_calls.clear()
+    assert venue.core_usdc() == CORE_SPOT_USDC_DECIMAL
+    # One batch; the stubs ignore their input, so the calldata is the only
+    # witness of the account and the token.
+    [batch] = [call.calldata for call in eth_calls]
+    reader = HyperCoreReader()
+    assert reader.spot_balance(VAULT, USDC_TOKEN_INDEX).calldata in batch
+    assert reader.token_info(USDC_TOKEN_INDEX).calldata in batch
+
+
+def test_core_usdc_scales_by_core_s_wei_decimals(
+    alpha_ctx: Web3Context, btc_stubs: AnvilForkContainer
+):
+    # Not Core's 8: a hardcoded scale would read 100 times too much.
+    install_core_account(btc_stubs)
+    core_precompiles.install_token_info(
+        btc_stubs, replace(USDC_TOKEN_INFO, wei_decimals=Decimals(10))
+    )
+    # A nonzero `hold` too: the vault's capital is `total`, as the NAV counts it.
+    core_precompiles.install_spot_balance(
+        btc_stubs,
+        HyperCoreSpotBalance(total=12_345 * 10**10, hold=10**10, entry_ntl=0),
+    )
+    assert _venue(alpha_ctx).core_usdc() == Decimal(12_345)
+
+
+@pytest.mark.parametrize(
+    ("precompile", "read"),
+    [
+        (core_precompiles.SPOT_BALANCE_PRECOMPILE, "spotBalance"),
+        (core_precompiles.TOKEN_INFO_PRECOMPILE, "tokenInfo"),
+    ],
+)
+def test_an_unanswered_core_usdc_read_raises(
+    alpha_ctx: Web3Context, btc_stubs: AnvilForkContainer, precompile: str, read: str
+):
+    # The fork's empty precompile would otherwise pass for "no USDC".
+    install_core_account(btc_stubs)
+    btc_stubs.set_code(precompile, b"")
+    with pytest.raises(CoreVenueError, match=read):
+        _venue(alpha_ctx).core_usdc()
 
 
 def test_mark_px(alpha_ctx: Web3Context, btc_stubs: AnvilForkContainer):
@@ -912,6 +986,8 @@ def test_the_tick_hedges_the_sandbox_vault(
     report = bot.tick()
 
     assert isinstance(report, TickReport)
+    # The stubbed spot balance, read through the real venue.
+    assert report.core_usdc == CORE_SPOT_USDC_DECIMAL
     assert report.spot.direction == "increase"
     assert_sent_fits_small_block(report.spot.tx)
     held = Decimal(int(vault_ubtc.call(alpha_ctx))).scaleb(-hyperevm.UBTC_DECIMALS)
