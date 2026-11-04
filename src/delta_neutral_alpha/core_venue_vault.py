@@ -385,12 +385,11 @@ class CoreVenueVault:
         That includes a `ValueError`: web3 raises one for an unparsable RPC
         answer, also after the broadcast, so a context with a signer address
         but no key reads as uncertain too (the SDK cannot tell callers whether
-        a context holds a key).
+        a context holds a key). A context with no signer raises `ValueError`
+        before anything is sent.
 
         `size` and `limit_px` must already be on the venue grid
         (`hl_precision.require_on_grid`)."""
-        if self._ctx.signer is None:
-            raise ValueError("an order needs a signing context; ctx has no signer")
         require_positive("order size", size)
         market = self._market(coin)
         require_on_grid(coin, size, limit_px, market.sz_decimals)
@@ -420,15 +419,16 @@ class CoreVenueVault:
         revert (a missing `UPDATE_MARKETS_BALANCES_ROLE`, a pending Core
         action) is a `CoreVenueError`, anything else raised while sending a
         `CoreVenueUncertainError`."""
-        if self._ctx.signer is None:
-            raise ValueError("a refresh needs a signing context; ctx has no signer")
         return self._send(
             self._plasma_vault.update_markets_balances([HYPERCORE_MARKET]),
             f"market {HYPERCORE_MARKET} refresh",
         )
 
     def _send(self, call: Call[None], what: str) -> SentTx:
-        """Send `call` signed by `ctx`, the errors split as `order` describes."""
+        """Send `call` signed by `ctx`, the errors split as `order` describes.
+        A context with no signer raises `ValueError` before anything is sent."""
+        if self._ctx.signer is None:
+            raise ValueError(f"{what} needs a signing context; ctx has no signer")
         try:
             receipt = call.send(self._ctx)
         except ContractLogicError as exc:
