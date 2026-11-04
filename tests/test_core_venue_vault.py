@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 from eth_abi.abi import decode, encode
 from eth_typing import ChecksumAddress
+from eth_utils.abi import function_signature_to_4byte_selector
 from hyperliquid.utils.constants import MAINNET_API_URL
 from ipor_fusion import (
     Amount,
@@ -584,6 +585,9 @@ def test_sent_transfer_rejects_an_amount_that_moved_nothing(usdc: object) -> Non
 CORE_WRITER = Web3.to_checksum_address("0x" + "33" * 20)
 RAW_ACTION_TOPIC = Web3.keccak(text="RawAction(address,bytes)")
 TRANSFER_TOPIC = Web3.keccak(text="Transfer(address,address,uint256)")
+ACTION_PENDING_SELECTOR = function_signature_to_4byte_selector(
+    "HyperCoreActionPending(uint64)"
+)
 # CoreWriter's action header: encoding version 1, then the 3-byte action id.
 LIMIT_ORDER_HEADER = bytes([1, 0, 0, 1])
 IOC = 3
@@ -954,15 +958,18 @@ def test_transfer_to_core_with_an_unreadable_outcome_is_uncertain(
         sandbox_venue.transfer_to_core(TRANSFER_USDC)
 
 
-def test_transfer_to_core_refused_while_one_is_pending(
-    alpha_ctx: Web3Context, sandbox_venue: CoreVenueVault
+@each_write
+def test_a_write_refused_while_a_transfer_is_pending(
+    alpha_ctx: Web3Context,
+    sandbox_venue: CoreVenueVault,
+    write: Callable[[CoreVenueVault], object],
 ):
     assert_sent_fits_small_block(sandbox_venue.transfer_to_core(TRANSFER_USDC).tx)
     assert sandbox_venue.pending_state().is_action_pending is True
     _assert_refused_before_send(
         alpha_ctx,
-        lambda: sandbox_venue.transfer_to_core(TRANSFER_USDC),
-        "to Core reverts, not sent",
+        lambda: write(sandbox_venue),
+        f"reverts, not sent: .*0x{ACTION_PENDING_SELECTOR.hex()}",
     )
 
 
