@@ -146,7 +146,11 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   reads the fuses and the SDK use, listed there; the other addresses in
   the range stay empty. A stub answers every call with one fixed value,
   whatever the input (the user, token or market); a test changes the value
-  by installing the stub again.
+  by installing the stub again. Where a fuse acts on a stubbed value, the
+  stub carries mainnet's: `tokenInfo(0).evmContract` is USDC's
+  CoreDepositWallet (`USDC_CORE_DEPOSIT_WALLET`, `tests/test_sandbox.py`):
+  the deposit fuse deposits through it and checks that its `token()` is the
+  USDC ERC-20.
   `tests/test_core_precompiles.py` checks that the SDK's `HyperCoreReader`
   reads back exactly the stubbed values.
 

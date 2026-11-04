@@ -22,6 +22,7 @@ from ipor_fusion.hypercore import (
     HyperCoreSubstrates,
     HyperCoreTokenInfo,
 )
+from web3 import Web3
 from web3.exceptions import ContractCustomError
 
 from delta_neutral_alpha import hyperevm
@@ -283,12 +284,18 @@ CORE_ACCOUNT_USDC = CORE_SPOT_USDC + CORE_PERP_ACCOUNT_VALUE_USDC
 CORE_SPOT_USDC_DECIMAL = Decimal(CORE_SPOT_USDC).scaleb(-hyperevm.USDC_DECIMALS)
 # Core wei: Core's USDC has 8 decimals, 2 more than the EVM token.
 CORE_USDC_WEI_DECIMALS = 8
+# `tokenInfo(0).evmContract` on mainnet (read 2026-11-04): USDC's
+# CoreDepositWallet. The deposit fuse deposits through it and checks that its
+# `token()` is the USDC ERC-20.
+USDC_CORE_DEPOSIT_WALLET = Web3.to_checksum_address(
+    "0x6B9E773128f453f5c2C60935Ee2DE2CBc5390A24"
+)
 USDC_TOKEN_INFO = HyperCoreTokenInfo(
     name="USDC",
     spots=(),
     deployer_trading_fee_share=0,
     deployer=ZERO_ADDRESS,
-    evm_contract=hyperevm.USDC,
+    evm_contract=USDC_CORE_DEPOSIT_WALLET,
     sz_decimals=Decimals(8),
     wei_decimals=Decimals(CORE_USDC_WEI_DECIMALS),
     evm_extra_wei_decimals=Decimals(hyperevm.USDC_DECIMALS - CORE_USDC_WEI_DECIMALS),
