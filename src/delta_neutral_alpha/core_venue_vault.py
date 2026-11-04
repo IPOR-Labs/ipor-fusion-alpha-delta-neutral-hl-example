@@ -9,15 +9,17 @@ order fuse (`HyperCoreOrderFuse`), sent by the context's signer. Beyond
 - the vault's pending-action state: the SDK's `HyperCorePendingReader`,
   through the vault's `UniversalReader`;
 - the vault's USDC on Core spot: the spot-balance precompile;
-- the refresh of market 55: the vault's `updateMarketsBalances`.
+- the refresh of market 55: the vault's `updateMarketsBalances`;
+- the transfer of the vault's USDC to Core spot: `execute` with the market-55
+  deposit fuse (`HyperCoreDepositFuse`).
 
 Every failure of a read raises `CoreVenueError` (through `hl_info.read_venue`),
 and so does a venue value that does not parse (a zero mark price, a coin Core
-names differently from the info API). A write (an order, the refresh) the
-vault or its fuse refuses raises `CoreVenueError` too; one whose outcome is
-unknown (no receipt, a transport failure) raises `CoreVenueUncertainError`.
-An argument error (a malformed address, an off-grid order, a context with no
-signer) raises `ValueError`.
+names differently from the info API). A write (an order, the refresh, a
+transfer) the vault or its fuse refuses raises `CoreVenueError` too; one whose
+outcome is unknown (no receipt, a transport failure) raises
+`CoreVenueUncertainError`. An argument error (a malformed address, an off-grid
+order, a zero transfer, a context with no signer) raises `ValueError`.
 """
 
 from __future__ import annotations
@@ -25,14 +27,16 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import TypeVar
+from typing import TypeVar, cast
 
 from eth_typing import ChecksumAddress
 from hyperliquid.info import Info
 from hyperliquid.utils.constants import MAINNET_API_URL
 from ipor_fusion import (
+    Amount,
     Call,
     ChainId,
+    HyperCoreEventDecodeError,
     Multicall3,
     PlasmaVault,
     PlasmaVaultAddress,
@@ -42,9 +46,14 @@ from ipor_fusion import (
 )
 from ipor_fusion.fuses.hypercore import (
     NATIVE_PERP_DEX,
+    HyperCoreDepositFuse,
     HyperCoreOrderFuse,
     TimeInForce,
     perp_dex_of,
+)
+from ipor_fusion.fuses.hypercore_event_decoding import (
+    HyperCoreDepositFuseEnterEvent,
+    find_hypercore_events,
 )
 from ipor_fusion.hypercore import (
     HYPERCORE_MARKET,
@@ -58,7 +67,7 @@ from ipor_fusion.hypercore import (
     precompile_index_of,
 )
 from web3.exceptions import ContractLogicError
-from web3.types import Timestamp
+from web3.types import Timestamp, TxReceipt
 
 from delta_neutral_alpha import hl_info, hyperevm
 from delta_neutral_alpha.core_scales import (
@@ -84,7 +93,9 @@ from delta_neutral_alpha.hl_precision import (
     check_sz_decimals,
     require_on_grid,
 )
+from delta_neutral_alpha.logging_config import units_to_str
 from delta_neutral_alpha.sent_tx import SentTx
+from delta_neutral_alpha.validation import require_plain_int
 
 _T = TypeVar("_T")
 
@@ -114,6 +125,20 @@ class CorePendingState:
     timeout_at: Timestamp | None
     # Core's L1 block at the read.
     current_l1_block: int
+
+
+@dataclass(frozen=True)
+class SentTransfer:
+    """A transfer of the vault's USDC to Core, mined. Says nothing about the
+    credit: Core books it later, and `pending_state` shows when."""
+
+    usdc: Amount  # what left the vault, EVM units (`USDC_DECIMALS`, 6)
+    tx: SentTx
+
+    def __post_init__(self) -> None:
+        require_plain_int("SentTransfer.usdc", self.usdc)
+        if self.usdc <= 0:
+            raise ValueError(f"SentTransfer.usdc must be > 0; got {self.usdc}")
 
 
 def _time_or_none(value: Timestamp) -> Timestamp | None:
@@ -167,6 +192,7 @@ class CoreVenueVault:
             PlasmaVaultAddress(self._vault), _PENDING_READER
         )
         self._order_fuse = HyperCoreOrderFuse(hyperevm.HYPERCORE_ORDER_FUSE)
+        self._deposit_fuse = HyperCoreDepositFuse(hyperevm.HYPERCORE_DEPOSIT_FUSE)
         self._info = info
         self._markets = {coin: self._resolve(coin) for coin in coins}
 
@@ -424,17 +450,70 @@ class CoreVenueVault:
             f"market {HYPERCORE_MARKET} refresh",
         )
 
+    def transfer_to_core(self, usdc: Amount) -> SentTransfer:
+        """Send up to `usdc` (EVM units, `USDC_DECIMALS` (6)) of the vault's
+        USDC to its Core spot balance as the vault's `execute` with the
+        market-55 deposit fuse (`HyperCoreDepositFuse`); return once mined,
+        with the amount that left the vault. Not part of `CoreVenue`: the USDC
+        is the vault's.
+
+        The fuse sends the smaller of `usdc` and the vault's USDC balance, so
+        the amount returned, read from the fuse's `HyperCoreDepositFuseEnter`
+        event, is the one to account for. A vault with no USDC sends nothing:
+        the transaction mines, and this raises `CoreVenueError`. An event that
+        does not decode raises `CoreVenueUncertainError`, as USDC may have
+        left. Other errors as for `order`; a zero amount raises `ValueError`
+        before anything is sent.
+
+        Core credits the transfer a block or more later. A fresh Core account
+        pays a 1 USDC activation fee out of its first transfer (measured on
+        mainnet); the fuse's expected credit allows for it. Until the credit
+        shows on Core spot, or the transfer times out, the vault's action is
+        pending (`pending_state`): its `execute` and `updateMarketsBalances`
+        revert."""
+        action = self._deposit_fuse.enter(token_index=USDC_TOKEN_INDEX, amount=usdc)
+        what = (
+            f"transfer of up to ${units_to_str(usdc, hyperevm.USDC_DECIMALS)} to Core"
+        )
+        receipt = self._send_receipt(self._plasma_vault.execute([action]), what)
+        tx = SentTx.from_receipt(receipt)
+        try:
+            events = [
+                event
+                for event in find_hypercore_events(receipt, "HyperCoreDepositFuseEnter")
+                if event.fuse == hyperevm.HYPERCORE_DEPOSIT_FUSE
+            ]
+        except HyperCoreEventDecodeError as exc:
+            raise CoreVenueUncertainError(
+                f"{what}: mined ({tx.tx_hash}), but its deposit event does not "
+                f"decode: {exc!r}"
+            ) from exc
+        if not events:
+            raise CoreVenueError(
+                f"{what}: mined ({tx.tx_hash}), but sent nothing: the vault "
+                "holds no USDC"
+            )
+        if len(events) > 1:
+            raise CoreVenueUncertainError(
+                f"{what}: mined ({tx.tx_hash}) with {len(events)} deposit events"
+            )
+        args = cast(HyperCoreDepositFuseEnterEvent, events[0]).args
+        return SentTransfer(usdc=args["amount"], tx=tx)
+
     def _send(self, call: Call[None], what: str) -> SentTx:
+        """Send `call` signed by `ctx` (`_send_receipt`); its hash and gas."""
+        return SentTx.from_receipt(self._send_receipt(call, what))
+
+    def _send_receipt(self, call: Call[None], what: str) -> TxReceipt:
         """Send `call` signed by `ctx`, the errors split as `order` describes.
         A context with no signer raises `ValueError` before anything is sent."""
         if self._ctx.signer is None:
             raise ValueError(f"{what} needs a signing context; ctx has no signer")
         try:
-            receipt = call.send(self._ctx)
+            return call.send(self._ctx)
         except ContractLogicError as exc:
             raise CoreVenueError(f"{what} reverts, not sent: {exc!r}") from exc
         except TransactionError as exc:
             raise CoreVenueError(f"{what} reverted on chain: {exc!r}") from exc
         except Exception as exc:
             raise CoreVenueUncertainError(f"{what}: outcome unknown: {exc!r}") from exc
-        return SentTx.from_receipt(receipt)

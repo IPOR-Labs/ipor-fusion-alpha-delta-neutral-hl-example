@@ -24,8 +24,10 @@ from eth_abi.abi import decode, encode
 from eth_typing import ChecksumAddress
 from hyperliquid.utils.constants import MAINNET_API_URL
 from ipor_fusion import (
+    Amount,
     Call,
     Decimals,
+    HyperCoreEventDecodeError,
     Multicall3,
     Roles,
     TransactionError,
@@ -36,6 +38,7 @@ from ipor_fusion.hypercore import (
     HYPERCORE_MARKET,
     USDC_TOKEN_INDEX,
     HyperCoreAccountMarginSummary,
+    HyperCoreActionClass,
     HyperCoreAsset,
     HyperCoreClientOrderId,
     HyperCorePerpAssetInfo,
@@ -57,7 +60,7 @@ from delta_neutral_alpha.core_venue import (
     CoreVenueUncertainError,
     VenuePerpPosition,
 )
-from delta_neutral_alpha.core_venue_vault import CoreVenueVault
+from delta_neutral_alpha.core_venue_vault import CoreVenueVault, SentTransfer
 from delta_neutral_alpha.perp_leg import PerpLeg
 from delta_neutral_alpha.provisioning import USD6
 from delta_neutral_alpha.spot_leg import SpotLeg
@@ -70,9 +73,11 @@ from tests.conftest import (
     assert_sent_fits_small_block,
 )
 from tests.constants import TEST_WALLET
+from tests.forked_context import ForkedWeb3Context
 from tests.core_stubs import (
     BTC_SZ_DECIMALS,
     STUB_CLOID,
+    STUB_TX,
     FakeFundingInfo,
     funding_entry,
     funding_record,
@@ -81,6 +86,7 @@ from tests.test_config import env
 from tests.test_sandbox import (
     CORE_ACCOUNT_USDC,
     CORE_SPOT_USDC_DECIMAL,
+    USDC_CORE_DEPOSIT_WALLET,
     USDC_TOKEN_INFO,
     install_core_account,
 )
@@ -563,10 +569,21 @@ def test_funding_since_reads_the_ledger(
     assert info.calls == [(VAULT, 500), (VAULT, 1_000)]
 
 
+@pytest.mark.parametrize(
+    "usdc", [0, -1, 1.0, True], ids=["zero", "negative", "float", "bool"]
+)
+def test_sent_transfer_rejects_an_amount_that_moved_nothing(usdc: object) -> None:
+    # A mined transfer that moved nothing is the venue's refusal, never a
+    # SentTransfer.
+    with pytest.raises(ValueError, match="SentTransfer.usdc"):
+        SentTransfer(usdc=usdc, tx=STUB_TX)  # type: ignore[arg-type]
+
+
 # orders
 
 CORE_WRITER = Web3.to_checksum_address("0x" + "33" * 20)
 RAW_ACTION_TOPIC = Web3.keccak(text="RawAction(address,bytes)")
+TRANSFER_TOPIC = Web3.keccak(text="Transfer(address,address,uint256)")
 # CoreWriter's action header: encoding version 1, then the 3-byte action id.
 LIMIT_ORDER_HEADER = bytes([1, 0, 0, 1])
 IOC = 3
@@ -579,6 +596,8 @@ SIZE_INT = 30_000  # SIZE at 1e8
 SELL_PX = Decimal("99000")
 SELL_PX_INT = 9_900_000_000_000  # SELL_PX at 1e8
 BUY_PX = Decimal("101000")
+# $100: well under the vault's USDC, so the deposit fuse sends all of it.
+TRANSFER_USDC = Amount(100 * 10**hyperevm.USDC_DECIMALS)
 # Distinct from the trading stubs' L1 block, so its read-back is this test's.
 L1_BLOCK = 4_321_987
 
@@ -620,16 +639,39 @@ def failing_send(monkeypatch: pytest.MonkeyPatch) -> Callable[[Exception], list[
     return install
 
 
-def _raw_actions(ctx: Web3Context, tx_hash: str) -> list[tuple[str, bytes]]:
-    """(user, action) of every CoreWriter `RawAction` the transaction logged."""
+def _logs(ctx: Web3Context, tx_hash: str, address: str, topic: bytes) -> list[Any]:
+    """Every log `address` emitted with `topic` in the transaction."""
     receipt = ctx.web3.eth.get_transaction_receipt(tx_hash)  # pyright: ignore[reportArgumentType]
     return [
-        (
-            Web3.to_checksum_address(log["topics"][1][-20:]),
-            decode(["bytes"], log["data"])[0],
-        )
+        log
         for log in receipt["logs"]
-        if log["address"] == CORE_WRITER and log["topics"][0] == RAW_ACTION_TOPIC
+        if log["address"] == address and log["topics"][0] == topic
+    ]
+
+
+def _topic_address(topic: bytes) -> str:
+    return Web3.to_checksum_address(topic[-20:])
+
+
+def _raw_actions(ctx: Web3Context, tx_hash: str) -> list[tuple[str, bytes]]:
+    """(user, action) of every CoreWriter `RawAction` the transaction logged."""
+    return [
+        (_topic_address(log["topics"][1]), decode(["bytes"], log["data"])[0])
+        for log in _logs(ctx, tx_hash, CORE_WRITER, RAW_ACTION_TOPIC)
+    ]
+
+
+def _usdc_transfers(ctx: Web3Context, tx_hash: str) -> list[tuple[str, str, int]]:
+    """(from, to, value) of every USDC `Transfer` the transaction logged. Read
+    from the token's own logs, independently of the fuse event the venue
+    decodes."""
+    return [
+        (
+            _topic_address(log["topics"][1]),
+            _topic_address(log["topics"][2]),
+            decode(["uint256"], log["data"])[0],
+        )
+        for log in _logs(ctx, tx_hash, hyperevm.USDC, TRANSFER_TOPIC)
     ]
 
 
@@ -648,11 +690,24 @@ def _assert_refused_before_send(
     assert _nonce(ctx) == nonce
 
 
-# Each venue write, called with valid arguments, for the error-path tests both
-# writes share.
+def _assert_rejected_before_send(
+    ctx: Web3Context, write: Callable[[], object], match: str
+) -> None:
+    """`write` raises a caller bug (`ValueError`, never a venue error) and
+    sends nothing."""
+    nonce = _nonce(ctx)
+    with pytest.raises(ValueError, match=match) as caught:
+        write()
+    assert not isinstance(caught.value, CoreVenueError)
+    assert _nonce(ctx) == nonce
+
+
+# Each venue write, called with valid arguments, for the error-path tests every
+# write shares.
 WRITES: dict[str, Callable[[CoreVenueVault], object]] = {
     "order": lambda venue: venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID),
     "refresh": lambda venue: venue.refresh_core_market(),
+    "transfer to Core": lambda venue: venue.transfer_to_core(TRANSFER_USDC),
 }
 each_write = pytest.mark.parametrize(
     "write", list(WRITES.values()), ids=list(WRITES.keys())
@@ -817,6 +872,110 @@ def test_refresh_refused_is_certain(
     )
 
 
+def test_transfer_to_core_sends_the_vault_s_usdc(
+    alpha_ctx: Web3Context, funded_sandbox: Sandbox, sandbox_venue: CoreVenueVault
+):
+    vault_usdc = funded_sandbox.usdc.balance_of(funded_sandbox.instance.plasma_vault)
+    before = vault_usdc.call(alpha_ctx)
+    sent = sandbox_venue.transfer_to_core(TRANSFER_USDC)
+    tx = assert_sent_fits_small_block(sent.tx)
+    assert sent.usdc == TRANSFER_USDC
+    assert before - vault_usdc.call(alpha_ctx) == TRANSFER_USDC
+    assert _usdc_transfers(alpha_ctx, tx.tx_hash) == [
+        (sandbox_venue.account_address, USDC_CORE_DEPOSIT_WALLET, TRANSFER_USDC)
+    ]
+    # The stubbed Core spot balance never shows the credit, so the transfer
+    # waits for it until its timeout.
+    state = sandbox_venue.pending_state()
+    assert state.is_action_pending is True
+    assert state.action_class == HyperCoreActionClass.TRANSFER
+    assert state.timeout_at is not None
+
+
+def test_transfer_to_core_sends_at_most_the_vault_s_usdc(
+    alpha_ctx: Web3Context, funded_sandbox: Sandbox, sandbox_venue: CoreVenueVault
+):
+    vault_usdc = funded_sandbox.usdc.balance_of(funded_sandbox.instance.plasma_vault)
+    held = vault_usdc.call(alpha_ctx)
+    sent = sandbox_venue.transfer_to_core(Amount(held + 1))
+    tx = assert_sent_fits_small_block(sent.tx)
+    # What left the vault, as the venue reports it and as the token logged it.
+    assert sent.usdc == held
+    assert vault_usdc.call(alpha_ctx) == 0
+    assert _usdc_transfers(alpha_ctx, tx.tx_hash) == [
+        (sandbox_venue.account_address, USDC_CORE_DEPOSIT_WALLET, held)
+    ]
+
+
+def test_transfer_to_core_from_a_vault_with_no_usdc_is_a_refusal(
+    anvil: AnvilForkContainer,
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    sandbox_venue: CoreVenueVault,
+):
+    vault = funded_sandbox.instance.plasma_vault
+    vault_usdc = funded_sandbox.usdc.balance_of(vault)
+    anvil.set_balance(vault, 10**19)  # gas for the impersonated vault
+    as_vault = ForkedWeb3Context.from_url(url=anvil.http_url, impersonate=vault)
+    funded_sandbox.usdc.transfer(TEST_WALLET, vault_usdc.call(alpha_ctx)).send(as_vault)
+    assert vault_usdc.call(alpha_ctx) == 0
+    # The fuse returns early: the transaction mines and moves nothing, so
+    # nothing goes pending either.
+    with pytest.raises(CoreVenueError, match="sent nothing") as caught:
+        sandbox_venue.transfer_to_core(TRANSFER_USDC)
+    assert not isinstance(caught.value, CoreVenueUncertainError)
+    assert sandbox_venue.pending_state().is_action_pending is False
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param(
+            HyperCoreEventDecodeError("malformed"), id="event does not decode"
+        ),
+        pytest.param(2, id="two deposit events"),
+    ],
+)
+def test_transfer_to_core_with_an_unreadable_outcome_is_uncertain(
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox_venue: CoreVenueVault,
+    events: Exception | int,
+):
+    # Mined, and the USDC has left: what moved is unknown, never refused.
+    real = core_venue_vault.find_hypercore_events
+
+    def find(receipt: TxReceipt, name: str) -> list[Any]:
+        if isinstance(events, Exception):
+            raise events
+        return real(receipt, name) * events
+
+    monkeypatch.setattr(core_venue_vault, "find_hypercore_events", find)
+    with pytest.raises(CoreVenueUncertainError, match="mined"):
+        sandbox_venue.transfer_to_core(TRANSFER_USDC)
+
+
+def test_transfer_to_core_refused_while_one_is_pending(
+    alpha_ctx: Web3Context, sandbox_venue: CoreVenueVault
+):
+    assert_sent_fits_small_block(sandbox_venue.transfer_to_core(TRANSFER_USDC).tx)
+    assert sandbox_venue.pending_state().is_action_pending is True
+    _assert_refused_before_send(
+        alpha_ctx,
+        lambda: sandbox_venue.transfer_to_core(TRANSFER_USDC),
+        "to Core reverts, not sent",
+    )
+
+
+def test_transfer_to_core_of_zero_sends_nothing(
+    alpha_ctx: Web3Context, sandbox_venue: CoreVenueVault
+):
+    _assert_rejected_before_send(
+        alpha_ctx,
+        lambda: sandbox_venue.transfer_to_core(Amount(0)),
+        "amount must be greater than zero",
+    )
+
+
 @each_write
 @pytest.mark.parametrize(
     "failure",
@@ -861,11 +1020,11 @@ def test_order_a_bad_argument_sends_nothing(
 ):
     # Even where the fuse would refuse it too: a refusal it reports after an
     # asynchronous send would reach nobody.
-    nonce = _nonce(alpha_ctx)
-    with pytest.raises(ValueError, match=match) as caught:
-        sandbox_venue.order("BTC", False, size, limit_px, cloid=cloid)
-    assert not isinstance(caught.value, CoreVenueError)
-    assert _nonce(alpha_ctx) == nonce
+    _assert_rejected_before_send(
+        alpha_ctx,
+        lambda: sandbox_venue.order("BTC", False, size, limit_px, cloid=cloid),
+        match,
+    )
 
 
 def test_order_refuses_a_coin_not_resolved(

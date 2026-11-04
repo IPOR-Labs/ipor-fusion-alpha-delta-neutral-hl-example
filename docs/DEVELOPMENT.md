@@ -421,6 +421,22 @@ of it.
     `updateMarketsBalances([55])` signed by `ctx`. Its errors split as
     `order`'s: a revert is `CoreVenueError`, an unknown outcome
     `CoreVenueUncertainError`.
+  - Also beyond `CoreVenue`: `transfer_to_core(usdc)`, up to `usdc` of
+    the vault's USDC (EVM units, `USDC_DECIMALS` (6)) to its Core spot
+    balance: `execute` with the market-55 deposit fuse
+    (`HyperCoreDepositFuse`), signed by `ctx`. The fuse sends the smaller
+    of `usdc` and the vault's USDC balance, so the method returns a
+    `SentTransfer` with the amount that left the vault, read from the
+    fuse's `HyperCoreDepositFuseEnter` event (the SDK's
+    `find_hypercore_events`). Errors as `order`'s, plus two after the
+    transaction mines: a vault with no USDC sends nothing
+    (`CoreVenueError`), and an event that does not decode is
+    `CoreVenueUncertainError` (USDC may have left).
+  - Core credits a transfer a block or more later. A fresh Core account
+    pays a 1 USDC activation fee out of its first transfer (measured on
+    mainnet); the fuse's expected credit allows for it. Until the credit
+    shows on Core spot, or the transfer times out, the vault's action is
+    pending: `execute` and `updateMarketsBalances` revert.
   - Build it with `CoreVenueVault.from_vault(ctx, vault, coins)`; HyperEVM
     mainnet only (by chain id, so an anvil fork of it passes).
   - On a fork, orders stay on the fork (no node relays them to Core), and
