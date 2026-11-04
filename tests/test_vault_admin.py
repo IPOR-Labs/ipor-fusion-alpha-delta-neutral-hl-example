@@ -807,7 +807,7 @@ def warsaw():
     time.tzset()
 
 
-# The converged vault's accounting: idle and the spot market cached at $43.53
+# The hedged vault's accounting: idle and the spot market cached at $43.53
 # (the leg is worth $43.5124 now); 86 shares.
 TOTALS = VaultTotals(
     total_assets=87_031_931,
@@ -961,7 +961,9 @@ def field(text: str, label: str) -> str:
     return value
 
 
-def test_the_status_of_a_converged_vault(warsaw: None):
+def test_the_status_of_a_hedged_vault(warsaw: None):
+    # Hedged, not at the margin rule's targets: D = $131.47 (idle $43.50,
+    # spot $43.51, margin $42.96, core spot $1.50), so S = $109.56.
     text = format_status(status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING))
     assert text == (
         "vault\n"
@@ -973,14 +975,16 @@ def test_the_status_of_a_converged_vault(warsaw: None):
         "\n"
         "spot\n"
         "  held:            0.00051664 UBTC ($43.51)\n"
-        "  target:          0.00051657 UBTC\n"
+        "  target:          0.00130087 UBTC\n"
         "  BTC:             $84,221.87\n"
         "\n"
         "hedge\n"
         "  short:           0.00051000 BTC ($42.95)\n"
         "  delta:           $0.56 spot ahead\n"
         "  margin:          $42.96\n"
+        "  margin target:   $21.91\n"
         "  core spot:       $1.50\n"
+        "  deployable:      $131.47\n"
         "  funding:         +$0.0010, 3 payments since 2026-09-29 13:00\n"
         "\n"
         "withdrawal\n"
@@ -1025,9 +1029,19 @@ def test_format_usd_rounds_half_cents_as_the_json_does(
 
 
 def test_a_flat_vault_has_no_delta_direction():
-    text = format_status(status(0, "0"))
+    text = format_status(status(0, "0", margin=Decimal(0), core_usdc=Decimal(0)))
     assert field(text, "delta") == "$0.00"
     assert field(text, "target") == "0.00000000 UBTC"
+    assert field(text, "deployable") == "$0.00"
+    assert field(text, "margin target") == "$0.00"
+
+
+def test_an_account_below_zero_shows_no_negative_target():
+    """`D` is shown signed; the targets it splits into are never negative."""
+    fields = status_fields(status(0, "0", idle=10_000_000, margin=Decimal("-100")))
+    assert fields["deployable_usd"] == "-88.50"
+    assert fields["margin_target_usd"] == "0.00"
+    assert fields["spot_target_ubtc"] == "0.00000000"
 
 
 def test_a_short_bigger_than_the_spot_is_hedge_ahead():
@@ -1035,8 +1049,8 @@ def test_a_short_bigger_than_the_spot_is_hedge_ahead():
     assert field(text, "delta") == "$0.56 hedge ahead"
 
 
-def test_the_status_fields_of_a_converged_vault(warsaw: None):
-    """The numbers of `test_the_status_of_a_converged_vault`, as JSON
+def test_the_status_fields_of_a_hedged_vault(warsaw: None):
+    """The numbers of `test_the_status_of_a_hedged_vault`, as JSON
     carries them; times in UTC whatever the local zone."""
     fields = status_fields(
         status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING)
@@ -1059,9 +1073,11 @@ def test_the_status_fields_of_a_converged_vault(warsaw: None):
         "perp_short_btc": "0.00051000",
         "perp_short_usd": "42.95",
         "spot_ahead_usd": "0.56",
-        "spot_target_ubtc": "0.00051657",
+        "spot_target_ubtc": "0.00130087",
         "margin_usd": "42.96",
         "core_usdc": "1.50000000",
+        "deployable_usd": "131.47",
+        "margin_target_usd": "21.91",
         "btc_usd": "84221.87",
         "funding_usdc": "0.001029",
         "funding_payments": 3,
@@ -1101,6 +1117,8 @@ FIELD_LABELS: dict[str, str | None] = {
     "spot_target_ubtc": "target",
     "margin_usd": "margin",
     "core_usdc": "core spot",
+    "deployable_usd": "deployable",
+    "margin_target_usd": "margin target",
     "btc_usd": "BTC",
     "funding_usdc": "funding",
     "funding_payments": "funding",
@@ -1699,7 +1717,7 @@ def test_status_reads_what_the_tick_reads():
     spot, venue, status_core = *legs(), core()
     read = read_stub_status(spot, venue, status_core)
     assert read.spot_ahead_usd == report.spot_ahead_usd == Fraction(30)
-    assert read.target_ubtc == report.target_ubtc
+    assert read.targets == report.targets
     assert read.margin_usd == report.margin_usd
     assert read.core_usdc == report.core_usdc == Decimal("7.5")
     assert status_core.read_methods == tick_core.read_methods
@@ -1784,7 +1802,7 @@ def test_since_defaults_to_the_whole_ledger():
 USD_WAD = 10**18
 # The vault's USDC price, from its price manager: $1, normalized to WAD.
 ONE_DOLLAR = Price(asset=hyperevm.USDC, amount=Amount(USD_WAD), decimals=Decimals(18))
-# The Core account the converged vault holds now: $10.25 (a fraction of a unit
+# The Core account the hedged vault holds now: $10.25 (a fraction of a unit
 # beyond it, which the refresh drops), cached at 0.
 CORE_USD_WAD = 10_250_000 * 10**12 + 123_456_789_012
 # `status`'s spot leg now, $43.5123869...: 17,614 units and a fraction

@@ -69,15 +69,17 @@ from web3.types import RPCEndpoint, Timestamp
 
 from delta_neutral_alpha import hl_info, hyperevm
 from delta_neutral_alpha.alpha_bot import (
-    SPOT_SHARE,
+    MARGIN_LEVERAGE,
+    CapitalTargets,
     CoreAccountProtocol,
     SpotLegProtocol,
     action_class_name,
+    capital_targets,
     core_venue_from_config,
     format_btc,
     pending_fields,
     spot_leg_from_config,
-    target_ubtc,
+    target_fields,
 )
 from delta_neutral_alpha.config import (
     ConfigError,
@@ -1197,12 +1199,15 @@ class Status:
         )
 
     @property
-    def target_ubtc(self) -> Amount:
-        return target_ubtc(
+    def targets(self) -> CapitalTargets:
+        """As `AlphaBot.tick` step 5 computes them from the same reads."""
+        return capital_targets(
             self.idle_usdc,
             self.held_ubtc,
             self.usdc_per_ubtc,
-            SPOT_SHARE,
+            core_usdc=self.core_usdc,
+            margin_usd=self.margin_usd,
+            margin_leverage=MARGIN_LEVERAGE,
             usdc_decimals=self.usdc_decimals,
             ubtc_decimals=self.ubtc_decimals,
         )
@@ -1417,7 +1422,7 @@ def format_total_assets(status: Status) -> str:
 
 def format_spot(status: Status) -> str:
     held = units_to_str(int(status.held_ubtc), status.ubtc_decimals)
-    target = units_to_str(int(status.target_ubtc), status.ubtc_decimals)
+    target = units_to_str(int(status.targets.spot_target_ubtc), status.ubtc_decimals)
     return format_section(
         "spot",
         [
@@ -1430,13 +1435,16 @@ def format_spot(status: Status) -> str:
 
 def format_hedge(status: Status) -> str:
     short = f"{format_btc(status.short_btc)} BTC ({format_usd(status.short_usd)})"
+    targets = status.targets
     return format_section(
         "hedge",
         [
             format_field("short", short),
             format_field("delta", format_delta(status.spot_ahead_usd)),
             format_field("margin", format_usd(status.margin_usd)),
+            format_field("margin target", format_usd(targets.margin_target_usd)),
             format_field("core spot", format_usd(status.core_usdc)),
+            format_field("deployable", format_usd(targets.deployable_usd)),
             format_field("funding", format_funding(status.funding)),
         ],
     )
@@ -1636,9 +1644,12 @@ def status_fields(status: Status) -> dict[str, object]:
         "perp_short_usd": usd_to_str(status.short_usd),
         # Positive is spot ahead (net long), negative hedge ahead.
         "spot_ahead_usd": usd_to_str(status.spot_ahead_usd),
-        "spot_target_ubtc": units_to_str(int(status.target_ubtc), status.ubtc_decimals),
+        "spot_target_ubtc": units_to_str(
+            int(status.targets.spot_target_ubtc), status.ubtc_decimals
+        ),
         "margin_usd": usd_to_str(status.margin_usd),
         "core_usdc": decimal_to_str(status.core_usdc),
+        **target_fields(status.targets),
         "btc_usd": usd_to_str(status.usdc_per_ubtc),
         # Exact: an hourly payment on a small hedge is a fraction of a cent.
         "funding_usdc": decimal_to_str(sum((e.usdc for e in funding), Decimal(0))),

@@ -234,10 +234,19 @@ changing the strategy. What a tick does, step by step, is in
   performance fee makes a redeem pay less than the quote after a gain.
   `test_the_quote_is_the_total_the_vault_s_refresh_stores` holds the
   quote to the vault's own refresh.
-- Spot target: `target_ubtc`, `SPOT_SHARE` of idle USDC plus the spot's
-  value. A fixed point, not a ratchet: a swap moves value between the two
-  terms and leaves the sum alone. The share is a parameter; change it at
-  the call site.
+- Targets: `capital_targets` (the margin rule), a pure function returning
+  `CapitalTargets`: `D` (idle USDC + the spot's value + `core_usdc` + the
+  Core account's value), `S = D x L / (L + 1)`, `M = S / L` and `S` in
+  UBTC, floored; exact `Fraction`s. `D` is signed (status passes an
+  unfunded account's value as it is); `S` and `M` use `max(D, 0)`. A fixed
+  point, not a ratchet: a swap or a transfer to Core moves value between
+  the terms and leaves the sum alone. `L` is a parameter
+  (`MARGIN_LEVERAGE`, 5, at the call site). `core_usdc` and the account's
+  value are added as separate balances, as Core keeps them apart in its
+  standard account mode. `vault-admin status` (`Status.targets`) calls it
+  on the same reads. Only `S` is acted on: no step moves USDC to the
+  margin yet, so until one does, the spot leg spends idle USDC down to
+  zero and the margin stays where the deployment left it.
 - The spot leg may not outrun the hedge: an increase waits while the spot
   is ahead by more than `AppConfig.max_hedge_lag_usd`. That is the perp
   leg's `min_trade_usd`: a smaller delta is one the perp leg will not

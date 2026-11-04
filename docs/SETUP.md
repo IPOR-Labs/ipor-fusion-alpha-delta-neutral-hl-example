@@ -185,7 +185,9 @@ and the rest at any time.
     pending Core action, below), `spot` (UBTC held and its USD value, the
     spot target, the BTC feed price), `hedge` (the short in BTC and USD,
     the delta: "spot ahead" = net long, "hedge ahead" = net short; the
-    Core margin; the Core spot USDC; the funding), `withdrawal` (below).
+    Core margin and its target; the Core spot USDC; the deployable
+    capital; the funding), `withdrawal` (below). The targets follow the
+    margin rule (tick step 5, [Running](#running)).
     Every USD value is at the vault's feed price, the price the tick
     measures the delta at. A field with nothing to show reads `none`, so
     the layout stays the same.
@@ -245,7 +247,7 @@ and the rest at any time.
       balance), `cache_drift_usd`, `total_supply_shares`,
       `share_price_usdc`, `spot_ubtc`, `spot_usd`, `perp_short_btc`,
       `perp_short_usd`, `spot_ahead_usd`, `spot_target_ubtc`, `margin_usd`,
-      `core_usdc`, `btc_usd`, then
+      `core_usdc`, `deployable_usd`, `margin_target_usd`, `btc_usd`, then
       `funding_usdc` (the exact signed sum), `funding_payments` and
       `funding_since` (RFC 3339 UTC, `null` without payments), then
       `withdraw_manager_configured`, `withdraw_request_shares`,
@@ -403,7 +405,9 @@ against the WithdrawManager the vault names. Each runs `verify` first, as
   and the alpha bot may deploy it in the meantime.
 - Limit of the current code: a withdrawal is paid from idle USDC only.
   Nothing unwinds the legs for it, so a withdrawal can take at most the
-  vault's idle USDC.
+  vault's idle USDC, and the margin rule (tick step 5) deploys that down
+  to about zero: once the legs have converged, a withdrawal waits until
+  they are unwound.
 
 ### Small and big blocks
 
@@ -466,8 +470,19 @@ Start the alpha bot; what startup checks; what a tick does and logs.
   3. read the short;
   4. read the vault: idle USDC, UBTC held, the BTC price from the vault's
      own price oracle;
-  5. spot target: `SPOT_SHARE` (half) of idle USDC plus the UBTC's value.
-     The other half stays idle: it stands for the margin on Hyper Core;
+  5. targets, by the margin rule. Deployable capital `D` = idle USDC +
+     the UBTC's value + the Core spot USDC + the Core account's value
+     (signed: below zero when the account is; `S` and `M` are then 0). Spot
+     target `S = D x L / (L + 1)`, margin target `M = S / L`, with `L` =
+     `MARGIN_LEVERAGE` (5): the short, as large as the spot, is backed by
+     margin as if at 5x, whatever leverage Core holds it at (5/6 spot, 1/6
+     margin). A swap or a transfer to Core leaves `D` alone; a deposit, a
+     price move, the hedge's PnL and funding move it. Only `S` is acted on:
+     nothing moves USDC to Core's margin yet, so `M` is logged
+     (`margin_target_usd`) to show the gap. **Not safe with real money:**
+     the short grows with the spot against the margin the deployment left,
+     at any leverage. **Planned:** a margin step before the spot step, which
+     tops the margin up to `M` first;
   6. if the spot leg is ahead of the short by more than
      `PERP_MIN_TRADE_USD` ($10), it may not grow this tick (it may shrink);
   7. spot leg: at most one swap towards the target, at most
@@ -547,6 +562,8 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `refresh_gas_used` | gas used by that transaction; `null` with no refresh. Must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
 | `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
 | `core_usdc` | the vault's USDC on Core spot, exact to Core's wei decimals for USDC (`weiDecimals`, 8): deposited, not yet margin. |
+| `deployable_usd` | `D` of step 5: the capital the targets split. Jumps: a deposit or a withdrawal; drifts: the BTC price, the hedge's PnL and funding. Negative only with the Core account below zero (`vault-admin status`; the tick refuses an unfunded account). |
+| `margin_target_usd` | `M` of step 5. `margin_usd` well below it: the margin is short of the rule (not topped up yet). |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |
 | `spot_gas_used` | gas used by that transaction; `null` with no swap. A swap batch costs about `GAS_PER_BATCH` (1.6M), near the small-block limit ([Small and big blocks](#small-and-big-blocks)). |
 

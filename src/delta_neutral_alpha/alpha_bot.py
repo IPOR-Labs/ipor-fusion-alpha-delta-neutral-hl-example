@@ -1,6 +1,6 @@
 """The delta-neutral strategy tick.
 
-One tick: read the world, aim the spot leg at `SPOT_SHARE` of the vault's
+One tick: read the world, aim the spot leg at its share of the vault's
 deployable capital, let it take at most one bounded step, hedge the spot the
 vault actually ended up holding, and log what happened. Nothing here
 remembers anything between ticks -- both legs re-read their venue every call,
@@ -13,12 +13,15 @@ A tick first asks whether the vault has a Core action pending, and does
 nothing else while one is: the vault's `execute` reverts for everyone until
 it settles, so any step would only fail. The next tick asks again.
 
-Half the capital, not all of it: the spot leg's USD counterpart is the margin
-already sitting on Hyper Core behind the hedge, and moving money from the vault
-to Core is not something this service does yet. Targeting half makes the split
-a fixed point -- as spot grows, idle shrinks, and the target settles where the
-two are equal -- so a deposit raises the target and gets deployed over the
-following ticks without anything having to track that it arrived.
+The split is the margin rule: deployable capital `D` is everything the vault
+holds on both venues (idle USDC, the UBTC's value, USDC on Core spot, the
+perp account's value), the spot target is `S = D * L / (L + 1)` and the
+margin target `M = S / L`, with `L` = `MARGIN_LEVERAGE`. So the short, as
+large as the spot, is backed by margin as if at `L`x, whatever leverage Core
+holds it at. A swap or a transfer between the venues moves value between
+the terms of `D` and leaves it alone, so the targets are a fixed point: a
+deposit raises them and gets deployed over the following ticks without
+anything having to track that it arrived.
 """
 
 from __future__ import annotations
@@ -49,9 +52,11 @@ from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
 from delta_neutral_alpha.sent_tx import SentTx
 from delta_neutral_alpha.spot_leg import OnChainCapOnlyGuard, SpotLeg, StepReport
 
-# Share of deployable capital held as spot UBTC. The rest stays idle as the
-# accounting counterpart of the perp margin pre-funded on Hyper Core.
-SPOT_SHARE = Fraction(1, 2)
+# The leverage the margin rule sizes the margin at: margin target = spot
+# target / 5, and the short matches the spot. Below Core's default for BTC
+# (cross, 20x; at most 40x), so once the margin is at its target the short
+# sits well clear of liquidation whatever leverage Core holds it at.
+MARGIN_LEVERAGE = 5
 
 # Gas headroom warning. One swapper batch costs ~1.6M gas, measured on the
 # fork; warn while there is still time to top up rather than at zero, because
@@ -132,6 +137,20 @@ class RefreshReport:
 
 
 @dataclass(frozen=True)
+class CapitalTargets:
+    """The margin rule's split of the vault's capital (`capital_targets`).
+
+    `margin_target_usd` is what the perp account's value should be; nothing
+    tops it up yet, but logging it shows the margin gap."""
+
+    deployable_usd: Fraction  # D
+    spot_target_usd: Fraction  # S
+    margin_target_usd: Fraction  # M
+    # S in UBTC, floored: what the spot leg steps towards.
+    spot_target_ubtc: Amount
+
+
+@dataclass(frozen=True)
 class TickReport:
     """What one tick saw and what each leg did with it.
 
@@ -141,7 +160,7 @@ class TickReport:
 
     idle_usdc: Amount
     held_ubtc: Amount
-    target_ubtc: Amount
+    targets: CapitalTargets
     usdc_per_ubtc: Fraction
     margin_usd: Decimal
     core_usdc: Decimal
@@ -160,32 +179,46 @@ class TickReport:
     refresh: RefreshReport | None
 
 
-def target_ubtc(
+def capital_targets(
     idle_usdc: Amount,
     held_ubtc: Amount,
     usdc_per_ubtc: Fraction,
-    spot_share: Fraction,
+    core_usdc: Decimal,
+    margin_usd: Decimal,
+    margin_leverage: int,
     usdc_decimals: int,
     ubtc_decimals: int,
-) -> Amount:
-    """Where the spot leg should be: `spot_share` of the deployable capital.
+) -> CapitalTargets:
+    """The margin rule (module docstring): `D`, then `S` and `M` from it.
 
-    Deployable is idle USDC plus what the spot position is already worth, so
-    the target is a fixed point rather than a ratchet: buying moves value from
-    one side of the sum to the other and leaves the total alone, and only a
-    deposit or a price move shifts it.
+    `D` counts every place the vault's capital sits, so the targets are a
+    fixed point rather than a ratchet: buying UBTC or moving USDC to Core
+    shifts value between the terms and leaves the sum alone; only a deposit,
+    a withdrawal, a price move or the hedge's PnL and funding shift it.
+    `core_usdc` and `margin_usd` are added as separate balances, as Core
+    keeps spot and perp collateral apart in its standard account mode; an
+    account mode that pools them would count that USDC twice.
 
-    Taking the share as a parameter keeps this a function of its inputs alone
-    and puts the choice of share at the call site, so when the share comes to
-    be computed per deployment only the caller changes.
+    Taking the leverage as a parameter keeps this a function of its inputs
+    alone and puts the choice at the call site.
 
-    Exact rationals throughout, and floored at the end -- the result feeds a
-    swap size, where a float's rounding would show up as a step that misses
-    its own trade floor by a satoshi."""
+    Exact rationals throughout, and the UBTC target floored at the end -- it
+    feeds a swap size, where a float's rounding would show up as a step that
+    misses its own trade floor by a satoshi."""
     idle_usd = Fraction(int(idle_usdc), 10**usdc_decimals)
     held_usd = Fraction(int(held_ubtc), 10**ubtc_decimals) * usdc_per_ubtc
-    wanted_usd = (idle_usd + held_usd) * spot_share
-    return Amount(int(wanted_usd / usdc_per_ubtc * 10**ubtc_decimals))
+    deployable_usd = idle_usd + held_usd + Fraction(core_usdc) + Fraction(margin_usd)
+    # `D` stays signed, the targets do not: `vault-admin status` passes an
+    # unfunded account's value, which can be below zero.
+    spot_usd = (
+        max(deployable_usd, Fraction(0)) * margin_leverage / (margin_leverage + 1)
+    )
+    return CapitalTargets(
+        deployable_usd=deployable_usd,
+        spot_target_usd=spot_usd,
+        margin_target_usd=spot_usd / margin_leverage,
+        spot_target_ubtc=Amount(int(spot_usd / usdc_per_ubtc * 10**ubtc_decimals)),
+    )
 
 
 def format_btc(value: Decimal) -> str:
@@ -254,6 +287,7 @@ def tick_fields(
         # Exact, as `idle_usdc`: USDC to Core's wei precision (`weiDecimals`;
         # USDC: 8).
         "core_usdc": decimal_to_str(report.core_usdc),
+        **target_fields(report.targets),
         "btc_usd": usd_to_str(report.usdc_per_ubtc),
         # The unhedged delta is the strategy's whole point, so it is always
         # there. Positive is spot ahead (net long), negative hedge ahead (net
@@ -266,6 +300,17 @@ def tick_fields(
         **_spot_fields(report.spot, report.usdc_per_ubtc, spot_decimals),
         **_perp_fields(report.perp),
         **_refresh_fields(report.refresh),
+    }
+
+
+def target_fields(targets: CapitalTargets) -> dict[str, object]:
+    """The margin rule's `D` and `M`, under the tick event's names;
+    `vault-admin status` uses them too. `S` is logged apart, as
+    `spot_target_ubtc`: in the tick from the spot leg's step report (the
+    target after the hold-back), in `status_fields` from `Status.targets`."""
+    return {
+        "deployable_usd": usd_to_str(targets.deployable_usd),
+        "margin_target_usd": usd_to_str(targets.margin_target_usd),
     }
 
 
@@ -435,7 +480,7 @@ class AlphaBot:
            USDC;
         3. read the hedge;
         4. read the vault -- idle USDC, spot position, price;
-        5. compute the spot target, `SPOT_SHARE` of deployable capital;
+        5. compute the targets by the margin rule (`capital_targets`);
         6. hold that target back if the hedge is too far behind;
         7. step the spot leg toward it;
         8. re-read the spot position and step the perp leg at it;
@@ -475,15 +520,22 @@ class AlphaBot:
         held_ubtc = self._spot.read_position_ubtc()
         usdc_per_ubtc = self._spot.usdc_per_ubtc()
 
-        # Step 5. Compute the spot target, SPOT_SHARE of deployable capital.
-        target = target_ubtc(
+        # Step 5. Compute the targets by the margin rule, from step 2's and
+        # step 4's reads. Only the spot target is acted on: nothing tops the
+        # margin up, so the short grows against the margin the deployment
+        # left, at any leverage. Not safe with real money until a margin
+        # step runs before the spot step.
+        targets = capital_targets(
             idle_usdc,
             held_ubtc,
             usdc_per_ubtc,
-            SPOT_SHARE,
+            core_usdc=core_usdc,
+            margin_usd=margin_usd,
+            margin_leverage=MARGIN_LEVERAGE,
             usdc_decimals=self._config.spot.usdc_decimals,
             ubtc_decimals=self._config.spot.ubtc_decimals,
         )
+        target = targets.spot_target_ubtc
 
         # Step 6. Hold that target back if the hedge is too far behind.
         #
@@ -545,7 +597,7 @@ class AlphaBot:
         return TickReport(
             idle_usdc=idle_usdc,
             held_ubtc=held_ubtc,
-            target_ubtc=target,
+            targets=targets,
             usdc_per_ubtc=usdc_per_ubtc,
             margin_usd=margin_usd,
             core_usdc=core_usdc,

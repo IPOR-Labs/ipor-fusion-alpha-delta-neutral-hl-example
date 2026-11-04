@@ -29,15 +29,16 @@ from delta_neutral_alpha.alpha_bot import (
     GAS_PER_BATCH,
     MIN_GAS_PRICE_WEI,
     MIN_BATCHES_OF_GAS,
-    SPOT_SHARE,
+    MARGIN_LEVERAGE,
     AlphaBot,
+    CapitalTargets,
     RefreshReport,
     SkippedTick,
     TickReport,
+    capital_targets,
     check_signer_gas,
     core_venue_from_config,
     skipped_tick_fields,
-    target_ubtc,
     tick_fields,
 )
 from delta_neutral_alpha.config import AppConfig, load_config
@@ -162,66 +163,125 @@ def ran(strategy: AlphaBot) -> TickReport:
     return report
 
 
-# --- the 50/50 target -------------------------------------------------------
+# --- the margin rule --------------------------------------------------------
 
 
-def test_target_is_half_of_idle_when_flat() -> None:
-    # $100 idle, nothing held, BTC at $100k -> half of $100 is 0.0005 BTC.
-    target = target_ubtc(
-        Amount(100 * _USDC),
+def ubtc_worth(usd: int | Fraction, price: Fraction = PRICE) -> int:
+    """`usd` of UBTC at `price`, in UBTC units, floored."""
+    return int(Fraction(usd) / price * _UBTC)
+
+
+def targets_of(
+    idle_usd: int = 0,
+    held_ubtc: int = 0,
+    core_usd: str = "0",
+    margin_usd: str = "0",
+    price: Fraction = PRICE,
+) -> CapitalTargets:
+    return capital_targets(
+        Amount(idle_usd * _USDC),
+        Amount(held_ubtc),
+        price,
+        core_usdc=Decimal(core_usd),
+        margin_usd=Decimal(margin_usd),
+        margin_leverage=MARGIN_LEVERAGE,
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+    )
+
+
+def test_all_idle_splits_five_sixths_spot_one_sixth_margin() -> None:
+    # $120 idle, BTC at $100k: S = 120 * 5/6 = $100 (0.001 BTC), M = $20.
+    targets = targets_of(idle_usd=120)
+    assert targets.deployable_usd == 120
+    assert targets.spot_target_usd == 100
+    assert targets.margin_target_usd == 20
+    assert int(targets.spot_target_ubtc) == ubtc_worth(100)
+
+
+def test_deployable_counts_both_venues() -> None:
+    # $50 of UBTC + $10 on Core spot + $60 of margin = the $120 above.
+    targets = targets_of(held_ubtc=ubtc_worth(50), core_usd="10", margin_usd="60")
+    assert targets == targets_of(idle_usd=120)
+
+
+def test_a_swap_or_a_transfer_to_core_leaves_the_targets_alone() -> None:
+    """The fixed point: value moves between the terms of `D`, not out of it.
+    (Fees and slippage do shrink `D`, by the little they cost.)"""
+    settled = targets_of(idle_usd=120)
+    bought = targets_of(idle_usd=70, held_ubtc=ubtc_worth(50))
+    moved_to_core = targets_of(idle_usd=100, core_usd="10", margin_usd="10")
+    assert bought == settled
+    assert moved_to_core == settled
+
+
+def test_a_deposit_raises_both_targets() -> None:
+    settled = targets_of(idle_usd=20, held_ubtc=ubtc_worth(100))
+    after_deposit = targets_of(idle_usd=80, held_ubtc=ubtc_worth(100))
+    assert after_deposit.spot_target_usd == settled.spot_target_usd + 50
+    assert after_deposit.margin_target_usd == settled.margin_target_usd + 10
+
+
+def test_btc_up_puts_the_spot_leg_above_its_target() -> None:
+    # Converged at $100k (0.001 BTC held, $20 idle, no margin): S = $100.
+    # BTC +20% grows D to $140, S to $116.67, while the held UBTC is worth
+    # $120.
+    held = ubtc_worth(100)
+    price = PRICE * Fraction(6, 5)
+    targets = targets_of(idle_usd=20, held_ubtc=held, price=price)
+    assert targets.deployable_usd == 140
+    assert targets.spot_target_usd == Fraction(350, 3)
+    assert int(targets.spot_target_ubtc) == ubtc_worth(Fraction(350, 3), price)
+    assert int(targets.spot_target_ubtc) < held
+
+
+def test_the_leverage_sets_the_split() -> None:
+    # L = 1: half spot, half margin.
+    targets = capital_targets(
+        Amount(120 * _USDC),
         Amount(0),
         PRICE,
-        SPOT_SHARE,
+        core_usdc=Decimal(0),
+        margin_usd=Decimal(0),
+        margin_leverage=1,
         usdc_decimals=hyperevm.USDC_DECIMALS,
         ubtc_decimals=hyperevm.UBTC_DECIMALS,
     )
-    assert int(target) == int(Fraction(50, 100_000) * _UBTC)
+    assert targets.spot_target_usd == 60
+    assert targets.margin_target_usd == 60
 
 
-def test_target_counts_the_position_already_held() -> None:
-    # $50 idle plus 0.0005 BTC held ($50) is $100 deployable, so the target is
-    # the position already held: converged, not another $25 of buying.
-    held = Amount(int(Fraction(50, 100_000) * _UBTC))
-    target = target_ubtc(
-        Amount(50 * _USDC),
-        held,
-        PRICE,
-        SPOT_SHARE,
-        usdc_decimals=hyperevm.USDC_DECIMALS,
-        ubtc_decimals=hyperevm.UBTC_DECIMALS,
-    )
-    assert int(target) == int(held)
+def test_the_spot_target_is_exact_and_the_ubtc_target_floored() -> None:
+    # $100: S = $83.33..., 0.00083333... BTC, floored to 83,333 units.
+    targets = targets_of(idle_usd=100)
+    assert targets.spot_target_usd == Fraction(250, 3)
+    assert targets.margin_target_usd == Fraction(50, 3)
+    assert int(targets.spot_target_ubtc) == 83_333
 
 
-def test_target_is_a_fixed_point_a_deposit_moves() -> None:
-    """Buying moves value from one side of the sum to the other, so only a
-    deposit or a price move shifts the target."""
-    held = Amount(int(Fraction(50, 100_000) * _UBTC))
-    settled = target_ubtc(
-        Amount(50 * _USDC),
-        held,
-        PRICE,
-        SPOT_SHARE,
-        usdc_decimals=hyperevm.USDC_DECIMALS,
-        ubtc_decimals=hyperevm.UBTC_DECIMALS,
-    )
-    after_deposit = target_ubtc(
-        Amount(150 * _USDC),
-        held,
-        PRICE,
-        SPOT_SHARE,
-        usdc_decimals=hyperevm.USDC_DECIMALS,
-        ubtc_decimals=hyperevm.UBTC_DECIMALS,
-    )
-    assert int(after_deposit) > int(settled)
+def test_an_account_below_zero_cannot_make_the_targets_negative() -> None:
+    # `vault-admin status` passes an unfunded account's value as it is.
+    targets = targets_of(idle_usd=10, margin_usd="-100")
+    assert targets.deployable_usd == -90
+    assert targets.spot_target_usd == 0
+    assert targets.margin_target_usd == 0
+    assert int(targets.spot_target_ubtc) == 0
 
 
 def test_the_tick_aims_the_spot_leg_at_that_target() -> None:
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=0)
-    bot(spot).tick()
+    report = ran(bot(spot, StubVenue(account_value=Decimal(20))))
     target, cap = spot.targets[0]
-    assert int(target) == int(Fraction(50, 100_000) * _UBTC)
+    assert report.targets == targets_of(idle_usd=100, margin_usd="20")
+    assert int(target) == ubtc_worth(100)
     assert cap == Decimal(25)
+
+
+def test_the_tick_counts_the_core_spot_usdc() -> None:
+    spot = StubSpotLeg(idle_usdc=90 * _USDC, position=0)
+    core = StubCoreAccount(core_usdc=Decimal(10))
+    report = ran(bot(spot, StubVenue(account_value=Decimal(20)), core))
+    assert report.targets.deployable_usd == 120
 
 
 # --- ordering ---------------------------------------------------------------
@@ -341,10 +401,15 @@ def test_the_hedge_sells_to_open_the_short() -> None:
 
 
 def test_a_converged_tick_trades_nothing() -> None:
-    held = int(Fraction(50, 100_000) * _UBTC)
-    venue = StubVenue(position=short_position(str(Decimal(held).scaleb(-8))))
-    spot = StubSpotLeg(idle_usdc=50 * _USDC, position=held)
+    held = ubtc_worth(50)
+    # $50 of UBTC and $10 of margin: S = $50, M = $10, both at target.
+    venue = StubVenue(
+        position=short_position(str(Decimal(held).scaleb(-8))),
+        account_value=Decimal(10),
+    )
+    spot = StubSpotLeg(idle_usdc=0, position=held)
     report = ran(bot(spot, venue))
+    assert int(report.targets.spot_target_ubtc) == held
     assert report.spot.direction == "none"
     assert report.perp.direction == "none"
     assert venue.orders == []
@@ -444,6 +509,10 @@ def test_the_next_tick_retries_a_failed_refresh() -> None:
 
 # --- the spot leg may not outrun the hedge ----------------------------------
 
+# The margin these tests hold, explicit since it counts in `D`: small, so the
+# spot target stays above the held spot as each test's premise needs.
+GUARD_MARGIN = Decimal(10)
+
 
 def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
     """The unbounded-naked-long guard.
@@ -453,11 +522,13 @@ def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
     with nothing against it -- and the only symptom is a repeated FAILED in a
     log nobody is reading. Here the vault already holds 0.0005 BTC ($50) with
     a flat hedge, which is two full $25 steps of exposure."""
-    held = int(Fraction(50, 100_000) * _UBTC)
-    venue = StubVenue()  # flat: no short at all
+    held = ubtc_worth(50)
+    # Flat: no short at all. $100 idle + $50 held + $10 margin: S = $133.33.
+    venue = StubVenue(account_value=GUARD_MARGIN)
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = ran(bot(spot, venue))
 
+    assert int(report.targets.spot_target_ubtc) > held  # an increase, held back
     assert report.is_spot_held_back is True
     # The leg was still called, with a target equal to what it already holds,
     # so it converges honestly instead of being skipped.
@@ -466,8 +537,8 @@ def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
 
 
 def test_a_held_back_tick_still_lets_the_hedge_catch_up() -> None:
-    held = int(Fraction(50, 100_000) * _UBTC)
-    venue = StubVenue()
+    held = ubtc_worth(50)
+    venue = StubVenue(account_value=GUARD_MARGIN)
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = ran(bot(spot, venue))
     # Holding the spot back is pointless if the perp does not then close it.
@@ -480,9 +551,9 @@ def test_a_decrease_is_never_held_back() -> None:
     """Selling spot shrinks the very exposure the guard protects, so the
     guard must not block it -- otherwise an unhedged position can never be
     unwound."""
-    held = int(Fraction(50, 100_000) * _UBTC)
-    venue = StubVenue()
-    # No idle USDC, so the 50/50 target is half the held position: a decrease.
+    held = ubtc_worth(50)
+    # $50 held and $1 of margin, no idle USDC: S = $42.50, a decrease.
+    venue = StubVenue(account_value=Decimal(1))
     spot = StubSpotLeg(idle_usdc=0, position=held)
     report = ran(bot(spot, venue))
     assert report.is_spot_held_back is False
@@ -492,9 +563,9 @@ def test_a_decrease_is_never_held_back() -> None:
 def test_a_hedge_lagging_within_tolerance_does_not_hold_the_spot_back() -> None:
     # The perp leg will not send below its own dust floor, so a residual under
     # that floor is the resting state rather than a failure.
-    held = int(Fraction(50, 100_000) * _UBTC)
+    held = ubtc_worth(50)
     short = Decimal("0.00045")  # $45 hedged against $50 held: $5 lag
-    venue = StubVenue(position=short_position(str(short)))
+    venue = StubVenue(position=short_position(str(short)), account_value=GUARD_MARGIN)
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = ran(bot(spot, venue))
     assert report.is_spot_held_back is False
@@ -520,17 +591,18 @@ def tick_report(
     is_spot_held_back: bool = False,
     refresh: RefreshReport | None = None,
 ) -> TickReport:
-    target = Amount(50_000)
+    margin_usd, core_usdc = "43.07", "12.34567800"
+    targets = targets_of(idle_usd=100, core_usd=core_usdc, margin_usd=margin_usd)
     return TickReport(
         idle_usdc=Amount(100 * _USDC),
         held_ubtc=Amount(0),
-        target_ubtc=target,
+        targets=targets,
         usdc_per_ubtc=PRICE,
-        margin_usd=Decimal("43.07"),
-        core_usdc=Decimal("12.34567800"),
+        margin_usd=Decimal(margin_usd),
+        core_usdc=Decimal(core_usdc),
         spot_ahead_usd=spot_ahead_usd,
         is_spot_held_back=is_spot_held_back,
-        spot=spot or no_spot_trade(target, Amount(0)),
+        spot=spot or no_spot_trade(targets.spot_target_ubtc, Amount(0)),
         perp=perp,
         refresh=refresh,
     )
@@ -667,6 +739,8 @@ def test_the_event_carries_the_money() -> None:
     assert logged["margin_usd"] == "43.07"
     # Exact, as `idle_usdc`: not rounded to the cent.
     assert logged["core_usdc"] == "12.34567800"
+    assert logged["deployable_usd"] == "155.42"
+    assert logged["margin_target_usd"] == "25.90"
     assert logged["btc_usd"] == "100000.00"
     assert logged["spot_ahead_usd"] == "0.00"
 
@@ -759,11 +833,13 @@ def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
     app = load_config(env(MAX_STEP_USD="5000"))
     # Just under the cap, and far above the dust floors: the case that used to
     # sail through.
-    held = int(Fraction(4950, 100_000) * _UBTC)
-    venue = StubVenue()  # flat hedge, so the whole $4,950 is unhedged
+    held = ubtc_worth(4950)
+    # Flat hedge, so the whole $4,950 is unhedged.
+    venue = StubVenue(account_value=GUARD_MARGIN)
     spot = StubSpotLeg(idle_usdc=100_000 * _USDC, position=held)
     report = ran(bot(spot, venue, app=app))
 
+    assert int(report.targets.spot_target_ubtc) > held  # an increase, held back
     assert app.max_step_usd == Decimal(5000)
     assert app.max_hedge_lag_usd == Decimal(10)
     assert report.spot_ahead_usd == Fraction(4950)
@@ -789,8 +865,9 @@ def test_an_over_hedged_position_does_not_hold_the_spot_leg_back() -> None:
     growing spot closes that gap rather than widening it -- so blocking the
     increase would block the one trade that fixes it. Comparing magnitudes
     rather than the signed difference gets this backwards."""
-    held = int(Fraction(20, 100_000) * _UBTC)  # $20 of spot
-    venue = StubVenue(position=short_position("0.0005"))  # $50 short
+    held = ubtc_worth(20)  # $20 of spot
+    # $50 short; $100 idle + $20 held + $10 margin: S = $108.33.
+    venue = StubVenue(position=short_position("0.0005"), account_value=GUARD_MARGIN)
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = ran(bot(spot, venue))
 
