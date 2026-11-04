@@ -11,7 +11,9 @@ order fuse (`HyperCoreOrderFuse`), sent by the context's signer. Beyond
 - the vault's USDC on Core spot: the spot-balance precompile;
 - the refresh of market 55: the vault's `updateMarketsBalances`;
 - the transfer of the vault's USDC to Core spot: `execute` with the market-55
-  deposit fuse (`HyperCoreDepositFuse`).
+  deposit fuse (`HyperCoreDepositFuse`);
+- the move of Core spot USDC to perp margin: `execute` with the market-55
+  margin fuse (`HyperCoreMarginFuse`).
 
 Every failure of a read raises `CoreVenueError` (through `hl_info.read_venue`),
 and so does a venue value that does not parse (a zero mark price, a coin Core
@@ -47,6 +49,7 @@ from ipor_fusion import (
 from ipor_fusion.fuses.hypercore import (
     NATIVE_PERP_DEX,
     HyperCoreDepositFuse,
+    HyperCoreMarginFuse,
     HyperCoreOrderFuse,
     TimeInForce,
     perp_dex_of,
@@ -58,6 +61,7 @@ from ipor_fusion.fuses.hypercore_event_decoding import (
 from ipor_fusion.hypercore import (
     HYPERCORE_MARKET,
     HYPERCORE_PENDING_READERS,
+    USD6_DECIMALS,
     USDC_TOKEN_INDEX,
     HyperCoreActionClass,
     HyperCoreAsset,
@@ -77,6 +81,7 @@ from delta_neutral_alpha.core_scales import (
     perp_px_from_raw,
     spot_from_raw,
     szi_from_raw,
+    usd6_floor,
     usd_from_raw,
 )
 from delta_neutral_alpha.core_venue import (
@@ -193,6 +198,7 @@ class CoreVenueVault:
         )
         self._order_fuse = HyperCoreOrderFuse(hyperevm.HYPERCORE_ORDER_FUSE)
         self._deposit_fuse = HyperCoreDepositFuse(hyperevm.HYPERCORE_DEPOSIT_FUSE)
+        self._margin_fuse = HyperCoreMarginFuse(hyperevm.HYPERCORE_MARGIN_FUSE)
         self._info = info
         self._markets = {coin: self._resolve(coin) for coin in coins}
 
@@ -499,6 +505,29 @@ class CoreVenueVault:
             )
         args = cast(HyperCoreDepositFuseEnterEvent, events[0]).args
         return SentTransfer(usdc=args["amount"], tx=tx)
+
+    def transfer_to_perp(self, usd: Decimal) -> SentTx:
+        """Move `usd` of the vault's Core spot USDC to its perp margin as the
+        vault's `execute` with the market-55 margin fuse
+        (`HyperCoreMarginFuse`); return once mined. Not part of `CoreVenue`:
+        the USDC is the vault's.
+
+        `usd` is floored to the fuse's 6 decimals (`usd6_floor`), which drops
+        Core spot's 7th and 8th decimals. The fuse moves exactly that or
+        reverts: an unactivated account, a move over the market's
+        `MaxUsdClassTransferUsd6` cap or over Core spot's free USDC (`total -
+        hold`, while `core_usdc` reads `total`) is a `CoreVenueError`. Other
+        errors as for `order`; an amount that floors to zero raises
+        `ValueError` before anything is sent.
+
+        The move has no Core credit to wait for: the vault's action is pending
+        (`pending_state`) until the market's transfer window
+        (`WindowTransferSeconds`) has passed and Core's L1 block has
+        advanced."""
+        usd6 = usd6_floor(usd)
+        action = self._margin_fuse.enter(usd6=usd6, to_perp=True)
+        what = f"move of ${units_to_str(usd6, USD6_DECIMALS)} to perp margin"
+        return self._send(self._plasma_vault.execute([action]), what)
 
     def _send(self, call: Call[None], what: str) -> SentTx:
         """Send `call` signed by `ctx` (`_send_receipt`); its hash and gas."""

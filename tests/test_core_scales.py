@@ -17,6 +17,7 @@ from delta_neutral_alpha.core_scales import (
     perp_px_from_raw,
     spot_from_raw,
     szi_from_raw,
+    usd6_floor,
     usd_from_raw,
 )
 from delta_neutral_alpha.hl_precision import normalize_px, normalize_sz
@@ -178,6 +179,31 @@ def test_szi_from_raw_sz_decimals_bounds(sz_decimals: int, expected: str) -> Non
 )
 def test_usd_from_raw(raw: int, expected: str) -> None:
     assert usd_from_raw(raw) == Decimal(expected)
+
+
+@pytest.mark.parametrize(
+    "usd, expected",
+    [
+        ("100", 100_000_000),
+        ("123.456789", 123_456_789),
+        ("123.45678999", 123_456_789),  # Core spot's 8 decimals: floored
+        ("0.0000009", 0),
+        ("0", 0),
+        ("-0", 0),
+        ("1E+2", 100_000_000),
+        # Over 28 significant digits: Decimal's default context would round
+        # it up to 1.000001.
+        ("1.0000009999999999999999999999999", 1_000_000),
+    ],
+)
+def test_usd6_floor(usd: str, expected: int) -> None:
+    assert usd6_floor(Decimal(usd)) == expected
+
+
+@pytest.mark.parametrize("usd", ["-0.000001", "-1", "NaN", "Infinity", "sNaN"])
+def test_usd6_floor_rejects(usd: str) -> None:
+    with pytest.raises(ValueError, match="non-negative and finite"):
+        usd6_floor(Decimal(usd))
 
 
 @pytest.mark.parametrize(

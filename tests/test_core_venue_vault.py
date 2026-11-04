@@ -50,11 +50,12 @@ from ipor_fusion.hypercore import (
 )
 from web3 import Web3
 from web3.exceptions import TimeExhausted
-from web3.types import TxReceipt
+from web3.types import RPCEndpoint, TxReceipt
 
 from delta_neutral_alpha import core_venue_vault, hl_info, hyperevm
 from delta_neutral_alpha.alpha_bot import AlphaBot, TickReport, tick_fields
 from delta_neutral_alpha.config import load_config
+from delta_neutral_alpha.core_scales import usd_from_raw
 from delta_neutral_alpha.core_venue import (
     CoreVenue,
     CoreVenueError,
@@ -64,11 +65,13 @@ from delta_neutral_alpha.core_venue import (
 from delta_neutral_alpha.core_venue_vault import CoreVenueVault, SentTransfer
 from delta_neutral_alpha.perp_leg import PerpLeg
 from delta_neutral_alpha.provisioning import USD6
+from delta_neutral_alpha.sent_tx import SentTx
 from delta_neutral_alpha.spot_leg import SpotLeg
 from delta_neutral_alpha.vault_admin import mined_nonce
 from tests import core_precompiles, price_feed
 from tests.anvil import AnvilForkContainer
 from tests.conftest import (
+    SANDBOX_GUARDS,
     SANDBOX_MAX_STEP_USD,
     Sandbox,
     assert_sent_fits_small_block,
@@ -86,10 +89,12 @@ from tests.core_stubs import (
 from tests.test_config import env
 from tests.test_sandbox import (
     CORE_ACCOUNT_USDC,
+    CORE_SPOT_USDC,
     CORE_SPOT_USDC_DECIMAL,
     USDC_CORE_DEPOSIT_WALLET,
     USDC_TOKEN_INFO,
     install_core_account,
+    install_core_spot,
 )
 
 VAULT = Web3.to_checksum_address("0x" + "5a" * 20)
@@ -585,11 +590,9 @@ def test_sent_transfer_rejects_an_amount_that_moved_nothing(usdc: object) -> Non
 CORE_WRITER = Web3.to_checksum_address("0x" + "33" * 20)
 RAW_ACTION_TOPIC = Web3.keccak(text="RawAction(address,bytes)")
 TRANSFER_TOPIC = Web3.keccak(text="Transfer(address,address,uint256)")
-ACTION_PENDING_SELECTOR = function_signature_to_4byte_selector(
-    "HyperCoreActionPending(uint64)"
-)
 # CoreWriter's action header: encoding version 1, then the 3-byte action id.
 LIMIT_ORDER_HEADER = bytes([1, 0, 0, 1])
+USD_CLASS_TRANSFER_HEADER = bytes([1, 0, 0, 7])
 IOC = 3
 # The limit order's limit_px and sz are integers at 1e8.
 ORDER_DECIMALS = 8
@@ -602,6 +605,11 @@ SELL_PX_INT = 9_900_000_000_000  # SELL_PX at 1e8
 BUY_PX = Decimal("101000")
 # $100: well under the vault's USDC, so the deposit fuse sends all of it.
 TRANSFER_USDC = Amount(100 * 10**hyperevm.USDC_DECIMALS)
+# $100: under the stubbed Core spot USDC and the sandbox's transfer cap.
+MOVE_USD = Decimal("100")
+MOVE_USD6 = 100_000_000  # MOVE_USD at 1e6
+# The margin fuse's pending window when `WindowTransferSeconds` is unset.
+DEFAULT_TRANSFER_WINDOW_S = 2
 # Distinct from the trading stubs' L1 block, so its read-back is this test's.
 L1_BLOCK = 4_321_987
 
@@ -683,6 +691,13 @@ def _nonce(ctx: Web3Context) -> int:
     return mined_nonce(ctx, TEST_WALLET)
 
 
+def _revert_match(error_signature: str) -> str:
+    """The match for a write refused at the gas estimate with that custom
+    error: web3 reports it by its raw selector."""
+    selector = function_signature_to_4byte_selector(error_signature)
+    return f"reverts, not sent: .*0x{selector.hex()}"
+
+
 def _assert_refused_before_send(
     ctx: Web3Context, write: Callable[[], object], match: str
 ) -> None:
@@ -712,6 +727,7 @@ WRITES: dict[str, Callable[[CoreVenueVault], object]] = {
     "order": lambda venue: venue.order("BTC", False, SIZE, SELL_PX, cloid=CLOID),
     "refresh": lambda venue: venue.refresh_core_market(),
     "transfer to Core": lambda venue: venue.transfer_to_core(TRANSFER_USDC),
+    "transfer to perp": lambda venue: venue.transfer_to_perp(MOVE_USD),
 }
 each_write = pytest.mark.parametrize(
     "write", list(WRITES.values()), ids=list(WRITES.keys())
@@ -727,6 +743,12 @@ def _limit_order(
         ["uint32", "bool", "uint64", "uint64", "bool", "uint8", "uint128"],
         [asset, is_buy, limit_px, sz, reduce_only, IOC, cloid],
     )
+
+
+def _usd_class_transfer_to_perp(usd6: int) -> bytes:
+    """A CoreWriter USD class transfer, spot to perp, spelled out
+    independently of the SDK: (uint64 ntl, bool toPerp)."""
+    return USD_CLASS_TRANSFER_HEADER + encode(["uint64", "bool"], [usd6, True])
 
 
 def test_conforms_to_core_venue(sandbox_venue: CoreVenueVault):
@@ -958,18 +980,142 @@ def test_transfer_to_core_with_an_unreadable_outcome_is_uncertain(
         sandbox_venue.transfer_to_core(TRANSFER_USDC)
 
 
+@pytest.mark.parametrize(
+    "usd", [MOVE_USD, MOVE_USD + Decimal("0.0000009")], ids=["exact", "floored"]
+)
+def test_transfer_to_perp_queues_one_usd_class_transfer(
+    alpha_ctx: Web3Context, sandbox_venue: CoreVenueVault, usd: Decimal
+):
+    tx = assert_sent_fits_small_block(sandbox_venue.transfer_to_perp(usd))
+    assert _raw_actions(alpha_ctx, tx.tx_hash) == [
+        (sandbox_venue.account_address, _usd_class_transfer_to_perp(MOVE_USD6))
+    ]
+    state = sandbox_venue.pending_state()
+    assert state.is_action_pending is True
+    assert state.action_class == HyperCoreActionClass.TRANSFER
+
+
+def test_transfer_to_perp_settles_after_the_window_and_an_l1_block(
+    alpha_ctx: Web3Context,
+    sandbox_venue: CoreVenueVault,
+    trading_stubs: AnvilForkContainer,
+):
+    # No Core credit to wait for: time past the window and a later L1 block
+    # settle the move, and the next write goes through.
+    core_precompiles.install_l1_block_number(trading_stubs, L1_BLOCK)
+    assert_sent_fits_small_block(sandbox_venue.transfer_to_perp(MOVE_USD))
+    web3 = alpha_ctx.web3
+    web3.provider.make_request(
+        RPCEndpoint("evm_increaseTime"), [DEFAULT_TRANSFER_WINDOW_S + 1]
+    )
+    web3.provider.make_request(RPCEndpoint("evm_mine"), [])
+    assert sandbox_venue.pending_state().is_action_pending is True
+    core_precompiles.install_l1_block_number(trading_stubs, L1_BLOCK + 1)
+    assert sandbox_venue.pending_state().is_action_pending is False
+    assert_sent_fits_small_block(sandbox_venue.refresh_core_market())
+
+
+def _hold_all_but_move_usd(anvil: AnvilForkContainer) -> None:
+    """Hold part of the stubbed Core spot USDC, leaving exactly MOVE_USD free:
+    the fuse limits a move by `total - hold`, while `core_usdc` reads
+    `total`."""
+    install_core_spot(anvil, hold_usdc=CORE_SPOT_USDC - MOVE_USD6)
+
+
+def _fund_core_spot_over_the_cap(anvil: AnvilForkContainer) -> None:
+    """Core spot USDC above the transfer cap, so only the cap can refuse a
+    move just over it."""
+    install_core_spot(anvil, total_usdc=SANDBOX_GUARDS.expected_tvl_usd6 + 2)
+
+
+# Provisioning caps one margin transfer at V, the expected TVL.
+CAP_USD = usd_from_raw(SANDBOX_GUARDS.expected_tvl_usd6)
+
+
+@pytest.mark.parametrize(
+    ("setup", "usd", "usd6"),
+    [
+        (_hold_all_but_move_usd, MOVE_USD, MOVE_USD6),
+        (
+            _fund_core_spot_over_the_cap,
+            CAP_USD,
+            SANDBOX_GUARDS.expected_tvl_usd6,
+        ),
+    ],
+    ids=["all the free Core spot USDC", "the cap"],
+)
+def test_transfer_to_perp_moves_up_to_the_limit(
+    alpha_ctx: Web3Context,
+    sandbox_venue: CoreVenueVault,
+    trading_stubs: AnvilForkContainer,
+    setup: Any,
+    usd: Decimal,
+    usd6: int,
+):
+    setup(trading_stubs)
+    tx = assert_sent_fits_small_block(sandbox_venue.transfer_to_perp(usd))
+    [(_, action)] = _raw_actions(alpha_ctx, tx.tx_hash)
+    assert action == _usd_class_transfer_to_perp(usd6)
+
+
+@pytest.mark.parametrize(
+    ("setup", "usd", "error"),
+    [
+        (
+            lambda anvil: core_precompiles.install_core_user_exists(anvil, False),
+            MOVE_USD,
+            "AccountNotActivated()",
+        ),
+        (
+            _hold_all_but_move_usd,
+            MOVE_USD + Decimal("0.000001"),
+            "InsufficientSpotBalance(uint256,uint256)",
+        ),
+        (
+            _fund_core_spot_over_the_cap,
+            CAP_USD + Decimal("0.000001"),
+            "ExceedsCap(uint64,uint240)",
+        ),
+    ],
+    ids=["account not activated", "over the free Core spot USDC", "over the cap"],
+)
+def test_transfer_to_perp_the_fuse_refuses(
+    alpha_ctx: Web3Context,
+    sandbox_venue: CoreVenueVault,
+    trading_stubs: AnvilForkContainer,
+    setup: Any,
+    usd: Decimal,
+    error: str,
+):
+    setup(trading_stubs)
+    _assert_refused_before_send(
+        alpha_ctx,
+        lambda: sandbox_venue.transfer_to_perp(usd),
+        _revert_match(f"HyperCoreMarginFuse{error}"),
+    )
+
+
 @each_write
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        lambda venue: venue.transfer_to_core(TRANSFER_USDC).tx,
+        lambda venue: venue.transfer_to_perp(MOVE_USD),
+    ],
+    ids=["after a transfer to Core", "after a transfer to perp"],
+)
 def test_a_write_refused_while_a_transfer_is_pending(
     alpha_ctx: Web3Context,
     sandbox_venue: CoreVenueVault,
     write: Callable[[CoreVenueVault], object],
+    transfer: Callable[[CoreVenueVault], SentTx],
 ):
-    assert_sent_fits_small_block(sandbox_venue.transfer_to_core(TRANSFER_USDC).tx)
+    assert_sent_fits_small_block(transfer(sandbox_venue))
     assert sandbox_venue.pending_state().is_action_pending is True
     _assert_refused_before_send(
         alpha_ctx,
         lambda: write(sandbox_venue),
-        f"reverts, not sent: .*0x{ACTION_PENDING_SELECTOR.hex()}",
+        _revert_match("HyperCoreActionPending(uint64)"),
     )
 
 
@@ -980,6 +1126,17 @@ def test_transfer_to_core_of_zero_sends_nothing(
         alpha_ctx,
         lambda: sandbox_venue.transfer_to_core(Amount(0)),
         "amount must be greater than zero",
+    )
+
+
+def test_transfer_to_perp_flooring_to_zero_sends_nothing(
+    alpha_ctx: Web3Context, sandbox_venue: CoreVenueVault
+):
+    # Floors to zero, which the SDK refuses before anything is built.
+    _assert_rejected_before_send(
+        alpha_ctx,
+        lambda: sandbox_venue.transfer_to_perp(Decimal("0.0000009")),
+        "usd6 must be greater than zero",
     )
 
 

@@ -403,7 +403,9 @@ of it.
   `szi_from_raw` (`sz_decimals` decimals, negative for a short),
   `usd_from_raw` (`USD6_DECIMALS`, 6) and `spot_from_raw` (the token's
   `weiDecimals` from `tokenInfo`; USDC: 8) convert precompile reads to
-  `Decimal`.
+  `Decimal`. `usd6_floor` converts a USD amount to move to
+  `USD6_DECIMALS` (6), floored, so a move never asks for more than the
+  source holds (Core spot USDC has 8 decimals).
 - `CoreVenueVault` (`core_venue_vault.py`): a `CoreVenue` for a Plasma
   Vault's own Core account, from HyperEVM. The alpha bot and `vault-admin
   status` build it through `alpha_bot.core_venue_from_config`.
@@ -432,11 +434,25 @@ of it.
     transaction mines: a vault with no USDC sends nothing
     (`CoreVenueError`), and an event that does not decode is
     `CoreVenueUncertainError` (USDC may have left).
+  - Also beyond `CoreVenue`: `transfer_to_perp(usd)`, `usd` (floored to
+    `usd6`) of the vault's Core spot USDC to its perp margin: `execute`
+    with the market-55 margin fuse (`HyperCoreMarginFuse`, CoreWriter's
+    USD class transfer), signed by `ctx`. Returns a `SentTx`: the fuse
+    moves exactly that amount or reverts (`CoreVenueError`), for example
+    on an account Core does not know yet, a move over the market's
+    `MaxUsdClassTransferUsd6` cap (provisioning sets it to `V`, the
+    expected TVL), or over Core spot's free USDC (`total - hold`;
+    `core_usdc()` reads `total`). The floor only drops Core spot's 7th
+    and 8th decimals. Other errors as `order`'s; an amount that floors to
+    0 raises `ValueError` before anything is sent.
   - Core credits a transfer a block or more later. A fresh Core account
     pays a 1 USDC activation fee out of its first transfer (measured on
     mainnet); the fuse's expected credit allows for it. Until the credit
     shows on Core spot, or the transfer times out, the vault's action is
-    pending: `execute` and `updateMarketsBalances` revert.
+    pending: `execute` and `updateMarketsBalances` revert. A move to perp
+    margin has no Core credit to wait for: it stays pending until the
+    market's transfer window (`WindowTransferSeconds`, 2 s unless
+    configured) has passed and Core's L1 block has advanced.
   - Build it with `CoreVenueVault.from_vault(ctx, vault, coins)`; HyperEVM
     mainnet only (by chain id, so an anvil fork of it passes).
   - On a fork, orders stay on the fork (no node relays them to Core), and

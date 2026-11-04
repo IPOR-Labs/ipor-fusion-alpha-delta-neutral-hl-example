@@ -302,14 +302,25 @@ USDC_TOKEN_INFO = HyperCoreTokenInfo(
 )
 
 
+def install_core_spot(
+    anvil: AnvilForkContainer, total_usdc: int = CORE_SPOT_USDC, hold_usdc: int = 0
+) -> None:
+    """Stub the vault's Core spot USDC; both amounts in EVM units
+    (`USDC_DECIMALS`), stubbed in Core wei."""
+    wei_per_unit = 10 ** (CORE_USDC_WEI_DECIMALS - hyperevm.USDC_DECIMALS)
+    core_precompiles.install_spot_balance(
+        anvil,
+        HyperCoreSpotBalance(
+            total=total_usdc * wei_per_unit, hold=hold_usdc * wei_per_unit, entry_ntl=0
+        ),
+    )
+
+
 def install_core_account(anvil: AnvilForkContainer) -> None:
     """Stub a Core account worth CORE_ACCOUNT_USDC, both parts nonzero and
     distinct: the fork's empty precompiles would revert, not read 0."""
     core_precompiles.install_core_user_exists(anvil, True)
-    spot_wei = CORE_SPOT_USDC * 10 ** (CORE_USDC_WEI_DECIMALS - hyperevm.USDC_DECIMALS)
-    core_precompiles.install_spot_balance(
-        anvil, HyperCoreSpotBalance(total=spot_wei, hold=0, entry_ntl=0)
-    )
+    install_core_spot(anvil)
     core_precompiles.install_token_info(anvil, USDC_TOKEN_INFO)
     # Core reports the account value with 6 decimals, as USDC on the EVM.
     core_precompiles.install_account_margin_summary(

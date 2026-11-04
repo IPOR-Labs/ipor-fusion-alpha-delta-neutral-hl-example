@@ -14,9 +14,11 @@ SDK's, from `ipor_fusion.hypercore`):
 - spot balance (`spotBalance`'s `total`): the token's `weiDecimals`, from
   `tokenInfo` (USDC: 8).
 
-Converting to an integer raises on a value off the scale, never rounds:
-rounding to the venue's grid is `hl_precision`'s job, and every value on that
-grid fits the order scale exactly.
+Converting an order value to an integer raises on a value off the scale,
+never rounds: rounding to the venue's grid is `hl_precision`'s job, and every
+value on that grid fits the order scale exactly. A USD amount to move
+(`usd6_floor`) is floored instead, so the move asks for at most what the
+source holds (Core spot USDC has 8 decimals).
 """
 
 from __future__ import annotations
@@ -79,6 +81,15 @@ def usd_from_raw(raw: int) -> Decimal:
     """A USD amount from a precompile integer (`USD6_DECIMALS`); keeps the
     sign."""
     return Decimal(raw).scaleb(-USD6_DECIMALS)
+
+
+def usd6_floor(usd: Decimal) -> int:
+    """A USD amount as an integer at `USD6_DECIMALS`, floored. 0 is a valid
+    result: whether it may be sent is the caller's (or the fuse's) call."""
+    if not usd.is_finite() or usd < 0:
+        raise ValueError(f"USD amount must be non-negative and finite; got {usd}")
+    # Fraction is exact; Decimal.scaleb would round to the context's precision.
+    return int(Fraction(usd) * 10**USD6_DECIMALS)
 
 
 def spot_from_raw(raw: int, wei_decimals: int) -> Decimal:
