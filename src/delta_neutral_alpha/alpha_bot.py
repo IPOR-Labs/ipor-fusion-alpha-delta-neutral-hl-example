@@ -97,23 +97,31 @@ class SpotLegProtocol(Protocol):
     ) -> StepReport: ...
 
 
-class CoreAccountProtocol(Protocol):
-    """What the tick needs from the vault's Core account beyond the perp leg:
-    whether a Core action is pending (`pending_state`), read before either
-    leg; the USDC on Core spot (`core_usdc`), not yet margin; and the
-    refresh of market 55 (`refresh_core_market`), sent after both legs.
+class CoreAccountReads(Protocol):
+    """The reads of the vault's Core account beyond the perp leg: whether a
+    Core action is pending (`pending_state`), read before either leg; and
+    the USDC on Core spot (`core_usdc`), not yet margin.
 
-    All three belong to the vault, not to a leg: while an action is pending,
-    the vault's `execute` reverts for both legs, the spot leg's swaps
-    included; Core spot USDC is the vault's capital in transit to the perp
-    margin; and market 55 is a market of the vault. So the tick reaches them
-    here, not through `PerpLeg`. `CoreVenueVault` provides them, the same
-    object the perp leg trades through; it matches this protocol by its
-    methods, without naming it."""
+    Both belong to the vault, not to a leg: while an action is pending, the
+    vault's `execute` reverts for both legs, the spot leg's swaps included;
+    and Core spot USDC is the vault's capital in transit to the perp margin.
+    So the tick reaches them here, not through `PerpLeg`. A caller that only
+    shows the account takes this protocol, so pyright refuses a send through
+    it."""
 
     def pending_state(self) -> CorePendingState: ...
 
     def core_usdc(self) -> CoreSpotUsdc: ...
+
+
+class CoreAccountProtocol(CoreAccountReads, Protocol):
+    """What the tick needs from the vault's Core account beyond the perp leg:
+    the reads of `CoreAccountReads`, and the refresh of market 55
+    (`refresh_core_market`), sent after both legs; market 55 is a market of
+    the vault, not of a leg.
+
+    `CoreVenueVault` provides it, the same object the perp leg trades
+    through; it matches this protocol by its methods, without naming it."""
 
     def refresh_core_market(self) -> SentTx: ...
 

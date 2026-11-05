@@ -71,7 +71,7 @@ from delta_neutral_alpha import hl_info, hyperevm
 from delta_neutral_alpha.alpha_bot import (
     MARGIN_LEVERAGE,
     CapitalTargets,
-    CoreAccountProtocol,
+    CoreAccountReads,
     SpotLegProtocol,
     action_class_name,
     capital_targets,
@@ -1217,7 +1217,7 @@ class Status:
 def read_status(
     spot: SpotLegProtocol,
     perp: PerpLeg,
-    core: CoreAccountProtocol,
+    core: CoreAccountReads,
     usdc_decimals: int,
     ubtc_decimals: int,
     since_ms: int,

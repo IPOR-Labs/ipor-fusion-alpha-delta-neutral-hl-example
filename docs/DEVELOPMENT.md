@@ -196,7 +196,8 @@ changing the strategy. What a tick does, step by step, is in
   `AlphaBot.do_fusion` every tick.
 - `AlphaBot.from_config` hands the one venue to the perp leg and to the
   bot itself, as its `CoreAccountProtocol`: the vault-wide state no leg
-  owns. Three methods:
+  owns. It extends `CoreAccountReads`, the two reads below, with the
+  refresh. Three methods:
   - `pending_state()`, the tick's first step: while the vault has a Core
     action pending, its `execute` reverts for every caller, spot swaps
     included, so the tick stops there;
@@ -226,7 +227,8 @@ changing the strategy. What a tick does, step by step, is in
   the tick's reads in the tick's order, the pending state first, but
   neither stops at a pending action nor refuses an unfunded account
   (`PerpLeg.account_value` in place of `require_funded`): it shows them.
-  A change to what the tick reads belongs in both.
+  It takes the venue as `CoreAccountReads`, so pyright refuses a send
+  through `core` there. A change to what the tick reads belongs in both.
 - `vault-admin` quotes deposits and exits at the price the capital-flow
   pre-hook's refresh sets (`read_fresh_quote`): `totalAssets` with each
   market of `REFRESHED_MARKETS` (55 and its dependencies) revalued by its
