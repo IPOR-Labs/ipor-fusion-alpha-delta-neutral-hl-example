@@ -45,6 +45,7 @@ from delta_neutral_alpha.core_venue_vault import (
     CorePendingState,
     CoreSpotUsdc,
     CoreVenueVault,
+    SentTransfer,
 )
 from delta_neutral_alpha.logging_config import (
     decimal_to_str,
@@ -116,14 +117,20 @@ class CoreAccountReads(Protocol):
 
 class CoreAccountProtocol(CoreAccountReads, Protocol):
     """What the tick needs from the vault's Core account beyond the perp leg:
-    the reads of `CoreAccountReads`, and the refresh of market 55
-    (`refresh_core_market`), sent after both legs; market 55 is a market of
-    the vault, not of a leg.
+    the reads of `CoreAccountReads`; the refresh of market 55
+    (`refresh_core_market`), sent after both legs, as market 55 is a market
+    of the vault, not of a leg; and the margin step's moves
+    (`transfer_to_core`, `transfer_to_perp`), as the USDC they move is the
+    vault's.
 
     `CoreVenueVault` provides it, the same object the perp leg trades
     through; it matches this protocol by its methods, without naming it."""
 
     def refresh_core_market(self) -> SentTx: ...
+
+    def transfer_to_core(self, usdc: Amount) -> SentTransfer: ...
+
+    def transfer_to_perp(self, usd: Decimal) -> SentTx: ...
 
 
 @dataclass(frozen=True)

@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
 
+from ipor_fusion import Amount
 from ipor_fusion.hypercore import HyperCoreActionClass
 from web3.types import Timestamp
 
@@ -22,7 +23,11 @@ from delta_neutral_alpha.core_venue import (
     VenuePerpPosition,
     require_positive,
 )
-from delta_neutral_alpha.core_venue_vault import CorePendingState, CoreSpotUsdc
+from delta_neutral_alpha.core_venue_vault import (
+    CorePendingState,
+    CoreSpotUsdc,
+    SentTransfer,
+)
 from delta_neutral_alpha.hl_precision import require_on_grid
 from delta_neutral_alpha.sent_tx import SentTx
 
@@ -36,6 +41,8 @@ STUB_CLOID = 0x1234
 STUB_TX = SentTx(tx_hash="0x" + "cd" * 32, gas_used=400_000)
 # The transaction every StubCoreAccount refresh reports, distinct from STUB_TX.
 REFRESH_TX = SentTx(tx_hash="0x" + "ef" * 32, gas_used=300_000)
+# The transaction every StubCoreAccount transfer reports, distinct from both.
+TRANSFER_TX = SentTx(tx_hash="0x" + "7e" * 32, gas_used=250_000)
 
 # The account a StubVenue writes on, and so the address a PerpLeg config must
 # carry to construct against it.
@@ -200,11 +207,13 @@ NO_CORE_USDC = CoreSpotUsdc(total=Decimal(0), hold=Decimal(0))
 
 
 class StubCoreAccount:
-    """A `CoreAccountProtocol` answering `pending` and `core_usdc`, recording
-    its reads like `StubVenue`; `read_raises`, when set, is raised by every
-    read instead, `core_usdc_raises` by `core_usdc` alone. A refresh is
-    counted in `refreshes` and returns `REFRESH_TX`, or raises
-    `refresh_raises` when set."""
+    """A `CoreAccountProtocol` answering `pending_state` and `core_usdc`,
+    recording its reads like `StubVenue`; `read_raises`, when set, is raised
+    by every read instead, `core_usdc_raises` by `core_usdc` alone. A refresh
+    is counted in `refreshes` and returns `REFRESH_TX`, or raises
+    `refresh_raises` when set. `transfer_to_core(usdc)` returns
+    `SentTransfer(usdc, TRANSFER_TX)` and `transfer_to_perp` returns
+    `TRANSFER_TX`."""
 
     def __init__(
         self,
@@ -246,6 +255,12 @@ class StubCoreAccount:
         if self._refresh_raises is not None:
             raise self._refresh_raises
         return REFRESH_TX
+
+    def transfer_to_core(self, usdc: Amount) -> SentTransfer:
+        return SentTransfer(usdc=usdc, tx=TRANSFER_TX)
+
+    def transfer_to_perp(self, usd: Decimal) -> SentTx:
+        return TRANSFER_TX
 
 
 def funding_entry(

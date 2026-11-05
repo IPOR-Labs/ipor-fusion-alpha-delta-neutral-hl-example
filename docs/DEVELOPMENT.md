@@ -196,8 +196,8 @@ changing the strategy. What a tick does, step by step, is in
   `AlphaBot.do_fusion` every tick.
 - `AlphaBot.from_config` hands the one venue to the perp leg and to the
   bot itself, as its `CoreAccountProtocol`: the vault-wide state no leg
-  owns. It extends `CoreAccountReads`, the two reads below, with the
-  refresh. Three methods:
+  owns. It extends `CoreAccountReads`, the first two reads below, with
+  the refresh and the two transfers. Five methods:
   - `pending_state()`, the tick's first step: while the vault has a Core
     action pending, its `execute` reverts for every caller, spot swaps
     included, so the tick stops there;
@@ -215,7 +215,11 @@ changing the strategy. What a tick does, step by step, is in
     is reported as `refresh_error` (`refresh_uncertain` for an unknown
     outcome), as the perp leg reports an order's: raising would lose the
     tick's event, and a refresh the NAV-jump breaker refuses would
-    refuse again after every restart.
+    refuse again after every restart;
+  - `transfer_to_core(usdc)` and `transfer_to_perp(usd)`: the margin
+    step's moves, EVM USDC to Core spot and Core spot to perp margin
+    (`CoreVenueVault` below). The tick does not call them. **Planned:**
+    the margin step, before the spot step.
 - `AlphaBot.tick` returns a `TickReport`, or a `SkippedTick` when it
   stopped at a pending action. `do_fusion` logs the first as one `tick`
   event, its fields from `tick_fields`, and the second as `tick skipped:
@@ -431,89 +435,97 @@ of it.
   `Decimal`. `usd6_floor` converts a USD amount to move to
   `USD6_DECIMALS` (6), floored, so a move never asks for more than the
   source holds (Core spot USDC has 8 decimals).
-- `CoreVenueVault` (`core_venue_vault.py`): a `CoreVenue` for a Plasma
-  Vault's own Core account, from HyperEVM. The alpha bot and `vault-admin
-  status` build it through `alpha_bot.core_venue_from_config`.
-  - Beyond `CoreVenue`: `pending_state()`, the vault's pending-action state
-    (`CorePendingState`), read through the vault's `UniversalReader` with
-    the SDK's `HyperCorePendingReader`. The alpha bot's tick stops while
-    an action is pending ([The tick loop](#the-tick-loop)).
-  - Also beyond `CoreVenue`: `core_usdc()`, the vault's Core spot USDC
-    (`spotBalance` of token 0), scaled by `tokenInfo`'s wei decimals; both
-    read on each call, in one Multicall3 batch (`_read_batch`, as
-    `venue_position`). Returns a `CoreSpotUsdc`: `total` (the vault's
-    capital there, as the NAV counts it), `hold` (reserved by Core for
-    open spot orders) and `free` (`total - hold`, what
-    `HyperCoreMarginFuse` lets move to perp). A `hold` over `total` read
-    from Core raises `CoreVenueError`; built directly, `ValueError`. A
-    Core account that does not exist yet reads as 0 (probed on mainnet: no
-    revert), so `vault-admin status` works before the first deposit.
-  - Also beyond `CoreVenue`: `refresh_core_market()`, the vault's
-    `updateMarketsBalances([55])` signed by `ctx`. Its errors split as
-    `order`'s: a revert is `CoreVenueError`, an unknown outcome
-    `CoreVenueUncertainError`.
-  - Also beyond `CoreVenue`: `transfer_to_core(usdc)`, up to `usdc` of
-    the vault's USDC (EVM units, `USDC_DECIMALS` (6)) to its Core spot
-    balance: `execute` with the market-55 deposit fuse
-    (`HyperCoreDepositFuse`), signed by `ctx`. The fuse sends the smaller
-    of `usdc` and the vault's USDC balance, so the method returns a
-    `SentTransfer` with the amount that left the vault, read from the
-    fuse's `HyperCoreDepositFuseEnter` event (the SDK's
-    `find_hypercore_events`). Errors as `order`'s, plus two after the
-    transaction mines: a vault with no USDC sends nothing
-    (`CoreVenueError`), and an event that does not decode is
-    `CoreVenueUncertainError` (USDC may have left).
-  - Also beyond `CoreVenue`: `transfer_to_perp(usd)`, `usd` (floored to
-    `usd6`) of the vault's Core spot USDC to its perp margin: `execute`
-    with the market-55 margin fuse (`HyperCoreMarginFuse`, CoreWriter's
-    USD class transfer), signed by `ctx`. Returns a `SentTx`: the fuse
-    moves exactly that amount or reverts (`CoreVenueError`), for example
-    on an account Core does not know yet, a move over the market's
-    `MaxUsdClassTransferUsd6` cap (provisioning sets it to `V`, the
-    expected TVL), or over Core spot's free USDC (`core_usdc().free`).
-    The floor only drops Core spot's 7th and 8th decimals. Other errors as
-    `order`'s; an amount that floors to 0 raises `ValueError` before
-    anything is sent.
-  - Core credits a transfer a block or more later. A fresh Core account
-    pays a 1 USDC activation fee out of its first transfer (measured on
-    mainnet); the fuse's expected credit allows for it. Until the credit
-    shows on Core spot, or the transfer times out, the vault's action is
-    pending: `execute` and `updateMarketsBalances` revert. A move to perp
-    margin has no Core credit to wait for: it stays pending until the
-    market's transfer window (`WindowTransferSeconds`, 2 s unless
-    configured) has passed and Core's L1 block has advanced.
+- `CoreVenueVault` (`core_venue_vault.py`): a Plasma Vault's own Core
+  account, from HyperEVM. The alpha bot and `vault-admin status` build it
+  through `alpha_bot.core_venue_from_config`. It implements two
+  protocols, with one object because both use the same account, the same
+  signer and the same reads: `CoreVenue`, which the perp leg trades
+  through, and `alpha_bot.CoreAccountProtocol`, what the tick needs from
+  the account beyond the perp leg ([The tick loop](#the-tick-loop)).
   - Build it with `CoreVenueVault.from_vault(ctx, vault, coins)`; HyperEVM
     mainnet only (by chain id, so an anvil fork of it passes).
   - On a fork, orders stay on the fork (no node relays them to Core), and
     the precompiles answer empty unless stubbed, so construction raises
     `CoreVenueError`. The funding ledger is read from the mainnet info API
     even then: the real history of the vault's address.
-  - Core state comes from the read precompiles (the SDK's `HyperCoreReader`);
-    the funding ledger from the info API (`hl_info.funding_since`).
-  - Each coin is resolved at construction: the info API gives its asset
-    index, Core's `perpAssetInfo` must name it back the same, or construction
-    raises. A coin not given there raises on every read.
-  - `venue_position` reads the venue position, the account margin summary and
-    the mark in one Multicall3 `aggregate3` call, so all three see one Core
-    state. A read missing from that call, or an empty answer to the whole
-    call, raises; nothing is re-read alone.
-  - Only native perps: a coin on a HIP-3 dex is refused at construction.
-  - `margin_used` is the account's, across all its venue positions, also for
-    an isolated one; `liquidation_px` is `None` (no precompile reports it).
-  - `order` is the vault's `execute` with one `HyperCoreOrderFuse.enter`
-    action (IOC), signed by `ctx`'s signer, which needs the vault's alpha
-    role. It returns a `SentOrder` whose `SentTx` holds the transaction hash
-    and gas, once the transaction is mined. The receipt only means
-    CoreWriter queued the order: Core runs it in a later L1 block, and only
-    the next read of the venue position shows the fill.
-  - A revert is a refusal (`CoreVenueError`): nothing was queued. Most come
-    from the gas estimate, so nothing is sent at all. Examples: the account
-    not activated on Core, an order over the `PerpMarket` per-order cap, a
-    second order in one L1 block. Any other failure while sending (no
-    receipt, transport, an unparsable RPC answer) raises
-    `CoreVenueUncertainError`. So does a context with a signer address but
-    no private key: the send refuses it, but in a way that cannot be told
-    apart from failures after the broadcast. Build `ctx` with the key.
+  - As `CoreVenue`:
+    - Core state comes from the read precompiles (the SDK's
+      `HyperCoreReader`); the funding ledger from the info API
+      (`hl_info.funding_since`).
+    - Each coin is resolved at construction: the info API gives its asset
+      index, Core's `perpAssetInfo` must name it back the same, or
+      construction raises. A coin not given there raises on every read.
+    - `venue_position` reads the venue position, the account margin
+      summary and the mark in one Multicall3 `aggregate3` call, so all
+      three see one Core state. A read missing from that call, or an empty
+      answer to the whole call, raises; nothing is re-read alone.
+    - Only native perps: a coin on a HIP-3 dex is refused at construction.
+    - `margin_used` is the account's, across all its venue positions, also
+      for an isolated one; `liquidation_px` is `None` (no precompile
+      reports it).
+    - `order` is the vault's `execute` with one `HyperCoreOrderFuse.enter`
+      action (IOC), signed by `ctx`'s signer, which needs the vault's alpha
+      role. It returns a `SentOrder` whose `SentTx` holds the transaction
+      hash and gas, once the transaction is mined. The receipt only means
+      CoreWriter queued the order: Core runs it in a later L1 block, and
+      only the next read of the venue position shows the fill.
+    - A revert is a refusal (`CoreVenueError`): nothing was queued. Most
+      come from the gas estimate, so nothing is sent at all. Examples: the
+      account not activated on Core, an order over the `PerpMarket`
+      per-order cap, a second order in one L1 block. Any other failure
+      while sending (no receipt, transport, an unparsable RPC answer)
+      raises `CoreVenueUncertainError`. So does a context with a signer
+      address but no private key: the send refuses it, but in a way that
+      cannot be told apart from failures after the broadcast. Build `ctx`
+      with the key.
+  - As `alpha_bot.CoreAccountProtocol`:
+    - `pending_state()`, the vault's pending-action state
+      (`CorePendingState`), read through the vault's `UniversalReader`
+      with the SDK's `HyperCorePendingReader`. The alpha bot's tick stops
+      while an action is pending.
+    - `core_usdc()`, the vault's Core spot USDC (`spotBalance` of token
+      0), scaled by `tokenInfo`'s wei decimals; both read on each call, in
+      one Multicall3 batch (`_read_batch`, as `venue_position`). Returns a
+      `CoreSpotUsdc`: `total` (the vault's capital there, as the NAV
+      counts it), `hold` (reserved by Core for open spot orders) and
+      `free` (`total - hold`, what `HyperCoreMarginFuse` lets move to
+      perp). A `hold` over `total` read from Core raises
+      `CoreVenueError`; built directly, `ValueError`. A Core account that
+      does not exist yet reads as 0 (probed on mainnet: no revert), so
+      `vault-admin status` works before the first deposit.
+    - `refresh_core_market()`, the vault's `updateMarketsBalances([55])`
+      signed by `ctx`. Its errors split as `order`'s: a revert is
+      `CoreVenueError`, an unknown outcome `CoreVenueUncertainError`.
+    - `transfer_to_core(usdc)`, up to `usdc` of the vault's USDC (EVM
+      units, `USDC_DECIMALS` (6)) to its Core spot balance: `execute`
+      with the market-55 deposit fuse (`HyperCoreDepositFuse`), signed by
+      `ctx`. The fuse sends the smaller of `usdc` and the vault's USDC
+      balance, so the method returns a `SentTransfer` with the amount
+      that left the vault, read from the fuse's
+      `HyperCoreDepositFuseEnter` event (the SDK's
+      `find_hypercore_events`). Errors as `order`'s, plus two after the
+      transaction mines: a vault with no USDC sends nothing
+      (`CoreVenueError`), and an event that does not decode is
+      `CoreVenueUncertainError` (USDC may have left).
+    - `transfer_to_perp(usd)`, `usd` (floored to `usd6`) of the vault's
+      Core spot USDC to its perp margin: `execute` with the market-55
+      margin fuse (`HyperCoreMarginFuse`, CoreWriter's USD class
+      transfer), signed by `ctx`. Returns a `SentTx`: the fuse moves
+      exactly that amount or reverts (`CoreVenueError`), for example on an
+      account Core does not know yet, a move over the market's
+      `MaxUsdClassTransferUsd6` cap (provisioning sets it to `V`, the
+      expected TVL), or over Core spot's free USDC (`core_usdc().free`).
+      The floor only drops Core spot's 7th and 8th decimals. Other errors
+      as `order`'s; an amount that floors to 0 raises `ValueError` before
+      anything is sent.
+    - Core credits a transfer a block or more later. A fresh Core account
+      pays a 1 USDC activation fee out of its first transfer (measured on
+      mainnet); the fuse's expected credit allows for it. Until the credit
+      shows on Core spot, or the transfer times out, the vault's action is
+      pending: `execute` and `updateMarketsBalances` revert. A move to
+      perp margin has no Core credit to wait for: it stays pending until
+      the market's transfer window (`WindowTransferSeconds`, 2 s unless
+      configured) has passed and Core's L1 block has advanced.
 - Errors: a venue failure raises `CoreVenueError`; a write whose outcome is
   unknown (no receipt, transport) raises its subclass
   `CoreVenueUncertainError`. Caller bugs (non-positive size, off-grid

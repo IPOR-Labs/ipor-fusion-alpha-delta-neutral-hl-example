@@ -1,10 +1,18 @@
-"""`CoreVenue` for a Plasma Vault's own Hyper Core account.
+"""A Plasma Vault's own Hyper Core account, as two protocols: `CoreVenue`,
+what the perp leg trades through, and `alpha_bot.CoreAccountProtocol`, what
+the tick needs from the account beyond the perp leg.
 
 Core state comes from the read precompiles on HyperEVM, through the SDK's
 `HyperCoreReader`; the funding ledger, which no precompile carries, from the
-info API (`hl_info`). Orders are the vault's `execute` with the market-55
-order fuse (`HyperCoreOrderFuse`), sent by the context's signer. Beyond
+info API (`hl_info`). Writes are the vault's own calls, sent by the
+context's signer.
+
 `CoreVenue`:
+
+- the reads of a venue position, the account and the market;
+- orders: `execute` with the market-55 order fuse (`HyperCoreOrderFuse`).
+
+`alpha_bot.CoreAccountProtocol`:
 
 - the vault's pending-action state: the SDK's `HyperCorePendingReader`,
   through the vault's `UniversalReader`;
@@ -194,12 +202,17 @@ def _decoded(call: Call[_T], result: tuple[bool, bytes], what: str) -> _T:
 
 
 class CoreVenueVault:
-    """`CoreVenue` for the Core account a Plasma Vault holds through its
-    market-55 fuses; the account is the vault's own address.
+    """The Core account a Plasma Vault holds through its market-55 fuses; the
+    account is the vault's own address.
+
+    Implements `CoreVenue` and `alpha_bot.CoreAccountProtocol`, by their
+    methods: this module cannot import `alpha_bot`, which imports it. One
+    class does both because both use the same account, the same signer and
+    the same reads.
 
     Reads take an `address` like every `CoreVenue`, so any Core account can be
-    read; the bot reads the vault's. Orders need `ctx` to sign as an account
-    allowed to call the vault's `execute` (the alpha bot signer)."""
+    read; the bot reads the vault's. Writes (orders, the refresh, the
+    transfers) need `ctx` to sign as the alpha bot signer."""
 
     def __init__(
         self,
