@@ -14,14 +14,14 @@ nothing else while one is: the vault's `execute` reverts for everyone until
 it settles, so any step would only fail. The next tick asks again.
 
 The split is the margin rule: deployable capital `D` is everything the vault
-holds on both venues (idle USDC, the UBTC's value, USDC on Core spot, the
-perp account's value), the spot target is `S = D * L / (L + 1)` and the
-margin target `M = S / L`, with `L` = `MARGIN_LEVERAGE`. So the short, as
-large as the spot, is backed by margin as if at `L`x, whatever leverage Core
-holds it at. A swap or a transfer between the venues moves value between
-the terms of `D` and leaves it alone, so the targets are a fixed point: a
-deposit raises them and gets deployed over the following ticks without
-anything having to track that it arrived.
+holds on both venues (idle USDC, the UBTC's value, the free USDC on Core
+spot, the perp account's value), the spot target is `S = D * L / (L + 1)`
+and the margin target `M = S / L`, with `L` = `MARGIN_LEVERAGE`. So the
+short, as large as the spot, is backed by margin as if at `L`x, whatever
+leverage Core holds it at. A swap or a transfer between the venues moves
+value between the terms of `D` and leaves it alone, so the targets are a
+fixed point: a deposit raises them and gets deployed over the following
+ticks without anything having to track that it arrived.
 """
 
 from __future__ import annotations
@@ -188,7 +188,7 @@ def capital_targets(
     idle_usdc: Amount,
     held_ubtc: Amount,
     usdc_per_ubtc: Fraction,
-    core_usdc: Decimal,
+    core_free_usd: Decimal,
     margin_usd: Decimal,
     margin_leverage: int,
     usdc_decimals: int,
@@ -196,13 +196,21 @@ def capital_targets(
 ) -> CapitalTargets:
     """The margin rule (module docstring): `D`, then `S` and `M` from it.
 
-    `D` counts every place the vault's capital sits, so the targets are a
-    fixed point rather than a ratchet: buying UBTC or moving USDC to Core
-    shifts value between the terms and leaves the sum alone; only a deposit,
-    a withdrawal, a price move or the hedge's PnL and funding shift it.
-    `core_usdc` and `margin_usd` are added as separate balances, as Core
-    keeps spot and perp collateral apart in its standard account mode; an
-    account mode that pools them would count that USDC twice.
+    `D` counts every place the vault's capital can be deployed from, so the
+    targets are a fixed point rather than a ratchet: buying UBTC or moving
+    USDC to Core shifts value between the terms and leaves the sum alone;
+    only a deposit, a withdrawal, a price move, the hedge's PnL and funding,
+    or a change in a Core spot order's hold shift it. `core_free_usd` and
+    `margin_usd` are added as separate balances, as Core keeps spot and perp
+    collateral apart in its standard account mode; an account mode that
+    pools them would count that USDC twice.
+
+    Of Core spot's USDC, `D` counts only the free part (`CoreSpotUsdc.free`):
+    USDC held by an open Core spot order cannot reach the perp margin, and
+    counting it would leave the margin short by the hold once a shortfall is
+    paid from the spot leg's sale (it sells down to `S = D - M`). `D`
+    therefore differs from the NAV (market 55 counts the total) by the
+    hold. This bot places no Core spot orders: the hold is 0.
 
     Taking the leverage as a parameter keeps this a function of its inputs
     alone and puts the choice at the call site.
@@ -212,7 +220,9 @@ def capital_targets(
     misses its own trade floor by a satoshi."""
     idle_usd = Fraction(int(idle_usdc), 10**usdc_decimals)
     held_usd = Fraction(int(held_ubtc), 10**ubtc_decimals) * usdc_per_ubtc
-    deployable_usd = idle_usd + held_usd + Fraction(core_usdc) + Fraction(margin_usd)
+    deployable_usd = (
+        idle_usd + held_usd + Fraction(core_free_usd) + Fraction(margin_usd)
+    )
     # `D` stays signed, the targets do not: `vault-admin status` passes an
     # unfunded account's value, which can be below zero.
     spot_usd = (
@@ -281,11 +291,8 @@ def margin_step(
     refill (`margin_shortfall - core_free`) and in the move
     (`min(core_free, margin_shortfall)`): USDC held by an open Core spot
     order cannot reach perp, so counting it as already on Core would leave
-    the margin short by the hold while the order is open. A shortfall that
-    idle and free USDC cannot cover is paid from the spot leg's sale, and
-    that still ends short by the hold: the spot leg sells down to its
-    target `S = D - M`, and `D` counts the held USDC as if it could reach
-    perp. This bot places no Core spot orders, so the hold is 0.
+    the margin short by the hold while the order is open. `D` counts the
+    free part alone for the same reason (`capital_targets`).
 
     Amounts are floored to 6 decimals, the resolution of both transfers
     (USDC on HyperEVM, USD on Core's margin fuse), so the move returned is
@@ -625,7 +632,7 @@ class AlphaBot:
             idle_usdc,
             held_ubtc,
             usdc_per_ubtc,
-            core_usdc=core_usdc.total,
+            core_free_usd=core_usdc.free,
             margin_usd=margin_usd,
             margin_leverage=MARGIN_LEVERAGE,
             usdc_decimals=self._config.spot.usdc_decimals,

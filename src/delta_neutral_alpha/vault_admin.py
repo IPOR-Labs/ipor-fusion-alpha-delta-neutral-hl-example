@@ -1206,7 +1206,7 @@ class Status:
             self.idle_usdc,
             self.held_ubtc,
             self.usdc_per_ubtc,
-            core_usdc=self.core_usdc.total,
+            core_free_usd=self.core_usdc.free,
             margin_usd=self.margin_usd,
             margin_leverage=MARGIN_LEVERAGE,
             usdc_decimals=self.usdc_decimals,

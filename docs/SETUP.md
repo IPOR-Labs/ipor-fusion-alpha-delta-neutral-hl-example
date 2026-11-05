@@ -203,7 +203,8 @@ and the rest at any time.
       balances apart, [Hyper Core: the vault's own
       account](#hyper-core-the-vaults-own-account)).
     - `core spot free`: the part of `core spot` that can move to the perp
-      margin; Core holds the rest for open spot orders (`hold`).
+      margin, and the part `deployable` counts; Core holds the rest for
+      open spot orders (`hold`).
     - `funding`: what the hedge has received on its coin (Hyper Core pays
       or charges it every hour): the signed total to four decimals (an
       hourly payment on a small hedge is a fraction of a cent), the number
@@ -474,13 +475,15 @@ Start the alpha bot; what startup checks; what a tick does and logs.
   4. read the vault: idle USDC, UBTC held, the BTC price from the vault's
      own price oracle;
   5. targets, by the margin rule. Deployable capital `D` = idle USDC +
-     the UBTC's value + the Core spot USDC + the Core account's value
-     (signed: below zero when the account is; `S` and `M` are then 0). Spot
-     target `S = D x L / (L + 1)`, margin target `M = S / L`, with `L` =
-     `MARGIN_LEVERAGE` (5): the short, as large as the spot, is backed by
-     margin as if at 5x, whatever leverage Core holds it at (5/6 spot, 1/6
-     margin). A swap or a transfer to Core leaves `D` alone; a deposit, a
-     price move, the hedge's PnL and funding move it. Only `S` is acted on:
+     the UBTC's value + the free Core spot USDC (`core_usdc_free`) + the
+     Core account's value (signed: below zero when the account is; `S`
+     and `M` are then 0). Spot target `S = D x L / (L + 1)`, margin
+     target `M = S / L`, with `L` = `MARGIN_LEVERAGE` (5): the short, as
+     large as the spot, is backed by margin as if at 5x, whatever leverage
+     Core holds it at (5/6 spot, 1/6 margin). A swap or a transfer to
+     Core leaves `D` alone; a deposit, a price move, the hedge's PnL and
+     funding move it, and so does a change in the hold of a Core spot
+     order (none with this bot). Only `S` is acted on:
      nothing moves USDC to Core's margin yet, so `M` is logged
      (`margin_target_usd`) to show the gap. **Not safe with real money:**
      the short grows with the spot against the margin the deployment left,
@@ -566,7 +569,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
 | `core_usdc` | the vault's USDC on Core spot, exact to Core's wei decimals for USDC (`weiDecimals`, 8): deposited, not yet margin. |
 | `core_usdc_free` | the part of `core_usdc` a move to perp margin can take, exact as `core_usdc`: Core holds the rest (`hold`) for open spot orders. Below `core_usdc` only while the vault has such orders. |
-| `deployable_usd` | `D` of step 5: the capital the targets split. Jumps: a deposit or a withdrawal; drifts: the BTC price, the hedge's PnL and funding. Negative only with the Core account below zero (`vault-admin status`; the tick refuses an unfunded account). |
+| `deployable_usd` | `D` of step 5: the capital the targets split. Jumps: a deposit or a withdrawal, or a change in the hold of a Core spot order (none with this bot); drifts: the BTC price, the hedge's PnL and funding. Negative only with the Core account below zero (`vault-admin status`; the tick refuses an unfunded account). |
 | `margin_target_usd` | `M` of step 5. `margin_usd` well below it: the margin is short of the rule (not topped up yet). |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |
 | `spot_gas_used` | gas used by that transaction; `null` with no swap. A swap batch costs about `GAS_PER_BATCH` (1.6M), near the small-block limit ([Small and big blocks](#small-and-big-blocks)). |

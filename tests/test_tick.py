@@ -181,7 +181,7 @@ def ubtc_worth(usd: int | Fraction, price: Fraction = PRICE) -> int:
 def targets_of(
     idle_usd: int = 0,
     held_ubtc: int = 0,
-    core_usd: str = "0",
+    core_free_usd: str | Decimal = "0",
     margin_usd: str = "0",
     price: Fraction = PRICE,
 ) -> CapitalTargets:
@@ -189,7 +189,7 @@ def targets_of(
         Amount(idle_usd * _USDC),
         Amount(held_ubtc),
         price,
-        core_usdc=Decimal(core_usd),
+        core_free_usd=Decimal(core_free_usd),
         margin_usd=Decimal(margin_usd),
         margin_leverage=MARGIN_LEVERAGE,
         usdc_decimals=hyperevm.USDC_DECIMALS,
@@ -207,8 +207,8 @@ def test_all_idle_splits_five_sixths_spot_one_sixth_margin() -> None:
 
 
 def test_deployable_counts_both_venues() -> None:
-    # $50 of UBTC + $10 on Core spot + $60 of margin = the $120 above.
-    targets = targets_of(held_ubtc=ubtc_worth(50), core_usd="10", margin_usd="60")
+    # $50 of UBTC + $10 free on Core spot + $60 of margin = the $120 above.
+    targets = targets_of(held_ubtc=ubtc_worth(50), core_free_usd="10", margin_usd="60")
     assert targets == targets_of(idle_usd=120)
 
 
@@ -217,7 +217,7 @@ def test_a_swap_or_a_transfer_to_core_leaves_the_targets_alone() -> None:
     (Fees and slippage do shrink `D`, by the little they cost.)"""
     settled = targets_of(idle_usd=120)
     bought = targets_of(idle_usd=70, held_ubtc=ubtc_worth(50))
-    moved_to_core = targets_of(idle_usd=100, core_usd="10", margin_usd="10")
+    moved_to_core = targets_of(idle_usd=100, core_free_usd="10", margin_usd="10")
     assert bought == settled
     assert moved_to_core == settled
 
@@ -248,7 +248,7 @@ def test_the_leverage_sets_the_split() -> None:
         Amount(120 * _USDC),
         Amount(0),
         PRICE,
-        core_usdc=Decimal(0),
+        core_free_usd=Decimal(0),
         margin_usd=Decimal(0),
         margin_leverage=1,
         usdc_decimals=hyperevm.USDC_DECIMALS,
@@ -463,12 +463,15 @@ def test_the_tick_aims_the_spot_leg_at_that_target() -> None:
     assert cap == Decimal(25)
 
 
-def test_the_tick_counts_the_core_spot_usdc() -> None:
+@pytest.mark.parametrize(("hold", "deployable"), [(0, 120), (4, 116), (10, 110)])
+def test_the_tick_counts_the_free_core_spot_usdc(hold: int, deployable: int) -> None:
+    """Of $10 on Core spot, `D` counts only what the hold leaves free."""
     spot = StubSpotLeg(idle_usdc=90 * _USDC, position=0)
-    # A nonzero hold too: `D` counts the whole balance, the held part included.
-    core = StubCoreAccount(core_usdc=CoreSpotUsdc(total=Decimal(10), hold=Decimal(4)))
+    core = StubCoreAccount(
+        core_usdc=CoreSpotUsdc(total=Decimal(10), hold=Decimal(hold))
+    )
     report = ran(bot(spot, StubVenue(account_value=Decimal(20)), core))
-    assert report.targets.deployable_usd == 120
+    assert report.targets.deployable_usd == deployable
 
 
 # --- ordering ---------------------------------------------------------------
@@ -779,15 +782,18 @@ def tick_report(
     is_spot_held_back: bool = False,
     refresh: RefreshReport | None = None,
 ) -> TickReport:
-    margin_usd, core_usdc, core_hold = "43.07", "12.34567800", "2.5"
-    targets = targets_of(idle_usd=100, core_usd=core_usdc, margin_usd=margin_usd)
+    margin_usd = "43.07"
+    core_usdc = CoreSpotUsdc(total=Decimal("12.34567800"), hold=Decimal("2.5"))
+    targets = targets_of(
+        idle_usd=100, core_free_usd=core_usdc.free, margin_usd=margin_usd
+    )
     return TickReport(
         idle_usdc=Amount(100 * _USDC),
         held_ubtc=Amount(0),
         targets=targets,
         usdc_per_ubtc=PRICE,
         margin_usd=Decimal(margin_usd),
-        core_usdc=CoreSpotUsdc(total=Decimal(core_usdc), hold=Decimal(core_hold)),
+        core_usdc=core_usdc,
         spot_ahead_usd=spot_ahead_usd,
         is_spot_held_back=is_spot_held_back,
         spot=spot or no_spot_trade(targets.spot_target_ubtc, Amount(0)),
@@ -928,8 +934,9 @@ def test_the_event_carries_the_money() -> None:
     # Exact, as `idle_usdc`: not rounded to the cent.
     assert logged["core_usdc"] == "12.34567800"
     assert logged["core_usdc_free"] == "9.84567800"
-    assert logged["deployable_usd"] == "155.42"
-    assert logged["margin_target_usd"] == "25.90"
+    # Idle + free Core spot USDC + margin: $100 + $9.85 + $43.07.
+    assert logged["deployable_usd"] == "152.92"
+    assert logged["margin_target_usd"] == "25.49"
     assert logged["btc_usd"] == "100000.00"
     assert logged["spot_ahead_usd"] == "0.00"
 

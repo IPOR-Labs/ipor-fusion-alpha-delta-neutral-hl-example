@@ -965,8 +965,8 @@ def field(text: str, label: str) -> str:
 
 
 def test_the_status_of_a_hedged_vault(warsaw: None):
-    # Hedged, not at the margin rule's targets: D = $131.47 (idle $43.50,
-    # spot $43.51, margin $42.96, core spot $1.50), so S = $109.56.
+    # Hedged, not at the margin rule's targets: D = $131.22 (idle $43.50,
+    # spot $43.51, margin $42.96, core spot free $1.25), so S = $109.35.
     text = format_status(status(51664, "0.00051", idle=43501931, funding=DEMO_FUNDING))
     assert text == (
         "vault\n"
@@ -978,17 +978,17 @@ def test_the_status_of_a_hedged_vault(warsaw: None):
         "\n"
         "spot\n"
         "  held:            0.00051664 UBTC ($43.51)\n"
-        "  target:          0.00130087 UBTC\n"
+        "  target:          0.00129839 UBTC\n"
         "  BTC:             $84,221.87\n"
         "\n"
         "hedge\n"
         "  short:           0.00051000 BTC ($42.95)\n"
         "  delta:           $0.56 spot ahead\n"
         "  margin:          $42.96\n"
-        "  margin target:   $21.91\n"
+        "  margin target:   $21.87\n"
         "  core spot:       $1.50\n"
         "  core spot free:  $1.25\n"
-        "  deployable:      $131.47\n"
+        "  deployable:      $131.22\n"
         "  funding:         +$0.0010, 3 payments since 2026-09-29 13:00\n"
         "\n"
         "withdrawal\n"
@@ -1043,7 +1043,7 @@ def test_a_flat_vault_has_no_delta_direction():
 def test_an_account_below_zero_shows_no_negative_target():
     """`D` is shown signed; the targets it splits into are never negative."""
     fields = status_fields(status(0, "0", idle=10_000_000, margin=Decimal("-100")))
-    assert fields["deployable_usd"] == "-88.50"
+    assert fields["deployable_usd"] == "-88.75"
     assert fields["margin_target_usd"] == "0.00"
     assert fields["spot_target_ubtc"] == "0.00000000"
 
@@ -1077,12 +1077,12 @@ def test_the_status_fields_of_a_hedged_vault(warsaw: None):
         "perp_short_btc": "0.00051000",
         "perp_short_usd": "42.95",
         "spot_ahead_usd": "0.56",
-        "spot_target_ubtc": "0.00130087",
+        "spot_target_ubtc": "0.00129839",
         "margin_usd": "42.96",
         "core_usdc": "1.50000000",
         "core_usdc_free": "1.25000000",
-        "deployable_usd": "131.47",
-        "margin_target_usd": "21.91",
+        "deployable_usd": "131.22",
+        "margin_target_usd": "21.87",
         "btc_usd": "84221.87",
         "funding_usdc": "0.001029",
         "funding_payments": 3,

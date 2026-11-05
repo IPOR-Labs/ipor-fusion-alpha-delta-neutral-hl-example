@@ -201,10 +201,10 @@ changing the strategy. What a tick does, step by step, is in
     action pending, its `execute` reverts for every caller, spot swaps
     included, so the tick stops there;
   - `core_usdc()`, read in step 2: the vault's USDC on Core spot, deposited
-    but not yet perp margin, logged as `core_usdc` (the total, which `D`
-    counts) and `core_usdc_free` (what a move to perp can take). A failed
-    read raises, like every Core read before the legs: nothing has been
-    sent yet;
+    but not yet perp margin, logged as `core_usdc` (the total, which the
+    NAV counts) and `core_usdc_free` (what a move to perp can take, and
+    what `D` counts). A failed read raises, like every Core read before
+    the legs: nothing has been sent yet;
   - `refresh_core_market()`, the tick's last step, sent only when the
     perp leg mined no order (an order's `execute` refreshes market 55
     itself) and none is uncertain: an uncertain order may be unmined,
@@ -241,18 +241,23 @@ changing the strategy. What a tick does, step by step, is in
   `test_the_quote_is_the_total_the_vault_s_refresh_stores` holds the
   quote to the vault's own refresh.
 - Targets: `capital_targets` (the margin rule), a pure function returning
-  `CapitalTargets`: `D` (idle USDC + the spot's value + `core_usdc` + the
-  Core account's value), `S = D x L / (L + 1)`, `M = S / L` and `S` in
-  UBTC, floored; exact `Fraction`s. `D` is signed (status passes an
+  `CapitalTargets`: `D` (idle USDC + the spot's value + Core spot's free
+  USDC + the Core account's value), `S = D x L / (L + 1)`, `M = S / L` and
+  `S` in UBTC, floored; exact `Fraction`s. `D` is signed (status passes an
   unfunded account's value as it is); `S` and `M` use `max(D, 0)`. A fixed
   point, not a ratchet: a swap or a transfer to Core moves value between
   the terms and leaves the sum alone. `L` is a parameter
-  (`MARGIN_LEVERAGE`, 5, at the call site). `core_usdc` and the account's
-  value are added as separate balances, as Core keeps them apart in its
-  standard account mode. `vault-admin status` (`Status.targets`) calls it
-  on the same reads. Only `S` is acted on: no step moves USDC to the
-  margin yet, so until one does, the spot leg spends idle USDC down to
-  zero and the margin stays where the deployment left it.
+  (`MARGIN_LEVERAGE`, 5, at the call site). Core spot's USDC and the
+  account's value are added as separate balances, as Core keeps them
+  apart in its standard account mode. Only the free part of Core spot's
+  USDC counts (`CoreSpotUsdc.free`): USDC held by an open Core spot order
+  cannot reach the margin, so `D` moves when such an order opens or
+  closes, and differs from the NAV (market 55 counts the total) by the
+  hold. The bot places no Core spot orders, so the hold is 0.
+  `vault-admin status` (`Status.targets`) calls it on the same reads. Only
+  `S` is acted on: no step moves USDC to the margin yet, so until one
+  does, the spot leg spends idle USDC down to zero and the margin stays
+  where the deployment left it.
 - Margin step: `margin_step`, a pure function returning one `MarginStep`
   towards `M`: `to_core` (vault USDC to Core spot), `to_perp` (Core spot
   to the perp margin) or `none`. With `margin_shortfall = M - margin`, it
