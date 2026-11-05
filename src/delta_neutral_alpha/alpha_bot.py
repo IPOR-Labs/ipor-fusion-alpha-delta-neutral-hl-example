@@ -171,26 +171,36 @@ class CapitalTargets:
 
 
 @dataclass(frozen=True)
-class TickReport:
-    """What one tick saw and what each leg did with it.
-
-    Built so `tick_fields` is a pure function of it: the tick's event is what
-    an operator follows the strategy by, and the only place a perp rejection
-    ever surfaces, so it is worth being able to test without a chain."""
+class TickReads:
+    """What steps 2-5 of a tick read and computed, before anything is sent;
+    a `SkippedTick` stops before them."""
 
     idle_usdc: Amount
     held_ubtc: Amount
-    targets: CapitalTargets
     usdc_per_ubtc: Fraction
     margin_usd: Decimal
     core_usdc: CoreSpotUsdc
+    short_btc: Decimal
+    targets: CapitalTargets
     # Unhedged delta at the top of the tick, before either leg moved: the
     # number a delta-neutral strategy exists to keep near zero, so it goes in
     # the tick event whether or not it bound anything. Signed -- positive is the spot
     # leg ahead of the hedge (net long), negative the hedge ahead (net short).
     # Those are different risks, and the sign is what tells them apart.
     spot_ahead_usd: Fraction
-    # True when that delta held the spot leg back from increasing this tick.
+
+
+@dataclass(frozen=True)
+class TickReport:
+    """What one tick saw (`reads`) and what each leg did with it.
+
+    Built so `tick_fields` is a pure function of it: the tick's event is what
+    an operator follows the strategy by, and the only place a perp rejection
+    ever surfaces, so it is worth being able to test without a chain."""
+
+    reads: TickReads
+    # True when `reads.spot_ahead_usd` held the spot leg back from increasing
+    # this tick.
     is_spot_held_back: bool
     spot: StepReport
     perp: PerpStepReport
@@ -347,7 +357,6 @@ def _spot_fields(
     traded = report.direction != "none"
     step_usd = Fraction(int(report.step_ubtc), 10**decimals) * usdc_per_ubtc
     return {
-        "spot_ubtc": units_to_str(int(report.position_ubtc_before), decimals),
         "spot_target_ubtc": units_to_str(int(report.target_ubtc), decimals),
         "spot_direction": report.direction,
         # On a no-trade, why nothing traded: None is "at target".
@@ -363,7 +372,6 @@ def _spot_fields(
 def _perp_fields(report: PerpStepReport) -> dict[str, object]:
     attempted = report.direction != "none"
     return {
-        "perp_short_btc": format_btc(report.short_btc_before),
         "perp_target_btc": format_btc(report.target_btc),
         "perp_direction": report.direction,
         "perp_clamped_by": report.clamped_by,
@@ -391,22 +399,33 @@ def tick_fields(
 ) -> dict[str, object]:
     """The fields of the one event a tick logs: what an operator reads."""
     return {
-        "idle_usdc": units_to_str(int(report.idle_usdc), usdc_decimals),
-        "margin_usd": usd_to_str(report.margin_usd),
-        **core_usdc_fields(report.core_usdc),
-        **target_fields(report.targets),
-        "btc_usd": usd_to_str(report.usdc_per_ubtc),
-        # The unhedged delta is the strategy's whole point, so it is always
-        # there. Positive is spot ahead (net long), negative hedge ahead (net
-        # short); "-0.00" is negative by at most half a cent, sign kept.
-        "spot_ahead_usd": usd_to_str(report.spot_ahead_usd),
+        **_read_fields(report.reads, spot_decimals, usdc_decimals),
         # True when the hedge lags too far for the spot leg to grow this tick.
         # Once is normal, the hedge catches up on the next tick; true tick
         # after tick means the perp venue is not filling.
         "spot_held": report.is_spot_held_back,
-        **_spot_fields(report.spot, report.usdc_per_ubtc, spot_decimals),
+        **_spot_fields(report.spot, report.reads.usdc_per_ubtc, spot_decimals),
         **_perp_fields(report.perp),
         **_refresh_fields(report.refresh),
+    }
+
+
+def _read_fields(
+    reads: TickReads, spot_decimals: int, usdc_decimals: int
+) -> dict[str, object]:
+    return {
+        "idle_usdc": units_to_str(int(reads.idle_usdc), usdc_decimals),
+        "margin_usd": usd_to_str(reads.margin_usd),
+        **core_usdc_fields(reads.core_usdc),
+        **target_fields(reads.targets),
+        "btc_usd": usd_to_str(reads.usdc_per_ubtc),
+        # The unhedged delta is the strategy's whole point, so it is always
+        # there. Positive is spot ahead (net long), negative hedge ahead (net
+        # short); "-0.00" is negative by at most half a cent, sign kept.
+        "spot_ahead_usd": usd_to_str(reads.spot_ahead_usd),
+        # Both legs at the top of the tick (steps 3-4), before either moved.
+        "spot_ubtc": units_to_str(int(reads.held_ubtc), spot_decimals),
+        "perp_short_btc": format_btc(reads.short_btc),
     }
 
 
@@ -598,7 +617,8 @@ class AlphaBot:
            USDC;
         3. read the hedge;
         4. read the vault -- idle USDC, spot position, price;
-        5. compute the targets by the margin rule (`capital_targets`);
+        5. compute the targets by the margin rule (`capital_targets`) and the
+           unhedged delta; steps 2-5 make the tick's `TickReads`;
         6. hold that target back if the hedge is too far behind;
         7. step the spot leg toward it;
         8. re-read the spot position and step the perp leg at it;
@@ -653,20 +673,31 @@ class AlphaBot:
             usdc_decimals=self._config.spot.usdc_decimals,
             ubtc_decimals=self._config.spot.ubtc_decimals,
         )
-        target = targets.spot_target_ubtc
-
-        # Step 6. Hold that target back if the hedge is too far behind.
-        #
-        # Signed, and the sign matters: positive means the spot leg is ahead of
-        # the hedge -- net long, the exposure this guard exists for. Negative
-        # means the hedge is ahead, where growing spot *closes* the gap rather
-        # than widening it, so holding the spot back would block the very trade
-        # that fixes it.
+        # The unhedged delta, from step 3's and step 4's reads.
         spot_ahead_usd = (
             Fraction(int(held_ubtc), 10**self._config.spot.ubtc_decimals)
             - Fraction(short_btc)
         ) * usdc_per_ubtc
+        reads = TickReads(
+            idle_usdc=idle_usdc,
+            held_ubtc=held_ubtc,
+            usdc_per_ubtc=usdc_per_ubtc,
+            margin_usd=margin_usd,
+            core_usdc=core_usdc,
+            short_btc=short_btc,
+            targets=targets,
+            spot_ahead_usd=spot_ahead_usd,
+        )
+        target = targets.spot_target_ubtc
 
+        # Step 6. Hold that target back if the hedge is too far behind.
+        #
+        # The delta is signed, and the sign matters: positive means the spot
+        # leg is ahead of the hedge -- net long, the exposure this guard exists
+        # for. Negative means the hedge is ahead, where growing spot *closes*
+        # the gap rather than widening it, so holding the spot back would block
+        # the very trade that fixes it.
+        #
         # Two conditions answering different questions. The first holds the
         # spot leg back while the hedge trails by more than the perp leg will
         # trade, so spot cannot outgrow the hedge: max_step_usd bounds one
@@ -713,13 +744,7 @@ class AlphaBot:
         refresh = self._refresh() if perp.sent is None and not perp.uncertain else None
 
         return TickReport(
-            idle_usdc=idle_usdc,
-            held_ubtc=held_ubtc,
-            targets=targets,
-            usdc_per_ubtc=usdc_per_ubtc,
-            margin_usd=margin_usd,
-            core_usdc=core_usdc,
-            spot_ahead_usd=spot_ahead_usd,
+            reads=reads,
             is_spot_held_back=is_spot_held_back,
             spot=spot,
             perp=perp,

@@ -221,10 +221,16 @@ changing the strategy. What a tick does, step by step, is in
     (`CoreVenueVault` below). The tick does not call them. **Planned:**
     the margin step, before the spot step.
 - `AlphaBot.tick` returns a `TickReport`, or a `SkippedTick` when it
-  stopped at a pending action. `do_fusion` logs the first as one `tick`
-  event, its fields from `tick_fields`, and the second as `tick skipped:
-  Core action pending`, from `skipped_tick_fields` (pure functions: tests
-  check them without a chain).
+  stopped at a pending action. A `TickReport` holds what steps 2-5 read
+  and computed in `TickReport.reads` (a `TickReads`), and what each leg
+  did. The tick event's `spot_ubtc` and `perp_short_btc` are those reads,
+  from the top of the tick; the legs read again before they step, and the
+  perp leg's target, direction and step come from its own read, so on a
+  venue that moved in between, `perp_short_btc` and the step do not add
+  up. `do_fusion` logs a `TickReport` as one `tick` event, its fields from
+  `tick_fields`, and a `SkippedTick` as `tick skipped: Core action
+  pending`, from `skipped_tick_fields` (pure functions: tests check them
+  without a chain).
 - `vault-admin status` shares the tick's wiring: `spot_leg_from_config`
   builds the spot leg for both, and `core_venue_from_config` the one venue
   that is both the perp leg's and the Core account. `read_status` makes

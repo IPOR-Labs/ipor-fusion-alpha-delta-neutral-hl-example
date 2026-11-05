@@ -1723,10 +1723,12 @@ def test_status_reads_what_the_tick_reads():
     report = ran(bot(spot, venue, tick_core))
     spot, venue, status_core = *legs(), core()
     read = read_stub_status(spot, venue, status_core)
-    assert read.spot_ahead_usd == report.spot_ahead_usd == Fraction(30)
-    assert read.targets == report.targets
-    assert read.margin_usd == report.margin_usd
-    assert read.core_usdc == report.core_usdc == core_usdc
+    assert read.spot_ahead_usd == report.reads.spot_ahead_usd == Fraction(30)
+    assert read.targets == report.reads.targets
+    assert read.margin_usd == report.reads.margin_usd
+    assert read.core_usdc == report.reads.core_usdc == core_usdc
+    assert read.held_ubtc == report.reads.held_ubtc == held
+    assert read.short_btc == report.reads.short_btc == Decimal("0.0002")
     assert status_core.read_methods == tick_core.read_methods
     assert read.short_btc == Decimal("0.0002")
     assert "step_towards" not in spot.calls

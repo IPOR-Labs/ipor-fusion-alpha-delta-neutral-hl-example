@@ -36,6 +36,7 @@ from delta_neutral_alpha.alpha_bot import (
     MarginStep,
     RefreshReport,
     SkippedTick,
+    TickReads,
     TickReport,
     capital_targets,
     check_signer_gas,
@@ -458,7 +459,7 @@ def test_the_tick_aims_the_spot_leg_at_that_target() -> None:
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=0)
     report = ran(bot(spot, StubVenue(account_value=Decimal(20))))
     target, cap = spot.targets[0]
-    assert report.targets == targets_of(idle_usd=100, margin_usd="20")
+    assert report.reads.targets == targets_of(idle_usd=100, margin_usd="20")
     assert int(target) == ubtc_worth(100)
     assert cap == Decimal(25)
 
@@ -471,7 +472,7 @@ def test_the_tick_counts_the_free_core_spot_usdc(hold: int, deployable: int) -> 
         core_usdc=CoreSpotUsdc(total=Decimal(10), hold=Decimal(hold))
     )
     report = ran(bot(spot, StubVenue(account_value=Decimal(20)), core))
-    assert report.targets.deployable_usd == deployable
+    assert report.reads.targets.deployable_usd == deployable
 
 
 # --- ordering ---------------------------------------------------------------
@@ -512,7 +513,7 @@ def test_the_tick_reports_the_core_spot_usdc() -> None:
     core_usdc = CoreSpotUsdc(total=Decimal("7.5"), hold=Decimal("0.5"))
     core = StubCoreAccount(core_usdc=core_usdc)
     report = ran(bot(StubSpotLeg(idle_usdc=100 * _USDC), core=core))
-    assert report.core_usdc == core_usdc
+    assert report.reads.core_usdc == core_usdc
     assert core.read_methods == ["pending_state", "core_usdc"]
 
 
@@ -600,7 +601,7 @@ def test_a_converged_tick_trades_nothing() -> None:
     )
     spot = StubSpotLeg(idle_usdc=0, position=held)
     report = ran(bot(spot, venue))
-    assert int(report.targets.spot_target_ubtc) == held
+    assert int(report.reads.targets.spot_target_ubtc) == held
     assert report.spot.direction == "none"
     assert report.perp.direction == "none"
     assert venue.orders == []
@@ -719,7 +720,7 @@ def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = ran(bot(spot, venue))
 
-    assert int(report.targets.spot_target_ubtc) > held  # an increase, held back
+    assert int(report.reads.targets.spot_target_ubtc) > held  # an increase, held back
     assert report.is_spot_held_back is True
     # The leg was still called, with a target equal to what it already holds,
     # so it converges honestly instead of being skipped.
@@ -769,7 +770,7 @@ def test_the_unhedged_delta_is_measured_before_either_leg_moves() -> None:
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = ran(bot(spot, venue))
     # 0.0005 held - 0.0002 short = 0.0003 BTC at $100k = $30.
-    assert report.spot_ahead_usd == Fraction(30)
+    assert report.reads.spot_ahead_usd == Fraction(30)
 
 
 # --- the tick event --------------------------------------------------------
@@ -781,6 +782,8 @@ def tick_report(
     spot_ahead_usd: Fraction = Fraction(0),
     is_spot_held_back: bool = False,
     refresh: RefreshReport | None = None,
+    held_ubtc: Amount = Amount(0),
+    short_btc: Decimal = Decimal(0),
 ) -> TickReport:
     margin_usd = "43.07"
     core_usdc = CoreSpotUsdc(total=Decimal("12.34567800"), hold=Decimal("2.5"))
@@ -788,13 +791,16 @@ def tick_report(
         idle_usd=100, core_free_usd=core_usdc.free, margin_usd=margin_usd
     )
     return TickReport(
-        idle_usdc=Amount(100 * _USDC),
-        held_ubtc=Amount(0),
-        targets=targets,
-        usdc_per_ubtc=PRICE,
-        margin_usd=Decimal(margin_usd),
-        core_usdc=core_usdc,
-        spot_ahead_usd=spot_ahead_usd,
+        reads=TickReads(
+            idle_usdc=Amount(100 * _USDC),
+            held_ubtc=held_ubtc,
+            usdc_per_ubtc=PRICE,
+            margin_usd=Decimal(margin_usd),
+            core_usdc=core_usdc,
+            short_btc=short_btc,
+            targets=targets,
+            spot_ahead_usd=spot_ahead_usd,
+        ),
         is_spot_held_back=is_spot_held_back,
         spot=spot or no_spot_trade(targets.spot_target_ubtc, Amount(0)),
         perp=perp,
@@ -941,6 +947,21 @@ def test_the_event_carries_the_money() -> None:
     assert logged["spot_ahead_usd"] == "0.00"
 
 
+def test_the_event_carries_the_legs_as_the_tick_read_them() -> None:
+    # The step reports read each leg again, just after; on a venue that
+    # moved in between they differ, and the event shows the tick's reads.
+    logged = fields(
+        tick_report(
+            perp_report(short_btc_before=Decimal("0.0004")),
+            spot=no_spot_trade(Amount(50_000), Amount(40_000)),
+            held_ubtc=Amount(30_000),
+            short_btc=Decimal("0.0003"),
+        )
+    )
+    assert logged["spot_ubtc"] == "0.00030000"
+    assert logged["perp_short_btc"] == "0.00030000"
+
+
 def test_the_event_flags_a_held_spot_leg() -> None:
     # The condition that stops the bot deploying capital must not be inferable
     # only from the absence of a spot step.
@@ -1035,10 +1056,10 @@ def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
     spot = StubSpotLeg(idle_usdc=100_000 * _USDC, position=held)
     report = ran(bot(spot, venue, app=app))
 
-    assert int(report.targets.spot_target_ubtc) > held  # an increase, held back
+    assert int(report.reads.targets.spot_target_ubtc) > held  # an increase, held back
     assert app.max_step_usd == Decimal(5000)
     assert app.max_hedge_lag_usd == Decimal(10)
-    assert report.spot_ahead_usd == Fraction(4950)
+    assert report.reads.spot_ahead_usd == Fraction(4950)
     assert report.is_spot_held_back is True
     assert int(spot.targets[0][0]) == held
 
@@ -1068,7 +1089,7 @@ def test_an_over_hedged_position_does_not_hold_the_spot_leg_back() -> None:
     report = ran(bot(spot, venue))
 
     # Signed: the hedge is ahead, which is a different risk from being behind.
-    assert report.spot_ahead_usd == Fraction(-30)
+    assert report.reads.spot_ahead_usd == Fraction(-30)
     assert report.is_spot_held_back is False
     assert int(spot.targets[0][0]) > held  # the increase went through
 

@@ -1359,7 +1359,7 @@ def test_the_tick_hedges_the_sandbox_vault(
 
     assert isinstance(report, TickReport)
     # The stubbed spot balance, read through the real venue.
-    assert report.core_usdc == CoreSpotUsdc(
+    assert report.reads.core_usdc == CoreSpotUsdc(
         total=CORE_SPOT_USDC_DECIMAL, hold=Decimal(0)
     )
     assert report.spot.direction == "increase"
