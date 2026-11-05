@@ -6,6 +6,7 @@ Pure functions -- no fork, no Core, no Docker."""
 
 from collections.abc import Callable
 from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 from ipor_fusion.hypercore import ORDER_DECIMALS
@@ -200,10 +201,19 @@ def test_usd6_floor(usd: str, expected: int) -> None:
     assert usd6_floor(Decimal(usd)) == expected
 
 
+def test_usd6_floor_takes_an_exact_fraction() -> None:
+    assert usd6_floor(Fraction(250, 3)) == 83_333_333
+
+
 @pytest.mark.parametrize("usd", ["-0.000001", "-1", "NaN", "Infinity", "sNaN"])
 def test_usd6_floor_rejects(usd: str) -> None:
     with pytest.raises(ValueError, match="non-negative and finite"):
         usd6_floor(Decimal(usd))
+
+
+def test_usd6_floor_rejects_a_negative_fraction() -> None:
+    with pytest.raises(ValueError, match="non-negative and finite"):
+        usd6_floor(Fraction(-1, 3))
 
 
 @pytest.mark.parametrize(

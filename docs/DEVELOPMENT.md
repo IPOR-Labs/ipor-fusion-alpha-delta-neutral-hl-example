@@ -253,6 +253,22 @@ changing the strategy. What a tick does, step by step, is in
   on the same reads. Only `S` is acted on: no step moves USDC to the
   margin yet, so until one does, the spot leg spends idle USDC down to
   zero and the margin stays where the deployment left it.
+- Margin step: `margin_step`, a pure function returning one `MarginStep`
+  towards `M`: `to_core` (vault USDC to Core spot), `to_perp` (Core spot
+  to the perp margin) or `none`. With `margin_shortfall = M - margin`, it
+  refills Core spot first (`min(margin_shortfall - core_free, idle)`),
+  then moves it to perp (`min(core_free, margin_shortfall)`), where
+  `core_free` is `CoreSpotUsdc.free`: held USDC cannot reach perp.
+  Refilling first takes one move fewer when Core spot holds part of the
+  shortfall. A move under the floor (`min_trade_usd`, as
+  for the legs) is never sent. Excess margin (a negative shortfall) moves
+  nothing: the step never moves USDC back. Each move is checked against
+  the floor alone, so a shortfall whose refill and move are each under the
+  floor stays: up to two floors, whatever idle holds; up to two floors plus
+  the spot leg's floor when idle is short too. It clears on a deposit or a
+  price move. Amounts are floored to 6 decimals, the resolution of both
+  transfers. Not called by the tick yet.
+  **Planned:** the tick runs it before the spot step.
 - The spot leg may not outrun the hedge: an increase waits while the spot
   is ahead by more than `AppConfig.max_hedge_lag_usd`. That is the perp
   leg's `min_trade_usd`: a smaller delta is one the perp leg will not

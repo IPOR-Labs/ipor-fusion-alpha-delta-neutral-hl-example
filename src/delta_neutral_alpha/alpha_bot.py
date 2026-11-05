@@ -29,12 +29,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
-from typing import Protocol
+from typing import Literal, Protocol
 
 from ipor_fusion import Amount, PlasmaVault, PriceOracleMiddlewareManager, Web3Context
 from structlog.typing import FilteringBoundLogger
 
 from delta_neutral_alpha.config import AppConfig
+from delta_neutral_alpha.core_scales import usd6_floor, usd_from_raw
 from delta_neutral_alpha.core_venue import (
     CoreVenueError,
     CoreVenueUncertainError,
@@ -223,6 +224,88 @@ def capital_targets(
         margin_target_usd=spot_usd / margin_leverage,
         spot_target_ubtc=Amount(int(spot_usd / usdc_per_ubtc * 10**ubtc_decimals)),
     )
+
+
+# Where the margin step moves USDC: "to_core" from the vault on HyperEVM to
+# its Core spot balance, "to_perp" from Core spot to the perp margin; "none"
+# is no move.
+MarginDirection = Literal["to_core", "to_perp", "none"]
+
+
+@dataclass(frozen=True)
+class MarginStep:
+    """The margin step's one move (`margin_step`)."""
+
+    direction: MarginDirection
+    # USDC to move, floored to 6 decimals; 0 exactly when direction is "none".
+    usd: Decimal
+
+    def __post_init__(self) -> None:
+        if self.usd < 0 or (self.usd == 0) != (self.direction == "none"):
+            raise ValueError(
+                f"MarginStep direction {self.direction!r} with usd {self.usd}: "
+                f"a move is a positive amount exactly when the direction is not "
+                f"'none'"
+            )
+
+
+def margin_step(
+    margin_target_usd: Fraction,
+    margin_usd: Decimal,
+    core_free_usd: Decimal,
+    idle_usd: Fraction,
+    floor_usd: Decimal,
+) -> MarginStep:
+    """One move of USDC towards the margin target `M` (`margin_target_usd`),
+    along HyperEVM -> Core spot -> perp margin; one move per tick. `D`,
+    `S` and `M` are the margin rule's (module docstring).
+
+    Refills Core spot first, as far as idle USDC goes, then moves what Core
+    spot holds to perp. Refilling first takes one move fewer when Core spot
+    holds part of the margin shortfall (`M - margin`), and leaves no USDC
+    parked on Core spot.
+
+    A move under `floor_usd` is never sent: it is the floor the legs trade
+    at (`min_trade_usd`), so a move of exactly the floor is sent. Excess
+    margin (a negative shortfall) moves nothing: this step never moves USDC
+    back.
+
+    Each move is checked against the floor alone, so a shortfall whose
+    refill and move are each under the floor stays: up to two floors,
+    whatever idle holds; up to two floors plus the spot leg's floor when
+    idle is short too and the spot leg, above its target by
+    `margin_shortfall - core_free - idle`, is under its own floor. It
+    clears on a deposit or a price move.
+
+    `core_free_usd` is Core spot's free USDC (`CoreSpotUsdc.free`), in the
+    refill (`margin_shortfall - core_free`) and in the move
+    (`min(core_free, margin_shortfall)`): USDC held by an open Core spot
+    order cannot reach perp, so counting it as already on Core would leave
+    the margin short by the hold while the order is open. A shortfall that
+    idle and free USDC cannot cover is paid from the spot leg's sale, and
+    that still ends short by the hold: the spot leg sells down to its
+    target `S = D - M`, and `D` counts the held USDC as if it could reach
+    perp. This bot places no Core spot orders, so the hold is 0.
+
+    Amounts are floored to 6 decimals, the resolution of both transfers
+    (USDC on HyperEVM, USD on Core's margin fuse), so the move returned is
+    the one sent and the floor applies to it."""
+    margin_shortfall = margin_target_usd - Fraction(margin_usd)
+    core_free = Fraction(core_free_usd)
+    # What Core spot lacks, as far as HyperEVM has it.
+    to_core = _floor_move(min(margin_shortfall - core_free, idle_usd))
+    # What perp lacks, as far as Core spot has it.
+    to_perp = _floor_move(min(core_free, margin_shortfall))
+    if to_core >= floor_usd:
+        return MarginStep("to_core", to_core)
+    if to_perp >= floor_usd:
+        return MarginStep("to_perp", to_perp)
+    return MarginStep("none", Decimal(0))
+
+
+def _floor_move(usd: Fraction) -> Decimal:
+    """`usd` floored to 6 decimals; a negative amount is no move."""
+    return usd_from_raw(usd6_floor(max(usd, Fraction(0))))
 
 
 def format_btc(value: Decimal) -> str:

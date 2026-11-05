@@ -32,12 +32,15 @@ from delta_neutral_alpha.alpha_bot import (
     MARGIN_LEVERAGE,
     AlphaBot,
     CapitalTargets,
+    MarginDirection,
+    MarginStep,
     RefreshReport,
     SkippedTick,
     TickReport,
     capital_targets,
     check_signer_gas,
     core_venue_from_config,
+    margin_step,
     skipped_tick_fields,
     tick_fields,
 )
@@ -270,6 +273,185 @@ def test_an_account_below_zero_cannot_make_the_targets_negative() -> None:
     assert targets.spot_target_usd == 0
     assert targets.margin_target_usd == 0
     assert int(targets.spot_target_ubtc) == 0
+
+
+# A fixed $10, independent of the config's floors, so that the scenarios
+# below read in dollars.
+MARGIN_FLOOR_USD = Decimal(10)
+
+
+def step_of(
+    margin: str, core_free: str, idle: str, target: Fraction = Fraction(100)
+) -> MarginStep:
+    """The margin step at `margin`, free Core spot USDC `core_free` and idle
+    USDC `idle` (USD strings), towards `target` ($100 unless given)."""
+    return margin_step(
+        target,
+        Decimal(margin),
+        Decimal(core_free),
+        Fraction(Decimal(idle)),
+        MARGIN_FLOOR_USD,
+    )
+
+
+# Scenarios, tick by tick: margin / free Core spot / idle USDC before each
+# tick. Every transfer ends its tick; a "none" with a shortfall leaves the
+# spot leg above its target by `margin_shortfall - core_free - idle`, which
+# it sells when that reaches its floor, and the next tick moves the
+# proceeds.
+@pytest.mark.parametrize(
+    ("margin", "core_free", "idle", "target", "direction", "usd"),
+    [
+        # A fresh vault. The first transfer to Core pays the $1 activation
+        # fee, so D, and M = D / 6 with it, drops by $1/6.
+        pytest.param(
+            "0", "0", "600", Fraction(100), "to_core", "100", id="fresh-refill"
+        ),
+        pytest.param(
+            "0", "99", "500", Fraction(599, 6), "to_perp", "99", id="fresh-move"
+        ),
+        pytest.param("99", "0", "500", Fraction(599, 6), "none", "0", id="fresh-done"),
+        # Part of the shortfall already on Core spot: refilled to all of it.
+        pytest.param(
+            "0", "40", "560", Fraction(100), "to_core", "60", id="part-on-core-refill"
+        ),
+        pytest.param(
+            "0", "100", "500", Fraction(100), "to_perp", "100", id="part-on-core-move"
+        ),
+        pytest.param(
+            "100", "0", "500", Fraction(100), "none", "0", id="part-on-core-done"
+        ),
+        pytest.param(
+            "0", "5", "595", Fraction(100), "to_core", "95", id="little-on-core-refill"
+        ),
+        # Nothing idle: the spot leg sells $30, which then tops the margin up.
+        pytest.param(
+            "70", "0", "0", Fraction(100), "none", "0", id="no-idle-waits-for-sale"
+        ),
+        pytest.param(
+            "70", "0", "30", Fraction(100), "to_core", "30", id="no-idle-refill"
+        ),
+        pytest.param(
+            "70", "30", "0", Fraction(100), "to_perp", "30", id="no-idle-move"
+        ),
+        pytest.param("100", "0", "0", Fraction(100), "none", "0", id="no-idle-done"),
+        # Core spot holds what perp lacks.
+        pytest.param(
+            "60", "40", "0", Fraction(100), "to_perp", "40", id="core-holds-it-move"
+        ),
+        # Core spot holds more than perp lacks.
+        pytest.param(
+            "60", "80", "0", Fraction(100), "to_perp", "40", id="core-holds-more-move"
+        ),
+        # A shortfall under the floor.
+        pytest.param(
+            "95", "0", "500", Fraction(100), "none", "0", id="shortfall-under-floor"
+        ),
+        # Idle covers half; then the rest comes from the spot leg, as with no
+        # idle above.
+        pytest.param(
+            "40", "0", "30", Fraction(100), "to_core", "30", id="half-idle-refill"
+        ),
+        pytest.param(
+            "40", "30", "0", Fraction(100), "to_perp", "30", id="half-idle-move"
+        ),
+        # Idle under the floor waits for the spot leg's $12.
+        pytest.param(
+            "40", "40", "8", Fraction(100), "to_perp", "40", id="small-idle-move"
+        ),
+        pytest.param(
+            "80", "0", "8", Fraction(100), "none", "0", id="small-idle-waits-for-sale"
+        ),
+        pytest.param(
+            "80", "0", "20", Fraction(100), "to_core", "20", id="small-idle-refill"
+        ),
+        pytest.param(
+            "80", "20", "0", Fraction(100), "to_perp", "20", id="small-idle-move-rest"
+        ),
+    ],
+)
+def test_the_margin_step_walks_the_scenarios(
+    margin: str,
+    core_free: str,
+    idle: str,
+    target: Fraction,
+    direction: MarginDirection,
+    usd: str,
+) -> None:
+    assert step_of(margin, core_free, idle, target) == MarginStep(
+        direction, Decimal(usd)
+    )
+
+
+@pytest.mark.parametrize(
+    ("margin", "core_free", "idle", "direction"),
+    [
+        # A refill of exactly the floor, then one a millionth under it, each
+        # limited by the shortfall...
+        ("90", "0", "500", "to_core"),
+        ("90.000001", "0", "500", "none"),
+        # ... and by idle USDC.
+        ("0", "0", "10", "to_core"),
+        ("0", "0", "9.999999", "none"),
+        # The same for a move to perp.
+        ("90", "10", "0", "to_perp"),
+        ("90.000001", "9.999999", "0", "none"),
+        # A $15 shortfall split into an $8 refill and a $5 move, each under
+        # the floor, with the spot leg $2 above its target: it stays.
+        ("85", "5", "8", "none"),
+        # The same split with plenty of idle USDC: the refill needed is $8.
+        ("85", "7", "500", "none"),
+    ],
+)
+def test_the_margin_step_never_moves_less_than_the_floor(
+    margin: str, core_free: str, idle: str, direction: MarginDirection
+) -> None:
+    assert step_of(margin, core_free, idle).direction == direction
+
+
+@pytest.mark.parametrize(
+    ("core_free", "step"),
+    [
+        ("10.0000009", MarginStep("to_perp", Decimal(10))),
+        ("9.9999999", MarginStep("none", Decimal(0))),
+    ],
+)
+def test_the_floor_applies_to_the_floored_move(
+    core_free: str, step: MarginStep
+) -> None:
+    # Core spot USDC has 8 decimals; the move has 6.
+    assert step_of("50", core_free, "0") == step
+
+
+@pytest.mark.parametrize(
+    ("margin", "core_free", "idle"),
+    [("150", "50", "500"), ("150", "50", "0"), ("1000", "0", "0")],
+)
+def test_excess_margin_moves_nothing(margin: str, core_free: str, idle: str) -> None:
+    assert step_of(margin, core_free, idle) == MarginStep("none", Decimal(0))
+
+
+@pytest.mark.parametrize(
+    ("core_free", "idle", "direction"),
+    [("0", "500", "to_core"), ("90", "0", "to_perp")],
+)
+def test_the_margin_step_floors_to_six_decimals(
+    core_free: str, idle: str, direction: MarginDirection
+) -> None:
+    # M = $83.333..., as for $100 deployable.
+    step = step_of("0", core_free, idle, target=Fraction(250, 3))
+    assert step == MarginStep(direction, Decimal("83.333333"))
+
+
+@pytest.mark.parametrize(
+    ("direction", "usd"),
+    [("none", "1"), ("to_core", "0"), ("to_perp", "0"), ("to_core", "-1")],
+)
+def test_a_margin_step_is_positive_exactly_when_it_moves(
+    direction: MarginDirection, usd: str
+) -> None:
+    with pytest.raises(ValueError, match="exactly when the direction"):
+        MarginStep(direction, Decimal(usd))
 
 
 def test_the_tick_aims_the_spot_leg_at_that_target() -> None:

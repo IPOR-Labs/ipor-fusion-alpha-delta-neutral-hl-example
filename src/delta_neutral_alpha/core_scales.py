@@ -83,10 +83,10 @@ def usd_from_raw(raw: int) -> Decimal:
     return Decimal(raw).scaleb(-USD6_DECIMALS)
 
 
-def usd6_floor(usd: Decimal) -> int:
+def usd6_floor(usd: Decimal | Fraction) -> int:
     """A USD amount as an integer at `USD6_DECIMALS`, floored. 0 is a valid
     result: whether it may be sent is the caller's (or the fuse's) call."""
-    if not usd.is_finite() or usd < 0:
+    if (isinstance(usd, Decimal) and not usd.is_finite()) or usd < 0:
         raise ValueError(f"USD amount must be non-negative and finite; got {usd}")
     # Fraction is exact; Decimal.scaleb would round to the context's precision.
     return int(Fraction(usd) * 10**USD6_DECIMALS)
