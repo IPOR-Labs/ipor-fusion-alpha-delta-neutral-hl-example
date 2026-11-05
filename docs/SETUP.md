@@ -202,6 +202,8 @@ and the rest at any time.
       from HyperEVM, not yet moved to the perp margin (Core keeps the two
       balances apart, [Hyper Core: the vault's own
       account](#hyper-core-the-vaults-own-account)).
+    - `core spot free`: the part of `core spot` that can move to the perp
+      margin; Core holds the rest for open spot orders (`hold`).
     - `funding`: what the hedge has received on its coin (Hyper Core pays
       or charges it every hour): the signed total to four decimals (an
       hourly payment on a small hedge is a fraction of a cent), the number
@@ -247,11 +249,12 @@ and the rest at any time.
       balance), `cache_drift_usd`, `total_supply_shares`,
       `share_price_usdc`, `spot_ubtc`, `spot_usd`, `perp_short_btc`,
       `perp_short_usd`, `spot_ahead_usd`, `spot_target_ubtc`, `margin_usd`,
-      `core_usdc`, `deployable_usd`, `margin_target_usd`, `btc_usd`, then
-      `funding_usdc` (the exact signed sum), `funding_payments` and
-      `funding_since` (RFC 3339 UTC, `null` without payments), then
-      `withdraw_manager_configured`, `withdraw_request_shares`,
-      `withdraw_request_usdc` (`null` too when the quote is refused),
+      `core_usdc`, `core_usdc_free`, `deployable_usd`, `margin_target_usd`,
+      `btc_usd`, then `funding_usdc` (the exact signed sum),
+      `funding_payments` and `funding_since` (RFC 3339 UTC, `null` without
+      payments), then `withdraw_manager_configured`,
+      `withdraw_request_shares`, `withdraw_request_usdc` (`null` too when
+      the quote is refused),
       `withdraw_quote_refused` (why; `null` otherwise),
       `withdraw_window_ends_at` (RFC 3339 UTC),
       `withdraw_can_redeem` (`null` without a request) and
@@ -562,6 +565,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `refresh_gas_used` | gas used by that transaction; `null` with no refresh. Must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
 | `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
 | `core_usdc` | the vault's USDC on Core spot, exact to Core's wei decimals for USDC (`weiDecimals`, 8): deposited, not yet margin. |
+| `core_usdc_free` | the part of `core_usdc` a move to perp margin can take, exact as `core_usdc`: Core holds the rest (`hold`) for open spot orders. Below `core_usdc` only while the vault has such orders. |
 | `deployable_usd` | `D` of step 5: the capital the targets split. Jumps: a deposit or a withdrawal; drifts: the BTC price, the hedge's PnL and funding. Negative only with the Core account below zero (`vault-admin status`; the tick refuses an unfunded account). |
 | `margin_target_usd` | `M` of step 5. `margin_usd` well below it: the margin is short of the rule (not topped up yet). |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |

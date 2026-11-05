@@ -75,6 +75,7 @@ from delta_neutral_alpha.alpha_bot import (
     SpotLegProtocol,
     action_class_name,
     capital_targets,
+    core_usdc_fields,
     core_venue_from_config,
     format_btc,
     pending_fields,
@@ -89,7 +90,7 @@ from delta_neutral_alpha.config import (
     refuse_unless_mainnet,
 )
 from delta_neutral_alpha.core_venue import FundingEntry, is_funded
-from delta_neutral_alpha.core_venue_vault import CorePendingState
+from delta_neutral_alpha.core_venue_vault import CorePendingState, CoreSpotUsdc
 from delta_neutral_alpha.logging_config import (
     decimal_to_str,
     units_to_str,
@@ -1157,7 +1158,7 @@ class Status:
     usdc_per_ubtc: Fraction
     short_btc: Decimal
     margin_usd: Decimal
-    core_usdc: Decimal
+    core_usdc: CoreSpotUsdc
     # the hedge's funding payments on its coin, in time order
     funding: tuple[FundingEntry, ...]
     totals: VaultTotals
@@ -1205,7 +1206,7 @@ class Status:
             self.idle_usdc,
             self.held_ubtc,
             self.usdc_per_ubtc,
-            core_usdc=self.core_usdc,
+            core_usdc=self.core_usdc.total,
             margin_usd=self.margin_usd,
             margin_leverage=MARGIN_LEVERAGE,
             usdc_decimals=self.usdc_decimals,
@@ -1443,7 +1444,8 @@ def format_hedge(status: Status) -> str:
             format_field("delta", format_delta(status.spot_ahead_usd)),
             format_field("margin", format_usd(status.margin_usd)),
             format_field("margin target", format_usd(targets.margin_target_usd)),
-            format_field("core spot", format_usd(status.core_usdc)),
+            format_field("core spot", format_usd(status.core_usdc.total)),
+            format_field("core spot free", format_usd(status.core_usdc.free)),
             format_field("deployable", format_usd(targets.deployable_usd)),
             format_field("funding", format_funding(status.funding)),
         ],
@@ -1648,7 +1650,7 @@ def status_fields(status: Status) -> dict[str, object]:
             int(status.targets.spot_target_ubtc), status.ubtc_decimals
         ),
         "margin_usd": usd_to_str(status.margin_usd),
-        "core_usdc": decimal_to_str(status.core_usdc),
+        **core_usdc_fields(status.core_usdc),
         **target_fields(status.targets),
         "btc_usd": usd_to_str(status.usdc_per_ubtc),
         # Exact: an hourly payment on a small hedge is a fraction of a cent.

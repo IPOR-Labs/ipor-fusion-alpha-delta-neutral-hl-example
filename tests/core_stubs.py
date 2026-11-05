@@ -22,7 +22,7 @@ from delta_neutral_alpha.core_venue import (
     VenuePerpPosition,
     require_positive,
 )
-from delta_neutral_alpha.core_venue_vault import CorePendingState
+from delta_neutral_alpha.core_venue_vault import CorePendingState, CoreSpotUsdc
 from delta_neutral_alpha.hl_precision import require_on_grid
 from delta_neutral_alpha.sent_tx import SentTx
 
@@ -195,6 +195,8 @@ NOT_PENDING = CorePendingState(
     current_l1_block=900_000_123,
 )
 PENDING_TRANSFER = replace(NOT_PENDING, is_action_pending=True, action_nonce=3)
+# A vault with no USDC on Core spot.
+NO_CORE_USDC = CoreSpotUsdc(total=Decimal(0), hold=Decimal(0))
 
 
 class StubCoreAccount:
@@ -209,7 +211,7 @@ class StubCoreAccount:
         pending: CorePendingState = NOT_PENDING,
         read_raises: Exception | None = None,
         refresh_raises: Exception | None = None,
-        core_usdc: Decimal = Decimal(0),
+        core_usdc: CoreSpotUsdc = NO_CORE_USDC,
         core_usdc_raises: Exception | None = None,
     ) -> None:
         self.pending = pending
@@ -235,7 +237,7 @@ class StubCoreAccount:
         self._record("pending_state")
         return self.pending
 
-    def core_usdc(self) -> Decimal:
+    def core_usdc(self) -> CoreSpotUsdc:
         self._record("core_usdc", self._core_usdc_raises)
         return self._core_usdc
 

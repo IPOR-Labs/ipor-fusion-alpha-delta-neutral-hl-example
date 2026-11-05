@@ -49,7 +49,11 @@ from delta_neutral_alpha.core_venue import (
     VenuePerpPosition,
     cloid_hex,
 )
-from delta_neutral_alpha.core_venue_vault import CorePendingState, CoreVenueVault
+from delta_neutral_alpha.core_venue_vault import (
+    CorePendingState,
+    CoreSpotUsdc,
+    CoreVenueVault,
+)
 from delta_neutral_alpha.logging_config import get_logger
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
 from delta_neutral_alpha.sent_tx import SentTx
@@ -279,7 +283,8 @@ def test_the_tick_aims_the_spot_leg_at_that_target() -> None:
 
 def test_the_tick_counts_the_core_spot_usdc() -> None:
     spot = StubSpotLeg(idle_usdc=90 * _USDC, position=0)
-    core = StubCoreAccount(core_usdc=Decimal(10))
+    # A nonzero hold too: `D` counts the whole balance, the held part included.
+    core = StubCoreAccount(core_usdc=CoreSpotUsdc(total=Decimal(10), hold=Decimal(4)))
     report = ran(bot(spot, StubVenue(account_value=Decimal(20)), core))
     assert report.targets.deployable_usd == 120
 
@@ -319,9 +324,10 @@ def test_the_pending_state_is_read_on_every_tick() -> None:
 
 
 def test_the_tick_reports_the_core_spot_usdc() -> None:
-    core = StubCoreAccount(core_usdc=Decimal("7.5"))
+    core_usdc = CoreSpotUsdc(total=Decimal("7.5"), hold=Decimal("0.5"))
+    core = StubCoreAccount(core_usdc=core_usdc)
     report = ran(bot(StubSpotLeg(idle_usdc=100 * _USDC), core=core))
-    assert report.core_usdc == Decimal("7.5")
+    assert report.core_usdc == core_usdc
     assert core.read_methods == ["pending_state", "core_usdc"]
 
 
@@ -591,7 +597,7 @@ def tick_report(
     is_spot_held_back: bool = False,
     refresh: RefreshReport | None = None,
 ) -> TickReport:
-    margin_usd, core_usdc = "43.07", "12.34567800"
+    margin_usd, core_usdc, core_hold = "43.07", "12.34567800", "2.5"
     targets = targets_of(idle_usd=100, core_usd=core_usdc, margin_usd=margin_usd)
     return TickReport(
         idle_usdc=Amount(100 * _USDC),
@@ -599,7 +605,7 @@ def tick_report(
         targets=targets,
         usdc_per_ubtc=PRICE,
         margin_usd=Decimal(margin_usd),
-        core_usdc=Decimal(core_usdc),
+        core_usdc=CoreSpotUsdc(total=Decimal(core_usdc), hold=Decimal(core_hold)),
         spot_ahead_usd=spot_ahead_usd,
         is_spot_held_back=is_spot_held_back,
         spot=spot or no_spot_trade(targets.spot_target_ubtc, Amount(0)),
@@ -739,6 +745,7 @@ def test_the_event_carries_the_money() -> None:
     assert logged["margin_usd"] == "43.07"
     # Exact, as `idle_usdc`: not rounded to the cent.
     assert logged["core_usdc"] == "12.34567800"
+    assert logged["core_usdc_free"] == "9.84567800"
     assert logged["deployable_usd"] == "155.42"
     assert logged["margin_target_usd"] == "25.90"
     assert logged["btc_usd"] == "100000.00"
@@ -967,7 +974,7 @@ class StubVenueWithPending(StubVenue):
     def pending_state(self) -> CorePendingState:
         return self.core.pending_state()
 
-    def core_usdc(self) -> Decimal:
+    def core_usdc(self) -> CoreSpotUsdc:
         return self.core.core_usdc()
 
     def refresh_core_market(self) -> SentTx:

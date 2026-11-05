@@ -201,8 +201,10 @@ changing the strategy. What a tick does, step by step, is in
     action pending, its `execute` reverts for every caller, spot swaps
     included, so the tick stops there;
   - `core_usdc()`, read in step 2: the vault's USDC on Core spot, deposited
-    but not yet perp margin, logged as `core_usdc`. A failed read raises,
-    like every Core read before the legs: nothing has been sent yet;
+    but not yet perp margin, logged as `core_usdc` (the total, which `D`
+    counts) and `core_usdc_free` (what a move to perp can take). A failed
+    read raises, like every Core read before the legs: nothing has been
+    sent yet;
   - `refresh_core_market()`, the tick's last step, sent only when the
     perp leg mined no order (an order's `execute` refreshes market 55
     itself) and none is uncertain: an uncertain order may be unmined,
@@ -416,9 +418,13 @@ of it.
   - Also beyond `CoreVenue`: `core_usdc()`, the vault's Core spot USDC
     (`spotBalance` of token 0), scaled by `tokenInfo`'s wei decimals; both
     read on each call, in one Multicall3 batch (`_read_batch`, as
-    `venue_position`). A Core account that does not exist yet reads as 0
-    (probed on mainnet: no revert), so `vault-admin status` works before
-    the first deposit.
+    `venue_position`). Returns a `CoreSpotUsdc`: `total` (the vault's
+    capital there, as the NAV counts it), `hold` (reserved by Core for
+    open spot orders) and `free` (`total - hold`, what
+    `HyperCoreMarginFuse` lets move to perp). A `hold` over `total` read
+    from Core raises `CoreVenueError`; built directly, `ValueError`. A
+    Core account that does not exist yet reads as 0 (probed on mainnet: no
+    revert), so `vault-admin status` works before the first deposit.
   - Also beyond `CoreVenue`: `refresh_core_market()`, the vault's
     `updateMarketsBalances([55])` signed by `ctx`. Its errors split as
     `order`'s: a revert is `CoreVenueError`, an unknown outcome
@@ -441,10 +447,10 @@ of it.
     moves exactly that amount or reverts (`CoreVenueError`), for example
     on an account Core does not know yet, a move over the market's
     `MaxUsdClassTransferUsd6` cap (provisioning sets it to `V`, the
-    expected TVL), or over Core spot's free USDC (`total - hold`;
-    `core_usdc()` reads `total`). The floor only drops Core spot's 7th
-    and 8th decimals. Other errors as `order`'s; an amount that floors to
-    0 raises `ValueError` before anything is sent.
+    expected TVL), or over Core spot's free USDC (`core_usdc().free`).
+    The floor only drops Core spot's 7th and 8th decimals. Other errors as
+    `order`'s; an amount that floors to 0 raises `ValueError` before
+    anything is sent.
   - Core credits a transfer a block or more later. A fresh Core account
     pays a 1 USDC activation fee out of its first transfer (measured on
     mainnet); the fuse's expected credit allows for it. Until the credit

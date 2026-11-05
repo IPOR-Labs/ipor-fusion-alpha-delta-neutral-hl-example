@@ -133,6 +133,29 @@ class CorePendingState:
 
 
 @dataclass(frozen=True)
+class CoreSpotUsdc:
+    """The vault's USDC on Core spot (`spotBalance` of token 0), in USDC.
+
+    `total` is the vault's capital there, as the NAV counts it; `hold` is the
+    part Core reserves for open spot orders, which a move to perp margin
+    cannot take (`HyperCoreMarginFuse` caps a move at `free`)."""
+
+    total: Decimal
+    hold: Decimal
+
+    def __post_init__(self) -> None:
+        if not Decimal(0) <= self.hold <= self.total:
+            raise ValueError(
+                f"CoreSpotUsdc needs 0 <= hold <= total; got hold {self.hold},"
+                f" total {self.total}"
+            )
+
+    @property
+    def free(self) -> Decimal:
+        return self.total - self.hold
+
+
+@dataclass(frozen=True)
 class SentTransfer:
     """A transfer of the vault's USDC to Core, mined. Says nothing about the
     credit: Core books it later, and `pending_state` shows when."""
@@ -374,10 +397,11 @@ class CoreVenueVault:
             current_l1_block=state.current_l1_block,
         )
 
-    def core_usdc(self) -> Decimal:
-        """The vault's USDC on Core spot (`spotBalance` of token 0, `total`):
-        deposited to Core, not yet moved to perp margin. Not part of
-        `CoreVenue`, which is perp-only.
+    def core_usdc(self) -> CoreSpotUsdc:
+        """The vault's USDC on Core spot (`spotBalance` of token 0): deposited
+        to Core, not yet moved to perp margin. Not part of `CoreVenue`, which
+        is perp-only. A `hold` over `total` raises `CoreVenueError`: Core
+        never reports one.
 
         The scale is read from `tokenInfo` on every call, as the SDK's
         market-55 valuation does; the constructor resolves perp metadata
@@ -393,7 +417,13 @@ class CoreVenueVault:
         results = self._read_batch([balance_call, token_call], what)
         balance = _decoded(balance_call, results[0], f"{what}: spotBalance")
         token = _decoded(token_call, results[1], f"{what}: tokenInfo")
-        return spot_from_raw(balance.total, token.wei_decimals)
+        try:
+            return CoreSpotUsdc(
+                total=spot_from_raw(balance.total, token.wei_decimals),
+                hold=spot_from_raw(balance.hold, token.wei_decimals),
+            )
+        except ValueError as exc:
+            raise CoreVenueError(f"{what}: {exc}") from exc
 
     # writes
 
@@ -515,10 +545,10 @@ class CoreVenueVault:
         `usd` is floored to the fuse's 6 decimals (`usd6_floor`), which drops
         Core spot's 7th and 8th decimals. The fuse moves exactly that or
         reverts: an unactivated account, a move over the market's
-        `MaxUsdClassTransferUsd6` cap or over Core spot's free USDC (`total -
-        hold`, while `core_usdc` reads `total`) is a `CoreVenueError`. Other
-        errors as for `order`; an amount that floors to zero raises
-        `ValueError` before anything is sent.
+        `MaxUsdClassTransferUsd6` cap or over Core spot's free USDC
+        (`core_usdc().free`) is a `CoreVenueError`. Other errors as for
+        `order`; an amount that floors to zero raises `ValueError` before
+        anything is sent.
 
         The move has no Core credit to wait for: the vault's action is pending
         (`pending_state`) until the market's transfer window

@@ -48,7 +48,7 @@ from delta_neutral_alpha.config import (
     refuse_unless_mainnet,
 )
 from delta_neutral_alpha.core_venue import CoreVenueError, FundingEntry
-from delta_neutral_alpha.core_venue_vault import CorePendingState
+from delta_neutral_alpha.core_venue_vault import CorePendingState, CoreSpotUsdc
 from delta_neutral_alpha.perp_leg import PerpLeg
 from tests import core_precompiles, price_feed
 from tests.anvil import AnvilForkContainer
@@ -62,6 +62,7 @@ from tests.conftest import (
 )
 from tests.constants import TEST_WALLET
 from tests.core_stubs import (
+    NO_CORE_USDC,
     NOT_PENDING,
     PENDING_TRANSFER,
     StubCoreAccount,
@@ -927,7 +928,9 @@ def status(
     withdrawal: WithdrawalStatus | None = None,
     pending: CorePendingState = NOT_PENDING,
     margin: Decimal = Decimal("42.96"),
-    core_usdc: Decimal = Decimal("1.50000000"),
+    core_usdc: CoreSpotUsdc = CoreSpotUsdc(
+        total=Decimal("1.50000000"), hold=Decimal("0.25000000")
+    ),
 ) -> Status:
     return Status(
         pending=pending,
@@ -984,6 +987,7 @@ def test_the_status_of_a_hedged_vault(warsaw: None):
         "  margin:          $42.96\n"
         "  margin target:   $21.91\n"
         "  core spot:       $1.50\n"
+        "  core spot free:  $1.25\n"
         "  deployable:      $131.47\n"
         "  funding:         +$0.0010, 3 payments since 2026-09-29 13:00\n"
         "\n"
@@ -1029,7 +1033,7 @@ def test_format_usd_rounds_half_cents_as_the_json_does(
 
 
 def test_a_flat_vault_has_no_delta_direction():
-    text = format_status(status(0, "0", margin=Decimal(0), core_usdc=Decimal(0)))
+    text = format_status(status(0, "0", margin=Decimal(0), core_usdc=NO_CORE_USDC))
     assert field(text, "delta") == "$0.00"
     assert field(text, "target") == "0.00000000 UBTC"
     assert field(text, "deployable") == "$0.00"
@@ -1076,6 +1080,7 @@ def test_the_status_fields_of_a_hedged_vault(warsaw: None):
         "spot_target_ubtc": "0.00130087",
         "margin_usd": "42.96",
         "core_usdc": "1.50000000",
+        "core_usdc_free": "1.25000000",
         "deployable_usd": "131.47",
         "margin_target_usd": "21.91",
         "btc_usd": "84221.87",
@@ -1117,6 +1122,7 @@ FIELD_LABELS: dict[str, str | None] = {
     "spot_target_ubtc": "target",
     "margin_usd": "margin",
     "core_usdc": "core spot",
+    "core_usdc_free": "core spot free",
     "deployable_usd": "deployable",
     "margin_target_usd": "margin target",
     "btc_usd": "BTC",
@@ -1704,13 +1710,14 @@ def test_status_reads_what_the_tick_reads():
     """Same stubs through `read_status` and `AlphaBot.tick`: the numbers the
     command prints are the ones the bot acts on."""
     held = int(Fraction(50, 100_000) * _UBTC)
+    core_usdc = CoreSpotUsdc(total=Decimal("7.5"), hold=Decimal("0.5"))
 
     def legs() -> tuple[StubSpotLeg, StubVenue]:
         venue = StubVenue(position=short_position("0.0002"))
         return StubSpotLeg(idle_usdc=100 * _USDC, position=held), venue
 
     def core() -> StubCoreAccount:
-        return StubCoreAccount(core_usdc=Decimal("7.5"))
+        return StubCoreAccount(core_usdc=core_usdc)
 
     spot, venue, tick_core = *legs(), core()
     report = ran(bot(spot, venue, tick_core))
@@ -1719,7 +1726,7 @@ def test_status_reads_what_the_tick_reads():
     assert read.spot_ahead_usd == report.spot_ahead_usd == Fraction(30)
     assert read.targets == report.targets
     assert read.margin_usd == report.margin_usd
-    assert read.core_usdc == report.core_usdc == Decimal("7.5")
+    assert read.core_usdc == report.core_usdc == core_usdc
     assert status_core.read_methods == tick_core.read_methods
     assert read.short_btc == Decimal("0.0002")
     assert "step_towards" not in spot.calls

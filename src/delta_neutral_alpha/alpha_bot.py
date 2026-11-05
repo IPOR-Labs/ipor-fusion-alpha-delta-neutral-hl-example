@@ -40,7 +40,11 @@ from delta_neutral_alpha.core_venue import (
     CoreVenueUncertainError,
     cloid_hex,
 )
-from delta_neutral_alpha.core_venue_vault import CorePendingState, CoreVenueVault
+from delta_neutral_alpha.core_venue_vault import (
+    CorePendingState,
+    CoreSpotUsdc,
+    CoreVenueVault,
+)
 from delta_neutral_alpha.logging_config import (
     decimal_to_str,
     get_logger,
@@ -108,7 +112,7 @@ class CoreAccountProtocol(Protocol):
 
     def pending_state(self) -> CorePendingState: ...
 
-    def core_usdc(self) -> Decimal: ...
+    def core_usdc(self) -> CoreSpotUsdc: ...
 
     def refresh_core_market(self) -> SentTx: ...
 
@@ -163,7 +167,7 @@ class TickReport:
     targets: CapitalTargets
     usdc_per_ubtc: Fraction
     margin_usd: Decimal
-    core_usdc: Decimal
+    core_usdc: CoreSpotUsdc
     # Unhedged delta at the top of the tick, before either leg moved: the
     # number a delta-neutral strategy exists to keep near zero, so it goes in
     # the tick event whether or not it bound anything. Signed -- positive is the spot
@@ -284,9 +288,7 @@ def tick_fields(
     return {
         "idle_usdc": units_to_str(int(report.idle_usdc), usdc_decimals),
         "margin_usd": usd_to_str(report.margin_usd),
-        # Exact, as `idle_usdc`: USDC to Core's wei precision (`weiDecimals`;
-        # USDC: 8).
-        "core_usdc": decimal_to_str(report.core_usdc),
+        **core_usdc_fields(report.core_usdc),
         **target_fields(report.targets),
         "btc_usd": usd_to_str(report.usdc_per_ubtc),
         # The unhedged delta is the strategy's whole point, so it is always
@@ -300,6 +302,17 @@ def tick_fields(
         **_spot_fields(report.spot, report.usdc_per_ubtc, spot_decimals),
         **_perp_fields(report.perp),
         **_refresh_fields(report.refresh),
+    }
+
+
+def core_usdc_fields(core_usdc: CoreSpotUsdc) -> dict[str, object]:
+    """The vault's Core spot USDC under the tick event's names; `vault-admin
+    status` uses them too. Exact, as `idle_usdc`: to Core's wei precision
+    (`weiDecimals`; USDC: 8)."""
+    return {
+        "core_usdc": decimal_to_str(core_usdc.total),
+        # What a move to perp margin can take: `core_usdc` minus Core's hold.
+        "core_usdc_free": decimal_to_str(core_usdc.free),
     }
 
 
@@ -529,7 +542,7 @@ class AlphaBot:
             idle_usdc,
             held_ubtc,
             usdc_per_ubtc,
-            core_usdc=core_usdc,
+            core_usdc=core_usdc.total,
             margin_usd=margin_usd,
             margin_leverage=MARGIN_LEVERAGE,
             usdc_decimals=self._config.spot.usdc_decimals,

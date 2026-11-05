@@ -62,7 +62,11 @@ from delta_neutral_alpha.core_venue import (
     CoreVenueUncertainError,
     VenuePerpPosition,
 )
-from delta_neutral_alpha.core_venue_vault import CoreVenueVault, SentTransfer
+from delta_neutral_alpha.core_venue_vault import (
+    CoreSpotUsdc,
+    CoreVenueVault,
+    SentTransfer,
+)
 from delta_neutral_alpha.perp_leg import PerpLeg
 from delta_neutral_alpha.provisioning import USD6
 from delta_neutral_alpha.sent_tx import SentTx
@@ -343,7 +347,9 @@ def test_core_usdc_reads_the_vault_s_spot_usdc(
     install_core_account(btc_stubs)
     venue = _venue(alpha_ctx)
     eth_calls.clear()
-    assert venue.core_usdc() == CORE_SPOT_USDC_DECIMAL
+    assert venue.core_usdc() == CoreSpotUsdc(
+        total=CORE_SPOT_USDC_DECIMAL, hold=Decimal(0)
+    )
     # One batch; the stubs ignore their input, so the calldata is the only
     # witness of the account and the token.
     [batch] = [call.calldata for call in eth_calls]
@@ -360,12 +366,41 @@ def test_core_usdc_scales_by_core_s_wei_decimals(
     core_precompiles.install_token_info(
         btc_stubs, replace(USDC_TOKEN_INFO, wei_decimals=Decimals(10))
     )
-    # A nonzero `hold` too: the vault's capital is `total`, as the NAV counts it.
+    # A nonzero `hold` too, to check the read scales it by the same
+    # `weiDecimals` as `total`.
     core_precompiles.install_spot_balance(
         btc_stubs,
-        HyperCoreSpotBalance(total=12_345 * 10**10, hold=10**10, entry_ntl=0),
+        HyperCoreSpotBalance(total=12_345 * 10**10, hold=45 * 10**10, entry_ntl=0),
     )
-    assert _venue(alpha_ctx).core_usdc() == Decimal(12_345)
+    core_usdc = _venue(alpha_ctx).core_usdc()
+    assert core_usdc == CoreSpotUsdc(total=Decimal(12_345), hold=Decimal(45))
+    assert core_usdc.free == Decimal(12_300)
+
+
+def test_a_hold_of_the_whole_total_reads_as_nothing_free(
+    alpha_ctx: Web3Context, btc_stubs: AnvilForkContainer
+):
+    install_core_account(btc_stubs)
+    install_core_spot(btc_stubs, hold_usdc=CORE_SPOT_USDC)
+    core_usdc = _venue(alpha_ctx).core_usdc()
+    assert core_usdc.total == CORE_SPOT_USDC_DECIMAL
+    assert core_usdc.free == 0
+
+
+def test_a_hold_over_the_total_raises(
+    alpha_ctx: Web3Context, btc_stubs: AnvilForkContainer
+):
+    # Core never reports one; a negative `free` would size no margin move.
+    install_core_account(btc_stubs)
+    install_core_spot(btc_stubs, hold_usdc=CORE_SPOT_USDC + 1)
+    with pytest.raises(CoreVenueError, match="hold <= total"):
+        _venue(alpha_ctx).core_usdc()
+
+
+@pytest.mark.parametrize(("total", "hold"), [("1", "1.00000001"), ("1", "-0.5")])
+def test_core_spot_usdc_rejects_a_hold_outside_the_total(total: str, hold: str):
+    with pytest.raises(ValueError, match="hold <= total"):
+        CoreSpotUsdc(total=Decimal(total), hold=Decimal(hold))
 
 
 @pytest.mark.parametrize(
@@ -1017,8 +1052,7 @@ def test_transfer_to_perp_settles_after_the_window_and_an_l1_block(
 
 def _hold_all_but_move_usd(anvil: AnvilForkContainer) -> None:
     """Hold part of the stubbed Core spot USDC, leaving exactly MOVE_USD free:
-    the fuse limits a move by `total - hold`, while `core_usdc` reads
-    `total`."""
+    the fuse limits a move by `total - hold` (`core_usdc().free`)."""
     install_core_spot(anvil, hold_usdc=CORE_SPOT_USDC - MOVE_USD6)
 
 
@@ -1056,6 +1090,21 @@ def test_transfer_to_perp_moves_up_to_the_limit(
     tx = assert_sent_fits_small_block(sandbox_venue.transfer_to_perp(usd))
     [(_, action)] = _raw_actions(alpha_ctx, tx.tx_hash)
     assert action == _usd_class_transfer_to_perp(usd6)
+
+
+def test_the_free_core_spot_usdc_read_is_what_the_fuse_moves(
+    alpha_ctx: Web3Context,
+    sandbox_venue: CoreVenueVault,
+    trading_stubs: AnvilForkContainer,
+):
+    # The read's `free` and the fuse's `total - hold` must agree: the margin
+    # step sizes a move from the one, the fuse refuses by the other.
+    _hold_all_but_move_usd(trading_stubs)
+    free = sandbox_venue.core_usdc().free
+    assert free == MOVE_USD
+    tx = assert_sent_fits_small_block(sandbox_venue.transfer_to_perp(free))
+    [(_, action)] = _raw_actions(alpha_ctx, tx.tx_hash)
+    assert action == _usd_class_transfer_to_perp(MOVE_USD6)
 
 
 @pytest.mark.parametrize(
@@ -1310,7 +1359,9 @@ def test_the_tick_hedges_the_sandbox_vault(
 
     assert isinstance(report, TickReport)
     # The stubbed spot balance, read through the real venue.
-    assert report.core_usdc == CORE_SPOT_USDC_DECIMAL
+    assert report.core_usdc == CoreSpotUsdc(
+        total=CORE_SPOT_USDC_DECIMAL, hold=Decimal(0)
+    )
     assert report.spot.direction == "increase"
     assert_sent_fits_small_block(report.spot.tx)
     held = Decimal(int(vault_ubtc.call(alpha_ctx))).scaleb(-hyperevm.UBTC_DECIMALS)
