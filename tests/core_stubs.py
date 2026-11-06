@@ -17,6 +17,7 @@ from ipor_fusion import Amount
 from ipor_fusion.hypercore import HyperCoreActionClass
 from web3.types import Timestamp
 
+from delta_neutral_alpha.alpha_bot import MarginDirection
 from delta_neutral_alpha.core_venue import (
     FundingEntry,
     SentOrder,
@@ -29,6 +30,7 @@ from delta_neutral_alpha.core_venue_vault import (
     SentTransfer,
 )
 from delta_neutral_alpha.hl_precision import require_on_grid
+from delta_neutral_alpha.hyperevm import USDC_DECIMALS
 from delta_neutral_alpha.sent_tx import SentTx
 
 BTC_SZ_DECIMALS = 5
@@ -211,9 +213,11 @@ class StubCoreAccount:
     recording its reads like `StubVenue`; `read_raises`, when set, is raised
     by every read instead, `core_usdc_raises` by `core_usdc` alone. A refresh
     is counted in `refreshes` and returns `REFRESH_TX`, or raises
-    `refresh_raises` when set. `transfer_to_core(usdc)` returns
-    `SentTransfer(usdc, TRANSFER_TX)` and `transfer_to_perp` returns
-    `TRANSFER_TX`."""
+    `refresh_raises` when set. Each transfer is recorded in `transfers` as
+    `(direction, usd)`, then raises `transfer_raises` when set;
+    `transfer_to_core(usdc)` returns `SentTransfer(usdc, TRANSFER_TX)`, or
+    `to_core_sends` in place of `usdc` when set, and `transfer_to_perp`
+    returns `TRANSFER_TX`."""
 
     def __init__(
         self,
@@ -222,14 +226,19 @@ class StubCoreAccount:
         refresh_raises: Exception | None = None,
         core_usdc: CoreSpotUsdc = NO_CORE_USDC,
         core_usdc_raises: Exception | None = None,
+        transfer_raises: Exception | None = None,
+        to_core_sends: Amount | None = None,
     ) -> None:
         self.pending = pending
         self._core_usdc = core_usdc
         self._read_raises = read_raises
         self._core_usdc_raises = core_usdc_raises
         self._refresh_raises = refresh_raises
+        self._transfer_raises = transfer_raises
+        self._to_core_sends = to_core_sends
         self.reads: list[ReadCall] = []
         self.refreshes = 0
+        self.transfers: list[tuple[MarginDirection, Decimal]] = []
 
     @property
     def read_methods(self) -> list[str]:
@@ -256,10 +265,18 @@ class StubCoreAccount:
             raise self._refresh_raises
         return REFRESH_TX
 
+    def _transfer(self, direction: MarginDirection, usd: Decimal) -> None:
+        self.transfers.append((direction, usd))
+        if self._transfer_raises is not None:
+            raise self._transfer_raises
+
     def transfer_to_core(self, usdc: Amount) -> SentTransfer:
-        return SentTransfer(usdc=usdc, tx=TRANSFER_TX)
+        self._transfer("to_core", Decimal(int(usdc)).scaleb(-USDC_DECIMALS))
+        sent = usdc if self._to_core_sends is None else self._to_core_sends
+        return SentTransfer(usdc=sent, tx=TRANSFER_TX)
 
     def transfer_to_perp(self, usd: Decimal) -> SentTx:
+        self._transfer("to_perp", usd)
         return TRANSFER_TX
 
 

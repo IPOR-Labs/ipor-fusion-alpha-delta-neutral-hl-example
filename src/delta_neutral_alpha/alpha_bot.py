@@ -22,6 +22,12 @@ leverage Core holds it at. A swap or a transfer between the venues moves
 value between the terms of `D` and leaves it alone, so the targets are a
 fixed point: a deposit raises them and gets deployed over the following
 ticks without anything having to track that it arrived.
+
+The margin step comes before the spot leg, since an order that grows the
+short needs the margin first. It moves USDC one hop towards `M` (HyperEVM
+to Core spot, or Core spot to the perp margin), at most one move per tick.
+A sent move makes a Core action pending, so it ends the tick; the next
+ticks skip until it settles, then the legs run.
 """
 
 from __future__ import annotations
@@ -157,11 +163,70 @@ class RefreshReport:
 
 
 @dataclass(frozen=True)
+class SentMove:
+    """A margin move whose transaction was mined, as `SentOrder` is an
+    order's."""
+
+    # What left the source, exact. Below the step's amount only for a
+    # `to_core` whose vault held less USDC at the send than at the read.
+    usd: Decimal
+    tx: SentTx
+
+    def __post_init__(self) -> None:
+        if self.usd <= 0:
+            raise ValueError(f"SentMove.usd must be > 0; got {self.usd}")
+
+
+@dataclass(frozen=True)
+class MarginStepReport:
+    """The outcome of the tick's margin step: what `margin_step` gave and
+    what became of it.
+
+    It records what happened; what the tick does next (stop, or go on to
+    the legs) is the tick's decision, made from `may_be_pending`. A move
+    that fails is recorded here (`error`), not raised, as a failed refresh
+    is (`RefreshReport`). `uncertain` tells the two kinds of failure apart:
+    false, the move was refused and nothing happened; true, the outcome is
+    unknown and the transaction may still land."""
+
+    step: MarginStep
+    sent: SentMove | None  # None: no move, or sending it raised
+    error: str | None
+    uncertain: bool
+
+    def __post_init__(self) -> None:
+        broken = self._broken_rule()
+        if broken is not None:
+            raise ValueError(
+                f"MarginStepReport for {self.step.direction!r} with sent "
+                f"{self.sent}, error {self.error!r}, uncertain {self.uncertain}: "
+                f"{broken}"
+            )
+
+    def _broken_rule(self) -> str | None:
+        """The first rule the report breaks, or None."""
+        if self.step.direction == "none":
+            if self.sent is not None or self.error is not None:
+                return "'none' sends nothing and fails at nothing"
+        elif (self.sent is None) == (self.error is None):
+            return "a move is either sent or failed"
+        if self.uncertain and self.error is None:
+            return "only a failure can be uncertain"
+        return None
+
+    @property
+    def may_be_pending(self) -> bool:
+        """A sent or uncertain move: the vault's Core action can be pending,
+        and then its `execute` reverts for everyone."""
+        return self.sent is not None or self.uncertain
+
+
+@dataclass(frozen=True)
 class CapitalTargets:
     """The margin rule's split of the vault's capital (`capital_targets`).
 
-    `margin_target_usd` is what the perp account's value should be; nothing
-    tops it up yet, but logging it shows the margin gap."""
+    `margin_target_usd` is what the perp account's value should be; the
+    tick's margin step moves USDC towards it."""
 
     deployable_usd: Fraction  # D
     spot_target_usd: Fraction  # S
@@ -172,8 +237,9 @@ class CapitalTargets:
 
 @dataclass(frozen=True)
 class TickReads:
-    """What steps 2-5 of a tick read and computed, before anything is sent;
-    a `SkippedTick` stops before them."""
+    """What steps 2-5 of a tick read and computed, before anything is sent.
+    Both kinds of tick that get past step 1 hold it: a `TickReport` and a
+    `MarginMoveTick`; a `SkippedTick` stops before them."""
 
     idle_usdc: Amount
     held_ubtc: Amount
@@ -199,6 +265,9 @@ class TickReport:
     ever surfaces, so it is worth being able to test without a chain."""
 
     reads: TickReads
+    # No move, or a refused one: a move that may be pending ends the tick
+    # (`MarginMoveTick`).
+    margin: MarginStepReport
     # True when `reads.spot_ahead_usd` held the spot leg back from increasing
     # this tick.
     is_spot_held_back: bool
@@ -207,6 +276,30 @@ class TickReport:
     # The market-55 refresh; None when the tick sent none: the order's
     # `execute` refreshed the market, or the order's outcome is unknown.
     refresh: RefreshReport | None
+
+    def __post_init__(self) -> None:
+        if self.margin.may_be_pending:
+            raise ValueError(
+                "TickReport with a margin move that may be pending: such a "
+                "move ends the tick, as a MarginMoveTick"
+            )
+
+
+@dataclass(frozen=True)
+class MarginMoveTick:
+    """A tick ended by its margin step: a move was sent, or its outcome is
+    unknown. Either way the vault's Core action can be pending, so the legs
+    and the refresh would only fail; the next ticks skip until it settles."""
+
+    reads: TickReads
+    margin: MarginStepReport
+
+    def __post_init__(self) -> None:
+        if not self.margin.may_be_pending:
+            raise ValueError(
+                "MarginMoveTick with a margin step that cannot be pending: "
+                "the tick goes on to the legs, as a TickReport"
+            )
 
 
 def capital_targets(
@@ -379,6 +472,17 @@ def _floor_move(usd: Fraction) -> Decimal:
     return usd_from_raw(usd6_floor(max(usd, Fraction(0))))
 
 
+def _usdc_units(usd: Decimal, decimals: int) -> Amount:
+    """`usd` in USDC's EVM units (`decimals` of them per dollar).
+    `margin_step` floors every move to 6 decimals, as many as USDC has, so
+    the conversion is exact. With fewer than 6 `decimals`, a move would
+    leave a fraction of a unit; this raises then, rather than round it."""
+    units = usd.scaleb(decimals)
+    if units != units.to_integral_value():
+        raise ValueError(f"${usd} is not a whole number of {decimals}-decimal units")
+    return Amount(int(units))
+
+
 def format_btc(value: Decimal) -> str:
     return f"{value:.8f}"
 
@@ -433,12 +537,80 @@ def _perp_fields(report: PerpStepReport) -> dict[str, object]:
     }
 
 
+def _margin_fields(report: MarginStepReport) -> dict[str, object]:
+    step = report.step
+    moves = step.direction != "none"
+    sent = report.sent
+    return {
+        "margin_direction": step.direction,
+        # All six decimals, where the other `*_usd` fields are rounded to the
+        # cent: a move is a known amount, not an estimate.
+        "margin_step_usd": decimal_to_str(step.usd) if moves else None,
+        # What left the source (`SentMove.usd`).
+        "margin_sent_usd": decimal_to_str(sent.usd) if sent is not None else None,
+        # Set: the move failed; the next tick tries again. Three-valued
+        # `margin_uncertain`, as `perp_uncertain`.
+        "margin_error": report.error,
+        "margin_uncertain": report.uncertain if report.error is not None else None,
+        **_tx_fields("margin", sent.tx if sent is not None else None),
+    }
+
+
+# The fields of what a tick does after its margin step (the legs, the
+# refresh): from the step reports in a `TickReport`, all None in a
+# `MarginMoveTick`, where nothing ran after it. A test holds the two kinds'
+# key sets equal.
+_AFTER_MARGIN_FIELDS = (
+    "spot_held",
+    "spot_target_ubtc",
+    "spot_direction",
+    "spot_clamped_by",
+    "spot_step_ubtc",
+    "spot_step_usd",
+    "spot_tx_hash",
+    "spot_gas_used",
+    "perp_target_btc",
+    "perp_direction",
+    "perp_clamped_by",
+    "perp_step_btc",
+    "perp_error",
+    "perp_uncertain",
+    "perp_cloid",
+    "perp_tx_hash",
+    "perp_gas_used",
+    "refresh_error",
+    "refresh_uncertain",
+    "refresh_tx_hash",
+    "refresh_gas_used",
+)
+
+
 def tick_fields(
-    report: TickReport, spot_decimals: int, usdc_decimals: int
+    report: TickReport | MarginMoveTick, spot_decimals: int, usdc_decimals: int
 ) -> dict[str, object]:
-    """The fields of the one event a tick logs: what an operator reads."""
+    """The fields of the one event a tick logs: what an operator reads.
+
+    Three groups: what the tick read, its margin step, and what it did after
+    the margin step (the legs, the refresh). A `TickReport` ran to the end
+    and fills all three; a `MarginMoveTick` stopped at its margin step and
+    logs the third group's keys as None, so every tick event that ran past
+    step 1 has the same keys."""
+    after_margin: dict[str, object]
+    if isinstance(report, MarginMoveTick):
+        after_margin = {key: None for key in _AFTER_MARGIN_FIELDS}
+    else:
+        after_margin = _after_margin_fields(report, spot_decimals)
     return {
         **read_fields(report.reads, spot_decimals, usdc_decimals),
+        **_margin_fields(report.margin),
+        **after_margin,
+    }
+
+
+def _after_margin_fields(report: TickReport, spot_decimals: int) -> dict[str, object]:
+    """The fields named in `_AFTER_MARGIN_FIELDS`, from a tick that went on
+    to the legs."""
+    return {
         # True when the hedge lags too far for the spot leg to grow this tick.
         # Once is normal, the hedge catches up on the next tick; true tick
         # after tick means the perp venue is not filling.
@@ -483,8 +655,8 @@ def _core_usdc_fields(core_usdc: CoreSpotUsdc) -> dict[str, object]:
 def _target_fields(targets: CapitalTargets) -> dict[str, object]:
     """The margin rule's `D` and `M`, under the tick event's names. `S` is
     logged apart, as `spot_target_ubtc`: in the tick from the spot leg's
-    step report (the target after the hold-back), in `status_fields` from
-    the reads' `targets`."""
+    step report (the target after the hold-back; None in a tick ended by
+    its margin step), in `status_fields` from the reads' `targets`."""
     return {
         "deployable_usd": usd_to_str(targets.deployable_usd),
         "margin_target_usd": usd_to_str(targets.margin_target_usd),
@@ -540,7 +712,7 @@ def check_signer_gas(ctx: Web3Context, logger: FilteringBoundLogger) -> None:
     was never topped up -- which would otherwise arrive as a transaction error
     mid-batch and read as a broken rebalance. The drain after startup is
     steady (a market-55 refresh every tick without an order, see `tick` step
-    9), so a pass here says nothing about how long the HYPE lasts. The Core
+    10), so a pass here says nothing about how long the HYPE lasts. The Core
     side gets the equivalent check every tick instead, because margin can be
     drained by the market and not only by us.
 
@@ -649,8 +821,8 @@ class AlphaBot:
         """UBTC is wrapped BTC 1:1, so the spot quantity *is* the hedge size."""
         return Decimal(int(ubtc)).scaleb(-self._config.spot.ubtc_decimals)
 
-    def tick(self) -> TickReport | SkippedTick:
-        """One convergent pass over both legs.
+    def tick(self) -> TickReport | MarginMoveTick | SkippedTick:
+        """One convergent pass over the margin and both legs.
 
         1. stop here if the vault has a Core action pending;
         2. read the Core account: assert its margin is funded, read its spot
@@ -659,17 +831,20 @@ class AlphaBot:
         4. read the vault -- idle USDC, spot position, price;
         5. compute the targets by the margin rule (`capital_targets`) and the
            unhedged delta; steps 2-5 make the tick's `TickReads`;
-        6. hold that target back if the hedge is too far behind;
-        7. step the spot leg toward it;
-        8. re-read the spot position and step the perp leg at it;
-        9. refresh market 55, unless step 8 sent an order or cannot tell
-           whether it did (an uncertain send).
+        6. move USDC towards the margin target (`margin_step`), at most one
+           move; stop here if a move was sent or its outcome is unknown
+           (`MarginMoveTick`);
+        7. hold the spot target back if the hedge is too far behind;
+        8. step the spot leg toward it;
+        9. re-read the spot position and step the perp leg at it;
+        10. refresh market 55, unless step 9 sent an order or cannot tell
+            whether it did (an uncertain send).
 
-        Steps 7 and 8 hand each leg a *target*, and the leg decides whether
-        that warrants a trade and acts, in one call -- there is no separate
+        Steps 6, 8 and 9 each get a *target*, and decide whether it warrants
+        a move or a trade and act, in one call -- there is no separate
         "should we?" anywhere, which is what keeps the loop convergent.
-        Nothing is remembered between ticks: step 8 reads the position back
-        rather than assuming step 7's estimate is what landed."""
+        Nothing is remembered between ticks: step 9 reads the position back
+        rather than assuming step 8's estimate is what landed."""
         # Step 1. Stop here if the vault has a Core action pending: until it
         # settles, the vault's `execute` reverts for every caller. The order
         # rate limit (one order per Core L1 block) is not checked: a tick
@@ -700,10 +875,6 @@ class AlphaBot:
 
         # Step 5. Compute the targets by the margin rule, from step 2's and
         # step 4's reads, and the unhedged delta, from step 3's and step 4's.
-        # Only the spot target is acted on: nothing tops the margin up, so
-        # the short grows against the margin the deployment left, at any
-        # leverage. Not safe with real money until a margin step runs before
-        # the spot step.
         reads = tick_reads(
             idle_usdc=idle_usdc,
             held_ubtc=held_ubtc,
@@ -716,7 +887,28 @@ class AlphaBot:
         )
         target = reads.targets.spot_target_ubtc
 
-        # Step 6. Hold that target back if the hedge is too far behind.
+        # Step 6. Move USDC towards the margin target, before the spot leg:
+        # an order that grows the short needs the margin first. One move per
+        # tick. A sent move makes a Core action pending, and until it
+        # settles the vault's `execute` reverts for every caller, so the
+        # tick ends here; so does a move whose outcome is unknown, which may
+        # still land. The next ticks skip at step 1 until it settles, the
+        # hedge included. A refused move is reported, and the tick goes on:
+        # a move refused every tick must not freeze the legs.
+        idle_usd = Fraction(int(idle_usdc), 10**self._config.spot.usdc_decimals)
+        margin = self._move_margin(
+            margin_step(
+                reads.targets.margin_target_usd,
+                reads.margin_usd,
+                reads.core_usdc.free,
+                idle_usd,
+                self._config.min_trade_usd,
+            )
+        )
+        if margin.may_be_pending:
+            return MarginMoveTick(reads=reads, margin=margin)
+
+        # Step 7. Hold the spot target back if the hedge is too far behind.
         #
         # The delta is signed, and the sign matters: positive means the spot
         # leg is ahead of the hedge -- net long, the exposure this guard exists
@@ -732,7 +924,7 @@ class AlphaBot:
         # downward and so can never widen the gap this guard is about. It can
         # carry the delta past zero into net short -- a withdrawal shrinks the
         # target while the hedge is still whole -- which the perp leg closes on
-        # the same tick at step 8.
+        # the same tick at step 9.
         #
         # The target is held at the current position rather than the call
         # skipped, which keeps the leg convergent: it is asked for a real
@@ -744,10 +936,10 @@ class AlphaBot:
         if is_spot_held_back:
             spot_target = held_ubtc
 
-        # Step 7. Step the spot leg toward it.
+        # Step 8. Step the spot leg toward it.
         spot = self._spot.step_towards(spot_target, self._config.max_step_usd)
 
-        # Step 8. Re-read the spot position and step the perp leg at it.
+        # Step 9. Re-read the spot position and step the perp leg at it.
         # Hedge the spot the vault actually holds, not the one asked for.
         # The swap either lands whole or reverts, so this is not about partial
         # execution: the step size is a price *estimate*, and fees and impact
@@ -760,7 +952,7 @@ class AlphaBot:
             self._ubtc_to_btc(realized_ubtc), self._config.max_step_usd
         )
 
-        # Step 9. Refresh market 55 unless step 8's order already did, so its
+        # Step 10. Refresh market 55 unless step 9's order already did, so its
         # stored value keeps up with the hedge's uPnL (the NAV-jump breaker
         # compares against it). A swap's `execute` does not refresh it. Runs
         # with no order and after a refused one; not after an uncertain one,
@@ -771,11 +963,37 @@ class AlphaBot:
 
         return TickReport(
             reads=reads,
+            margin=margin,
             is_spot_held_back=is_spot_held_back,
             spot=spot,
             perp=perp,
             refresh=refresh,
         )
+
+    def _move_margin(self, step: MarginStep) -> MarginStepReport:
+        """Send `step`'s move, if any, and report its outcome. A refusal or
+        an unknown outcome of the write is reported, as `_refresh` does;
+        anything else raises."""
+        if step.direction == "none":
+            return MarginStepReport(step=step, sent=None, error=None, uncertain=False)
+        decimals = self._config.spot.usdc_decimals
+        try:
+            if step.direction == "to_core":
+                transfer = self._core.transfer_to_core(_usdc_units(step.usd, decimals))
+                sent = SentMove(
+                    usd=Decimal(int(transfer.usdc)).scaleb(-decimals), tx=transfer.tx
+                )
+            else:
+                # The margin fuse moves the exact amount or reverts.
+                sent = SentMove(usd=step.usd, tx=self._core.transfer_to_perp(step.usd))
+        except CoreVenueError as exc:
+            return MarginStepReport(
+                step=step,
+                sent=None,
+                error=str(exc),
+                uncertain=isinstance(exc, CoreVenueUncertainError),
+            )
+        return MarginStepReport(step=step, sent=sent, error=None, uncertain=False)
 
     def _refresh(self) -> RefreshReport:
         try:
@@ -794,10 +1012,11 @@ class AlphaBot:
         Nothing is caught here on purpose: a raising tick should stop the
         process and let the container's restart policy bring it back, rather
         than have this loop invent a recovery it has not been designed for.
-        The perp leg's rejections and a failed refresh do not raise -- they
-        arrive as `error` on the report and are logged in the event below. A
-        skipped tick logs an event of its own, so a filter on `tick` sees only
-        ticks that ran."""
+        A failed margin move, the perp leg's rejections and a failed refresh
+        do not raise -- they arrive as `error` on the report and are logged in
+        the event below. A tick ended by its margin step logs the same
+        `tick` event, its leg and refresh fields None. A skipped tick logs an event
+        of its own, so a filter on `tick` sees only ticks that ran."""
         report = self.tick()
         if isinstance(report, SkippedTick):
             self.logger.info(

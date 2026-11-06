@@ -55,6 +55,11 @@ PERP_COIN = "BTC"
 # minimum order value -- going below it just moves the rejection from us to the
 # exchange. The spot's is ours: the DEX has no minimum, but a swap worth less
 # than this pays two hops of route fee to move nothing worth moving.
+#
+# The margin step uses the larger floor (AppConfig.min_trade_usd) for each
+# hop of a USDC move. A larger floor leaves a larger margin shortfall
+# unmoved: at most 2 x that floor + the spot floor ($25 with the values
+# below), the margin step's residual (`alpha_bot.margin_step`).
 SPOT_MIN_TRADE_USD = 5.0
 PERP_MIN_TRADE_USD = Decimal(10)
 

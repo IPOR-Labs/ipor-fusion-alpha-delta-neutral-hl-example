@@ -13,6 +13,7 @@ exactly the plausible-but-wrong test this repo avoids.
 """
 
 import math
+import re
 from dataclasses import replace
 from decimal import Decimal
 from fractions import Fraction
@@ -34,15 +35,20 @@ from delta_neutral_alpha.alpha_bot import (
     AlphaBot,
     CapitalTargets,
     MarginDirection,
+    MarginMoveTick,
     MarginStep,
+    MarginStepReport,
     RefreshReport,
+    SentMove,
     SkippedTick,
     TickReads,
     TickReport,
+    _usdc_units,
     capital_targets,
     check_signer_gas,
     core_venue_from_config,
     margin_step,
+    read_fields,
     skipped_tick_fields,
     tick_fields,
 )
@@ -72,6 +78,7 @@ from tests.core_stubs import (
     REFRESH_TX,
     STUB_CLOID,
     STUB_TX,
+    TRANSFER_TX,
     StubCoreAccount,
     StubVenue,
     short_position,
@@ -301,77 +308,64 @@ def step_of(
 # spot leg above its target by `margin_shortfall - core_free - idle`, which
 # it sells when that reaches its floor, and the next tick moves the
 # proceeds.
-@pytest.mark.parametrize(
-    ("margin", "core_free", "idle", "target", "direction", "usd"),
-    [
-        # A fresh vault. The first transfer to Core pays the $1 activation
-        # fee, so D, and M = D / 6 with it, drops by $1/6.
-        pytest.param(
-            "0", "0", "600", Fraction(100), "to_core", "100", id="fresh-refill"
-        ),
-        pytest.param(
-            "0", "99", "500", Fraction(599, 6), "to_perp", "99", id="fresh-move"
-        ),
-        pytest.param("99", "0", "500", Fraction(599, 6), "none", "0", id="fresh-done"),
-        # Part of the shortfall already on Core spot: refilled to all of it.
-        pytest.param(
-            "0", "40", "560", Fraction(100), "to_core", "60", id="part-on-core-refill"
-        ),
-        pytest.param(
-            "0", "100", "500", Fraction(100), "to_perp", "100", id="part-on-core-move"
-        ),
-        pytest.param(
-            "100", "0", "500", Fraction(100), "none", "0", id="part-on-core-done"
-        ),
-        pytest.param(
-            "0", "5", "595", Fraction(100), "to_core", "95", id="little-on-core-refill"
-        ),
-        # Nothing idle: the spot leg sells $30, which then tops the margin up.
-        pytest.param(
-            "70", "0", "0", Fraction(100), "none", "0", id="no-idle-waits-for-sale"
-        ),
-        pytest.param(
-            "70", "0", "30", Fraction(100), "to_core", "30", id="no-idle-refill"
-        ),
-        pytest.param(
-            "70", "30", "0", Fraction(100), "to_perp", "30", id="no-idle-move"
-        ),
-        pytest.param("100", "0", "0", Fraction(100), "none", "0", id="no-idle-done"),
-        # Core spot holds what perp lacks.
-        pytest.param(
-            "60", "40", "0", Fraction(100), "to_perp", "40", id="core-holds-it-move"
-        ),
-        # Core spot holds more than perp lacks.
-        pytest.param(
-            "60", "80", "0", Fraction(100), "to_perp", "40", id="core-holds-more-move"
-        ),
-        # A shortfall under the floor.
-        pytest.param(
-            "95", "0", "500", Fraction(100), "none", "0", id="shortfall-under-floor"
-        ),
-        # Idle covers half; then the rest comes from the spot leg, as with no
-        # idle above.
-        pytest.param(
-            "40", "0", "30", Fraction(100), "to_core", "30", id="half-idle-refill"
-        ),
-        pytest.param(
-            "40", "30", "0", Fraction(100), "to_perp", "30", id="half-idle-move"
-        ),
-        # Idle under the floor waits for the spot leg's $12.
-        pytest.param(
-            "40", "40", "8", Fraction(100), "to_perp", "40", id="small-idle-move"
-        ),
-        pytest.param(
-            "80", "0", "8", Fraction(100), "none", "0", id="small-idle-waits-for-sale"
-        ),
-        pytest.param(
-            "80", "0", "20", Fraction(100), "to_core", "20", id="small-idle-refill"
-        ),
-        pytest.param(
-            "80", "20", "0", Fraction(100), "to_perp", "20", id="small-idle-move-rest"
-        ),
-    ],
-)
+MARGIN_SCENARIOS = [
+    # A fresh vault. The first transfer to Core pays the $1 activation
+    # fee, so D, and M = D / 6 with it, drops by $1/6.
+    pytest.param("0", "0", "600", Fraction(100), "to_core", "100", id="fresh-refill"),
+    pytest.param("0", "99", "500", Fraction(599, 6), "to_perp", "99", id="fresh-move"),
+    pytest.param("99", "0", "500", Fraction(599, 6), "none", "0", id="fresh-done"),
+    # Part of the shortfall already on Core spot: refilled to all of it.
+    pytest.param(
+        "0", "40", "560", Fraction(100), "to_core", "60", id="part-on-core-refill"
+    ),
+    pytest.param(
+        "0", "100", "500", Fraction(100), "to_perp", "100", id="part-on-core-move"
+    ),
+    pytest.param("100", "0", "500", Fraction(100), "none", "0", id="part-on-core-done"),
+    pytest.param(
+        "0", "5", "595", Fraction(100), "to_core", "95", id="little-on-core-refill"
+    ),
+    # Nothing idle: the spot leg sells $30, which then tops the margin up.
+    pytest.param(
+        "70", "0", "0", Fraction(100), "none", "0", id="no-idle-waits-for-sale"
+    ),
+    pytest.param("70", "0", "30", Fraction(100), "to_core", "30", id="no-idle-refill"),
+    pytest.param("70", "30", "0", Fraction(100), "to_perp", "30", id="no-idle-move"),
+    pytest.param("100", "0", "0", Fraction(100), "none", "0", id="no-idle-done"),
+    # Core spot holds what perp lacks.
+    pytest.param(
+        "60", "40", "0", Fraction(100), "to_perp", "40", id="core-holds-it-move"
+    ),
+    # Core spot holds more than perp lacks.
+    pytest.param(
+        "60", "80", "0", Fraction(100), "to_perp", "40", id="core-holds-more-move"
+    ),
+    # A shortfall under the floor.
+    pytest.param(
+        "95", "0", "500", Fraction(100), "none", "0", id="shortfall-under-floor"
+    ),
+    # Idle covers half; then the rest comes from the spot leg, as with no
+    # idle above.
+    pytest.param(
+        "40", "0", "30", Fraction(100), "to_core", "30", id="half-idle-refill"
+    ),
+    pytest.param("40", "30", "0", Fraction(100), "to_perp", "30", id="half-idle-move"),
+    # Idle under the floor waits for the spot leg's $12.
+    pytest.param("40", "40", "8", Fraction(100), "to_perp", "40", id="small-idle-move"),
+    pytest.param(
+        "80", "0", "8", Fraction(100), "none", "0", id="small-idle-waits-for-sale"
+    ),
+    pytest.param(
+        "80", "0", "20", Fraction(100), "to_core", "20", id="small-idle-refill"
+    ),
+    pytest.param(
+        "80", "20", "0", Fraction(100), "to_perp", "20", id="small-idle-move-rest"
+    ),
+]
+SCENARIO_COLUMNS = ("margin", "core_free", "idle", "target", "direction", "usd")
+
+
+@pytest.mark.parametrize(SCENARIO_COLUMNS, MARGIN_SCENARIOS)
 def test_the_margin_step_walks_the_scenarios(
     margin: str,
     core_free: str,
@@ -456,6 +450,385 @@ def test_a_margin_step_is_positive_exactly_when_it_moves(
         MarginStep(direction, Decimal(usd))
 
 
+# --- the margin step's reports ------------------------------------------------
+
+NO_MOVE = MarginStepReport(
+    step=MarginStep("none", Decimal(0)), sent=None, error=None, uncertain=False
+)
+TO_CORE = MarginStep("to_core", Decimal("12.5"))
+SENT_TO_CORE = MarginStepReport(
+    step=TO_CORE,
+    sent=SentMove(usd=Decimal("12.5"), tx=TRANSFER_TX),
+    error=None,
+    uncertain=False,
+)
+REFUSED_TO_CORE = MarginStepReport(
+    step=TO_CORE, sent=None, error="refused", uncertain=False
+)
+UNCERTAIN_TO_CORE = MarginStepReport(
+    step=TO_CORE, sent=None, error="gateway 502", uncertain=True
+)
+
+
+@pytest.mark.parametrize("usd", ["0", "-1"])
+def test_a_sent_move_moved_something(usd: str) -> None:
+    with pytest.raises(ValueError, match="must be > 0"):
+        SentMove(usd=Decimal(usd), tx=TRANSFER_TX)
+
+
+NONE_RULE = "'none' sends nothing and fails at nothing"
+MOVE_RULE = "a move is either sent or failed"
+UNCERTAIN_RULE = "only a failure can be uncertain"
+
+
+@pytest.mark.parametrize(
+    ("step", "sent", "error", "uncertain", "rule"),
+    [
+        (NO_MOVE.step, SENT_TO_CORE.sent, None, False, NONE_RULE),
+        (NO_MOVE.step, None, "refused", False, NONE_RULE),
+        (TO_CORE, None, None, False, MOVE_RULE),
+        (TO_CORE, SENT_TO_CORE.sent, "refused", False, MOVE_RULE),
+        (NO_MOVE.step, None, None, True, UNCERTAIN_RULE),
+        (TO_CORE, SENT_TO_CORE.sent, None, True, UNCERTAIN_RULE),
+    ],
+    ids=[
+        "none-sent",
+        "none-error",
+        "move-neither",
+        "move-both",
+        "none-uncertain",
+        "sent-uncertain",
+    ],
+)
+def test_a_margin_report_refuses_an_inconsistent_outcome(
+    step: MarginStep,
+    sent: SentMove | None,
+    error: str | None,
+    uncertain: bool,
+    rule: str,
+) -> None:
+    """Each row breaks one rule, and the error names that rule."""
+    with pytest.raises(ValueError, match=re.escape(rule)):
+        MarginStepReport(step=step, sent=sent, error=error, uncertain=uncertain)
+
+
+@pytest.mark.parametrize(
+    ("report", "may_be_pending"),
+    [
+        (NO_MOVE, False),
+        (REFUSED_TO_CORE, False),
+        (SENT_TO_CORE, True),
+        (UNCERTAIN_TO_CORE, True),
+    ],
+    ids=["none", "refused", "sent", "uncertain"],
+)
+def test_a_sent_or_uncertain_move_may_be_pending(
+    report: MarginStepReport, may_be_pending: bool
+) -> None:
+    assert report.may_be_pending is may_be_pending
+
+
+@pytest.mark.parametrize(
+    "margin", [SENT_TO_CORE, UNCERTAIN_TO_CORE], ids=["sent", "uncertain"]
+)
+def test_a_tick_report_refuses_a_move_that_may_be_pending(
+    margin: MarginStepReport,
+) -> None:
+    with pytest.raises(ValueError, match="ends the tick"):
+        tick_report(perp_report(), margin=margin)
+
+
+@pytest.mark.parametrize("margin", [NO_MOVE, REFUSED_TO_CORE], ids=["none", "refused"])
+def test_a_move_tick_refuses_a_move_that_cannot_be_pending(
+    margin: MarginStepReport,
+) -> None:
+    with pytest.raises(ValueError, match="goes on to the legs"):
+        MarginMoveTick(reads=tick_report(perp_report()).reads, margin=margin)
+
+
+# --- the margin step in the tick ----------------------------------------------
+
+# What `StubSpotLeg` records for steps 2-5's reads: a tick its margin step
+# ended calls nothing else.
+SPOT_READS = ["read_idle_usdc", "read_position_ubtc", "usdc_per_ubtc"]
+
+
+def margin_setup(
+    margin: str,
+    core_free: str,
+    idle: str,
+    target: Fraction = Fraction(100),
+    hedged: bool = False,
+    hold: str = "0",
+    transfer_raises: Exception | None = None,
+    to_core_sends: Amount | None = None,
+) -> tuple[AlphaBot, StubSpotLeg, StubVenue, StubCoreAccount]:
+    """A tick whose margin step sees `margin`, free Core spot USDC
+    `core_free` and idle USDC `idle` (USD strings), with UBTC making
+    `D` = 6 x `target`, so that `M` = `target`. Whole dollars of UBTC are
+    exact units at `PRICE`. `hedged`: a short as large as the UBTC, so the
+    perp leg has nothing to send. `hold`: Core spot USDC an open order
+    holds, on top of `core_free` (`D` counts only the free part).
+    `transfer_raises` and `to_core_sends` go to `StubCoreAccount`."""
+    held_usd = 6 * target - Fraction(
+        Decimal(margin) + Decimal(core_free) + Decimal(idle)
+    )
+    assert held_usd >= 0, "premise: the row's balances fit in D"
+    held = ubtc_worth(held_usd)
+    assert Fraction(held, _UBTC) * PRICE == held_usd, "premise: the UBTC is exact"
+    short = Decimal(held).scaleb(-hyperevm.UBTC_DECIMALS)
+    venue = StubVenue(
+        account_value=Decimal(margin),
+        position=short_position(str(short)) if hedged and held else None,
+    )
+    spot = StubSpotLeg(idle_usdc=int(Decimal(idle) * _USDC), position=held)
+    core_usdc = CoreSpotUsdc(
+        total=Decimal(core_free) + Decimal(hold), hold=Decimal(hold)
+    )
+    core_account = StubCoreAccount(
+        core_usdc=core_usdc,
+        transfer_raises=transfer_raises,
+        to_core_sends=to_core_sends,
+    )
+    return bot(spot, venue, core_account), spot, venue, core_account
+
+
+# One move of each direction: the table's `no-idle-refill` and
+# `no-idle-move` rows (`MARGIN_SCENARIOS`), with `margin_setup`'s columns.
+ONE_MOVE_COLUMNS = ("margin", "core_free", "idle", "direction", "usd")
+ONE_MOVE_ROWS = [
+    pytest.param("70", "0", "30", "to_core", "30", id="to-core"),
+    pytest.param("70", "30", "0", "to_perp", "30", id="to-perp"),
+]
+
+
+@pytest.mark.parametrize(ONE_MOVE_COLUMNS, ONE_MOVE_ROWS)
+def test_a_sent_move_ends_the_tick_before_the_legs(
+    margin: str, core_free: str, idle: str, direction: MarginDirection, usd: str
+) -> None:
+    """The move makes a Core action pending; until it settles, the vault's
+    `execute` reverts for everyone, so a swap, an order or a refresh would
+    only fail."""
+    strategy, spot, venue, core = margin_setup(margin, core_free, idle)
+    report = strategy.tick()
+    assert isinstance(report, MarginMoveTick)
+    assert core.transfers == [(direction, Decimal(usd))]
+    assert report.margin.sent == SentMove(usd=Decimal(usd), tx=TRANSFER_TX)
+    assert spot.calls == SPOT_READS
+    assert venue.orders == []
+    assert core.refreshes == 0
+
+
+SCENARIOS_WITH_MARGIN = [
+    row
+    for row in MARGIN_SCENARIOS
+    if Decimal(str(row.values[SCENARIO_COLUMNS.index("margin")])) > 0
+]
+
+
+@pytest.mark.parametrize(SCENARIO_COLUMNS, SCENARIOS_WITH_MARGIN)
+def test_the_tick_walks_the_scenarios(
+    margin: str,
+    core_free: str,
+    idle: str,
+    target: Fraction,
+    direction: MarginDirection,
+    usd: str,
+) -> None:
+    """The pure step's scenarios through the real tick: the tick hands
+    `margin_step` its own reads. A row with no margin needs a bot that funds
+    a fresh vault, which the funded check refuses."""
+    strategy, _, _, core = margin_setup(margin, core_free, idle, target)
+    report = strategy.tick()
+    assert not isinstance(report, SkippedTick)
+    assert report.margin.step == MarginStep(direction, Decimal(usd))
+    if direction == "none":
+        assert isinstance(report, TickReport)
+        assert core.transfers == []
+    else:
+        assert isinstance(report, MarginMoveTick)
+        assert core.transfers == [(direction, Decimal(usd))]
+
+
+@pytest.mark.parametrize(
+    SCENARIO_COLUMNS,
+    [row for row in SCENARIOS_WITH_MARGIN if str(row.id).endswith("waits-for-sale")],
+)
+def test_a_shortfall_with_no_move_sells_spot_for_it(
+    margin: str,
+    core_free: str,
+    idle: str,
+    target: Fraction,
+    direction: MarginDirection,
+    usd: str,
+) -> None:
+    """No move reaches the floor, so the spot leg's target, which leaves
+    room for the margin in `D`, lies below the UBTC held: the sale that
+    clears the shortfall on later ticks."""
+    assert (direction, usd) == ("none", "0"), "premise: the row moves nothing"
+    strategy, spot, _, _ = margin_setup(margin, core_free, idle, target)
+    report = ran(strategy)
+    assert report.margin.step.direction == "none"
+    [(target_ubtc, _)] = spot.targets
+    assert int(target_ubtc) < int(report.reads.held_ubtc)
+
+
+@pytest.mark.parametrize(
+    ("hold", "moved"), [(0, "50"), (4, "46"), (10, "40"), (20, "30")]
+)
+def test_the_tick_moves_only_the_free_core_spot_usdc(hold: int, moved: str) -> None:
+    """USDC an open Core spot order holds cannot reach perp. With $1 of
+    margin and $600 of UBTC, `D` = 651 - hold and the shortfall is above
+    $90: the move is all the free USDC."""
+    venue = StubVenue(account_value=Decimal(1))
+    spot = StubSpotLeg(idle_usdc=0, position=ubtc_worth(600))
+    core = StubCoreAccount(
+        core_usdc=CoreSpotUsdc(total=Decimal(50), hold=Decimal(hold))
+    )
+    report = bot(spot, venue, core).tick()
+    assert isinstance(report, MarginMoveTick)
+    assert core.transfers == [("to_perp", Decimal(moved))]
+
+
+def test_a_refill_counts_only_the_free_core_spot_usdc() -> None:
+    """A $60 shortfall with $20 free on Core spot and $10 more held: the
+    refill is the $40 the free USDC lacks. Counting the total would refill
+    $30 and leave the margin short by the hold."""
+    strategy, _, _, core = margin_setup("40", "20", "100", hold="10")
+    report = strategy.tick()
+    assert isinstance(report, MarginMoveTick)
+    assert core.transfers == [("to_core", Decimal(40))]
+
+
+def test_a_move_of_six_decimals_reaches_the_venue_exactly() -> None:
+    """`M` = $83.333..., margin $1: the refill is $82.333333, floored to
+    six decimals, and sent as that many USDC units."""
+    strategy, _, _, core = margin_setup("1", "0", "200", target=Fraction(250, 3))
+    report = strategy.tick()
+    assert isinstance(report, MarginMoveTick)
+    assert core.transfers == [("to_core", Decimal("82.333333"))]
+    assert report.margin.sent == SentMove(usd=Decimal("82.333333"), tx=TRANSFER_TX)
+
+
+def test_usdc_units_are_exact_or_refused() -> None:
+    """Six decimals fit USDC's six exactly; fewer decimals than the amount
+    has would round the move, so that raises."""
+    assert _usdc_units(Decimal("82.333333"), 6) == Amount(82_333_333)
+    with pytest.raises(ValueError, match="not a whole number"):
+        _usdc_units(Decimal("82.333333"), 5)
+
+
+@pytest.mark.parametrize("hedged", [False, True], ids=["unhedged", "hedged"])
+@pytest.mark.parametrize(ONE_MOVE_COLUMNS, ONE_MOVE_ROWS)
+def test_a_refused_move_is_reported_and_the_legs_run(
+    margin: str,
+    core_free: str,
+    idle: str,
+    direction: MarginDirection,
+    usd: str,
+    hedged: bool,
+) -> None:
+    """A move refused every tick must not freeze the hedge: unhedged, the
+    perp leg still sends its order; hedged, it sends none, and the tick
+    refreshes market 55."""
+    strategy, spot, venue, core = margin_setup(
+        margin, core_free, idle, hedged=hedged, transfer_raises=CoreVenueError("no")
+    )
+    report = strategy.tick()
+    assert isinstance(report, TickReport)
+    assert report.margin.step == MarginStep(direction, Decimal(usd))
+    assert (report.margin.error, report.margin.uncertain) == ("no", False)
+    assert report.margin.sent is None
+    assert "step_towards" in spot.calls
+    if hedged:
+        assert venue.orders == []
+        assert core.refreshes == 1
+    else:
+        assert len(venue.orders) == 1
+        assert report.perp.sent is not None
+        assert core.refreshes == 0
+
+
+@pytest.mark.parametrize(ONE_MOVE_COLUMNS, ONE_MOVE_ROWS)
+def test_an_uncertain_move_ends_the_tick_before_the_legs(
+    margin: str, core_free: str, idle: str, direction: MarginDirection, usd: str
+) -> None:
+    """It may still land, and then the action is pending: as a sent move."""
+    strategy, spot, venue, core = margin_setup(
+        margin,
+        core_free,
+        idle,
+        transfer_raises=CoreVenueUncertainError("gateway 502"),
+    )
+    report = strategy.tick()
+    assert isinstance(report, MarginMoveTick)
+    assert report.margin.step == MarginStep(direction, Decimal(usd))
+    assert (report.margin.error, report.margin.uncertain) == ("gateway 502", True)
+    assert spot.calls == SPOT_READS
+    assert venue.orders == []
+    assert core.refreshes == 0
+
+
+def test_any_other_failure_of_a_move_raises() -> None:
+    """Only a `CoreVenueError` is reported; anything else is a bug or an
+    outage the tick was not designed for, and stops the process."""
+    strategy, _, _, core = margin_setup(
+        "70", "0", "30", transfer_raises=RuntimeError("bug")
+    )
+    with pytest.raises(RuntimeError, match="bug"):
+        strategy.tick()
+    assert core.transfers == [("to_core", Decimal(30))]
+
+
+def test_a_move_that_sent_less_than_asked_shows_in_the_event() -> None:
+    """The deposit fuse sends the smaller of the amount and the vault's
+    USDC: a redeem between the read and the send leaves less."""
+    strategy, _, _, _ = margin_setup("70", "0", "30", to_core_sends=Amount(25 * _USDC))
+    report = strategy.tick()
+    assert isinstance(report, MarginMoveTick)
+    logged = fields(report)
+    assert (logged["margin_step_usd"], logged["margin_sent_usd"]) == (
+        "30.000000",
+        "25.000000",
+    )
+
+
+@pytest.mark.parametrize(
+    ("margin", "direction", "usd"),
+    [("90.01", "none", "0"), ("90", "to_core", "10")],
+    ids=["9.99-short", "10-short"],
+)
+def test_the_tick_moves_from_the_config_floor(
+    margin: str, direction: MarginDirection, usd: str
+) -> None:
+    """The tick passes `config.min_trade_usd` ($10, the larger of the two
+    legs' floors) to `margin_step`: not the spot leg's $5, not another
+    value. A shortfall of $9.99 moves nothing and the legs run; one of
+    $10.00 moves exactly $10."""
+    assert config().min_trade_usd == Decimal(10)
+    strategy, spot, _, core = margin_setup(margin, "0", "500")
+    report = strategy.tick()
+    assert not isinstance(report, SkippedTick)
+    assert report.margin.step == MarginStep(direction, Decimal(usd))
+    if direction == "none":
+        assert isinstance(report, TickReport)
+        assert "step_towards" in spot.calls
+    else:
+        assert isinstance(report, MarginMoveTick)
+        assert core.transfers == [("to_core", Decimal(usd))]
+        assert spot.calls == SPOT_READS
+
+
+def test_a_tick_with_a_move_logs_one_tick_event() -> None:
+    strategy, _, _, _ = margin_setup("70", "0", "30")
+    with capture_logs() as logs:
+        strategy.do_fusion()
+    [entry] = logs
+    assert entry["event"] == "tick"
+    assert entry["margin_direction"] == "to_core"
+    assert entry["spot_direction"] is None
+
+
 def test_the_tick_aims_the_spot_leg_at_that_target() -> None:
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=0)
     report = ran(bot(spot, StubVenue(account_value=Decimal(20))))
@@ -484,11 +857,13 @@ def test_a_pending_core_action_stops_the_tick_before_the_legs() -> None:
     everyone: a step would only fail, so the legs are not even read."""
     venue = StubVenue()
     spot = StubSpotLeg(idle_usdc=100 * _USDC)
-    report = bot(spot, venue, StubCoreAccount(PENDING_TRANSFER)).tick()
+    core = StubCoreAccount(PENDING_TRANSFER)
+    report = bot(spot, venue, core).tick()
     assert report == SkippedTick(pending=PENDING_TRANSFER)
     assert spot.calls == []
     assert venue.reads == []
     assert venue.orders == []
+    assert core.transfers == []
 
 
 def test_an_unreadable_pending_state_stops_the_tick() -> None:
@@ -529,6 +904,7 @@ def test_an_unreadable_core_spot_usdc_stops_the_tick_before_the_hedge() -> None:
     assert "venue_position" not in venue.read_methods
     assert spot.calls == []
     assert venue.orders == []
+    assert core.transfers == []
     assert core.refreshes == 0
 
 
@@ -548,6 +924,7 @@ def test_the_funded_check_runs_before_anything_is_read_or_sent() -> None:
         bot(spot, venue, core).tick()
     assert spot.calls == []
     assert venue.orders == []
+    assert core.transfers == []
     assert core.read_methods == ["pending_state"]
 
 
@@ -797,6 +1174,7 @@ def tick_report(
     refresh: RefreshReport | None = None,
     held_ubtc: Amount = Amount(0),
     short_btc: Decimal = Decimal(0),
+    margin: MarginStepReport = NO_MOVE,
 ) -> TickReport:
     margin_usd = "43.07"
     core_usdc = CoreSpotUsdc(total=Decimal("12.34567800"), hold=Decimal("2.5"))
@@ -814,6 +1192,7 @@ def tick_report(
             targets=targets,
             spot_ahead_usd=spot_ahead_usd,
         ),
+        margin=margin,
         is_spot_held_back=is_spot_held_back,
         spot=spot or no_spot_trade(targets.spot_target_ubtc, Amount(0)),
         perp=perp,
@@ -861,12 +1240,17 @@ NO_PERP_TRADE = {
 }
 
 
-def fields(report: TickReport) -> dict[str, object]:
+def fields(report: TickReport | MarginMoveTick) -> dict[str, object]:
     return tick_fields(
         report,
         spot_decimals=hyperevm.UBTC_DECIMALS,
         usdc_decimals=hyperevm.USDC_DECIMALS,
     )
+
+
+def move_tick(margin: MarginStepReport) -> MarginMoveTick:
+    """A tick ended by its margin step, with `tick_report`'s reads."""
+    return MarginMoveTick(reads=tick_report(perp_report()).reads, margin=margin)
 
 
 def test_the_event_carries_a_perp_rejection() -> None:
@@ -1006,6 +1390,95 @@ def test_without_an_error_uncertain_is_not_a_claim() -> None:
     logged = fields(tick_report(perp_report()))
     assert logged["perp_error"] is None
     assert logged["perp_uncertain"] is None
+
+
+# --- the margin step in the event --------------------------------------------
+
+MARGIN_KEYS = (
+    "margin_direction",
+    "margin_step_usd",
+    "margin_sent_usd",
+    "margin_error",
+    "margin_uncertain",
+    "margin_tx_hash",
+    "margin_gas_used",
+)
+TO_PERP = MarginStep("to_perp", Decimal("7.000001"))
+SENT_TO_PERP = MarginStepReport(
+    step=TO_PERP,
+    sent=SentMove(usd=TO_PERP.usd, tx=TRANSFER_TX),
+    error=None,
+    uncertain=False,
+)
+
+
+def margin_logged(report: TickReport | MarginMoveTick) -> tuple[object, ...]:
+    logged = fields(report)
+    return tuple(logged[key] for key in MARGIN_KEYS)
+
+
+@pytest.mark.parametrize(
+    ("report", "logged"),
+    [
+        (
+            tick_report(perp_report()),
+            ("none", None, None, None, None, None, None),
+        ),
+        (
+            move_tick(SENT_TO_CORE),
+            ("to_core", "12.5", "12.5", None, None, TRANSFER_TX.tx_hash, 250_000),
+        ),
+        (
+            move_tick(SENT_TO_PERP),
+            (
+                "to_perp",
+                "7.000001",
+                "7.000001",
+                None,
+                None,
+                TRANSFER_TX.tx_hash,
+                250_000,
+            ),
+        ),
+        (
+            tick_report(perp_report(), margin=REFUSED_TO_CORE),
+            ("to_core", "12.5", None, "refused", False, None, None),
+        ),
+        (
+            move_tick(UNCERTAIN_TO_CORE),
+            ("to_core", "12.5", None, "gateway 502", True, None, None),
+        ),
+    ],
+    ids=["none", "to-core", "to-perp", "refused", "uncertain"],
+)
+def test_the_event_carries_the_margin_step(
+    report: TickReport | MarginMoveTick, logged: tuple[object, ...]
+) -> None:
+    assert margin_logged(report) == logged
+
+
+def test_a_move_tick_logs_the_reads_and_no_steps() -> None:
+    """Nothing stepped in a tick ended by its margin step, so the step
+    fields are None; what it read is what a full tick reads."""
+    full = tick_report(perp_report())
+    ran_on = fields(full)
+    ended = fields(move_tick(SENT_TO_CORE))
+    read_keys = read_fields(
+        full.reads, hyperevm.UBTC_DECIMALS, hyperevm.USDC_DECIMALS
+    ).keys()
+    step_keys = ran_on.keys() - read_keys - set(MARGIN_KEYS)
+    assert {"spot_target_ubtc", "perp_direction", "refresh_tx_hash"} <= step_keys
+    for key in read_keys:
+        assert ended[key] == ran_on[key], key
+    assert {key: ended[key] for key in step_keys} == dict.fromkeys(step_keys)
+
+
+def test_both_kinds_of_tick_log_the_same_keys() -> None:
+    """One event, one schema: a filter or a dashboard on `tick` works on
+    either kind."""
+    assert list(fields(move_tick(SENT_TO_CORE))) == list(
+        fields(tick_report(perp_report()))
+    )
 
 
 def test_a_spot_no_trade_carries_no_step() -> None:

@@ -169,7 +169,10 @@ setting.
 - Chain facts (tokens, decimals, router, fee tiers) come from `hyperevm.py`,
   never from the environment.
 - Fixed in code, not settings: `PERP_COIN` ("BTC"), `SPOT_MIN_TRADE_USD`
-  ($5), `PERP_MIN_TRADE_USD` ($10).
+  ($5), `PERP_MIN_TRADE_USD` ($10). The margin step's moves use the
+  larger of the two floors as well, so a larger floor also leaves a larger
+  margin shortfall unmoved: at most 2 x that floor + the spot floor ($25
+  with these values; the comment above the floors in `config.py`).
 - `PLASMA_VAULT_ADDRESS` is also `PerpLegConfig.address`: the vault is
   its own Hyper Core account.
 - Check across settings (`AppConfig.__post_init__`): `MAX_STEP_USD` below
@@ -218,19 +221,24 @@ changing the strategy. What a tick does, step by step, is in
     refuse again after every restart;
   - `transfer_to_core(usdc)` and `transfer_to_perp(usd)`: the margin
     step's moves, EVM USDC to Core spot and Core spot to perp margin
-    (`CoreVenueVault` below). The tick does not call them. **Planned:**
-    the margin step, before the spot step.
-- `AlphaBot.tick` returns a `TickReport`, or a `SkippedTick` when it
-  stopped at a pending action. A `TickReport` holds what steps 2-5 read
-  and computed in `TickReport.reads` (a `TickReads`), and what each leg
-  did. The tick event's `spot_ubtc` and `perp_short_btc` are those reads,
-  from the top of the tick; the legs read again before they step, and the
-  perp leg's target, direction and step come from its own read, so on a
-  venue that moved in between, `perp_short_btc` and the step do not add
-  up. `do_fusion` logs a `TickReport` as one `tick` event, its fields from
-  `tick_fields`, and a `SkippedTick` as `tick skipped: Core action
-  pending`, from `skipped_tick_fields` (pure functions: tests check them
-  without a chain).
+    (`CoreVenueVault` below), called by the tick's step 6 through
+    `AlphaBot._move_margin`.
+- `AlphaBot.tick` returns a `TickReport`, a `MarginMoveTick` when its
+  margin step sent a move or cannot tell whether it did, or a
+  `SkippedTick` when it stopped at a pending action. A `TickReport` holds
+  what steps 2-5 read and computed in `TickReport.reads` (a `TickReads`),
+  the margin step's outcome (`margin`, a `MarginStepReport`: no move, or
+  a refused one), and what each leg did; a `MarginMoveTick` holds the
+  reads and the move. The tick event's `spot_ubtc` and `perp_short_btc`
+  are `reads.held_ubtc` and `reads.short_btc`, from the top of the tick;
+  the legs read again before they step, and the perp leg's target,
+  direction and step come from its own read, so on a venue that moved in
+  between, `perp_short_btc` and the step do not add up. `do_fusion` logs
+  a `TickReport` or a `MarginMoveTick` as one `tick` event, its fields
+  from `tick_fields` (the same keys for both: a `MarginMoveTick`'s leg
+  and refresh fields are `None`), and a `SkippedTick` as `tick skipped:
+  Core action pending`, from `skipped_tick_fields` (pure functions: tests
+  check them without a chain).
 - `vault-admin status` shares the tick's wiring: `spot_leg_from_config`
   builds the spot leg for both, and `core_venue_from_config` the one venue
   that is both the perp leg's and the Core account. `read_status` makes
@@ -271,9 +279,6 @@ changing the strategy. What a tick does, step by step, is in
   closes, and differs from the NAV (market 55 counts the total) by the
   hold. The bot places no Core spot orders, so the hold is 0.
   `tick_reads` calls it, for the tick and for `vault-admin status` alike.
-  Only `S` is acted on: no step moves USDC to the margin yet, so until
-  one does, the spot leg spends idle USDC down to zero and the margin
-  stays where the deployment left it.
 - Margin step: `margin_step`, a pure function returning one `MarginStep`
   towards `M`: `to_core` (vault USDC to Core spot), `to_perp` (Core spot
   to the perp margin) or `none`. With `margin_shortfall = M - margin`, it
@@ -288,8 +293,12 @@ changing the strategy. What a tick does, step by step, is in
   floor stays: up to two floors, whatever idle holds; up to two floors plus
   the spot leg's floor when idle is short too. It clears on a deposit or a
   price move. Amounts are floored to 6 decimals, the resolution of both
-  transfers. Not called by the tick yet.
-  **Planned:** the tick runs it before the spot step.
+  transfers. The tick runs it as step 6, before the spot leg, with
+  `AppConfig.min_trade_usd` as the floor, and sends the move through
+  `AlphaBot._move_margin`. A sent or uncertain move ends the tick (a
+  `MarginMoveTick`): it makes a Core action pending, so the legs would
+  only fail. A refused move (`CoreVenueError`) is reported in
+  `MarginStepReport.error`, as a failed refresh is, and the tick goes on.
 - The spot leg may not outrun the hedge: an increase waits while the spot
   is ahead by more than `AppConfig.max_hedge_lag_usd`. That is the perp
   leg's `min_trade_usd`: a smaller delta is one the perp leg will not
@@ -302,8 +311,9 @@ changing the strategy. What a tick does, step by step, is in
   `CoreVenue`, and the bot's Core account is a `StubCoreAccount`
   (`tests/core_stubs.py`).
 - Nothing is caught in `do_fusion`: a tick that raises stops the process.
-  The perp leg's order errors and a failed refresh do not raise; they
-  appear in the `tick` event (`perp_error`, `refresh_error`).
+  A failed margin move, the perp leg's order errors and a failed refresh
+  do not raise; they appear in the `tick` event (`margin_error`,
+  `perp_error`, `refresh_error`).
 - `check_signer_gas`: the alpha bot signer's HYPE, once at startup.
 
 ## The spot leg
