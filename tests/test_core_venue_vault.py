@@ -53,7 +53,12 @@ from web3.exceptions import TimeExhausted
 from web3.types import RPCEndpoint, TxReceipt
 
 from delta_neutral_alpha import core_venue_vault, hl_info, hyperevm
-from delta_neutral_alpha.alpha_bot import AlphaBot, TickReport, tick_fields
+from delta_neutral_alpha.alpha_bot import (
+    MARGIN_LEVERAGE,
+    AlphaBot,
+    TickReport,
+    tick_fields,
+)
 from delta_neutral_alpha.config import load_config
 from delta_neutral_alpha.core_scales import usd_from_raw
 from delta_neutral_alpha.core_venue import (
@@ -75,6 +80,7 @@ from delta_neutral_alpha.vault_admin import mined_nonce
 from tests import core_precompiles, price_feed
 from tests.anvil import AnvilForkContainer
 from tests.conftest import (
+    DEPOSIT_USDC,
     SANDBOX_GUARDS,
     SANDBOX_MAX_STEP_USD,
     Sandbox,
@@ -1300,6 +1306,11 @@ def _order_int(value: Decimal) -> int:
 
 # A short larger than one step buys: the hedge ahead of the spot leg.
 SHORT_AHEAD_BTC = Decimal("0.001")
+# A perp account value at the margin target `M` or above, which leaves the
+# margin step nothing to move. A value at or above
+# (idle + UBTC + Core spot USDC) / MARGIN_LEVERAGE is at or above `M`; the
+# vault holds no UBTC before the tick, and the test asserts the rest.
+TICK_PERP_ACCOUNT_VALUE_USDC = 25_000 * 10**hyperevm.USDC_DECIMALS
 
 
 @pytest.mark.parametrize(
@@ -1339,6 +1350,20 @@ def test_the_tick_hedges_the_sandbox_vault(
     core_precompiles.install_position(
         trading_stubs, replace(SHORT, szi=szi, entry_ntl=entry_ntl)
     )
+    install_core_account(
+        trading_stubs, perp_account_value_usdc=TICK_PERP_ACCOUNT_VALUE_USDC
+    )
+    # The NAV-jump breaker skips a stored value of 0, so the jump to the
+    # stubbed account passes; a changed fixture order fails here, not as a
+    # revert.
+    stored = funded_sandbox.vault.total_assets_in_market(HYPERCORE_MARKET)
+    assert stored.call(alpha_ctx) == 0, (
+        "premise: market 55 stores 0 (the deposit ran before Core knew the account)"
+    )
+    assert (
+        TICK_PERP_ACCOUNT_VALUE_USDC * MARGIN_LEVERAGE
+        >= int(DEPOSIT_USDC) + CORE_SPOT_USDC
+    ), "premise: the perp account value is at the margin target or above"
     config = load_config(
         env(
             PLASMA_VAULT_ADDRESS=funded_sandbox.instance.plasma_vault,

@@ -12,6 +12,7 @@ since constructing a `SpotLeg` needs four SDK objects and a faked vault is
 exactly the plausible-but-wrong test this repo avoids.
 """
 
+import math
 from dataclasses import replace
 from decimal import Decimal
 from fractions import Fraction
@@ -701,9 +702,19 @@ def test_the_next_tick_retries_a_failed_refresh() -> None:
 
 # --- the spot leg may not outrun the hedge ----------------------------------
 
-# The margin these tests hold, explicit since it counts in `D`: small, so the
-# spot target stays above the held spot as each test's premise needs.
-GUARD_MARGIN = Decimal(10)
+
+def margin_at_target(idle_usd: int, held_ubtc: int) -> Decimal:
+    """A margin at the margin rule's target `M` (`alpha_bot`'s module
+    docstring), so that the margin step moves nothing in these tests about
+    the legs.
+
+    For `idle_usd` and `held_ubtc` with no Core spot USDC, it is
+    (idle + UBTC) / MARGIN_LEVERAGE, so that margin = (idle + UBTC + margin)
+    / (MARGIN_LEVERAGE + 1). Rounded up to the cent, so the margin is never
+    below `M`."""
+    held_usd = Fraction(held_ubtc, _UBTC) * PRICE
+    margin = (idle_usd + held_usd) / MARGIN_LEVERAGE
+    return Decimal(math.ceil(margin * 100)) / 100
 
 
 def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
@@ -715,8 +726,8 @@ def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
     log nobody is reading. Here the vault already holds 0.0005 BTC ($50) with
     a flat hedge, which is two full $25 steps of exposure."""
     held = ubtc_worth(50)
-    # Flat: no short at all. $100 idle + $50 held + $10 margin: S = $133.33.
-    venue = StubVenue(account_value=GUARD_MARGIN)
+    # Flat: no short at all. $100 idle + $50 held: margin $30, D $180, S $150.
+    venue = StubVenue(account_value=margin_at_target(100, held))
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = ran(bot(spot, venue))
 
@@ -730,7 +741,7 @@ def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
 
 def test_a_held_back_tick_still_lets_the_hedge_catch_up() -> None:
     held = ubtc_worth(50)
-    venue = StubVenue(account_value=GUARD_MARGIN)
+    venue = StubVenue(account_value=margin_at_target(100, held))
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = ran(bot(spot, venue))
     # Holding the spot back is pointless if the perp does not then close it.
@@ -757,7 +768,9 @@ def test_a_hedge_lagging_within_tolerance_does_not_hold_the_spot_back() -> None:
     # that floor is the resting state rather than a failure.
     held = ubtc_worth(50)
     short = Decimal("0.00045")  # $45 hedged against $50 held: $5 lag
-    venue = StubVenue(position=short_position(str(short)), account_value=GUARD_MARGIN)
+    venue = StubVenue(
+        position=short_position(str(short)), account_value=margin_at_target(100, held)
+    )
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = ran(bot(spot, venue))
     assert report.is_spot_held_back is False
@@ -1052,7 +1065,7 @@ def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
     # sail through.
     held = ubtc_worth(4950)
     # Flat hedge, so the whole $4,950 is unhedged.
-    venue = StubVenue(account_value=GUARD_MARGIN)
+    venue = StubVenue(account_value=margin_at_target(100_000, held))
     spot = StubSpotLeg(idle_usdc=100_000 * _USDC, position=held)
     report = ran(bot(spot, venue, app=app))
 
@@ -1083,8 +1096,10 @@ def test_an_over_hedged_position_does_not_hold_the_spot_leg_back() -> None:
     increase would block the one trade that fixes it. Comparing magnitudes
     rather than the signed difference gets this backwards."""
     held = ubtc_worth(20)  # $20 of spot
-    # $50 short; $100 idle + $20 held + $10 margin: S = $108.33.
-    venue = StubVenue(position=short_position("0.0005"), account_value=GUARD_MARGIN)
+    # $50 short; $100 idle + $20 held: margin $24, D $144, S $120.
+    venue = StubVenue(
+        position=short_position("0.0005"), account_value=margin_at_target(100, held)
+    )
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = ran(bot(spot, venue))
 

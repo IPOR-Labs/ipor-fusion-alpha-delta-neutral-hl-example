@@ -316,9 +316,15 @@ def install_core_spot(
     )
 
 
-def install_core_account(anvil: AnvilForkContainer) -> None:
-    """Stub a Core account worth CORE_ACCOUNT_USDC, both parts nonzero and
-    distinct: the fork's empty precompiles would revert, not read 0."""
+def install_core_account(
+    anvil: AnvilForkContainer,
+    *,
+    perp_account_value_usdc: int = CORE_PERP_ACCOUNT_VALUE_USDC,
+) -> None:
+    """Stub a Core account with CORE_SPOT_USDC on spot and
+    `perp_account_value_usdc` (EVM units) on perp, CORE_ACCOUNT_USDC in all
+    by default. The defaults are nonzero and distinct: the fork's empty
+    precompiles revert instead of reading 0."""
     core_precompiles.install_core_user_exists(anvil, True)
     install_core_spot(anvil)
     core_precompiles.install_token_info(anvil, USDC_TOKEN_INFO)
@@ -326,7 +332,7 @@ def install_core_account(anvil: AnvilForkContainer) -> None:
     core_precompiles.install_account_margin_summary(
         anvil,
         HyperCoreAccountMarginSummary(
-            account_value=CORE_PERP_ACCOUNT_VALUE_USDC,
+            account_value=perp_account_value_usdc,
             margin_used=0,
             ntl_pos=0,
             raw_usd=0,
