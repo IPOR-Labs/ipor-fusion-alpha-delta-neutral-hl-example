@@ -41,7 +41,13 @@ from web3.exceptions import TimeExhausted
 from web3.types import RPCEndpoint, Timestamp
 
 from delta_neutral_alpha import config, hyperevm, vault_admin
-from delta_neutral_alpha.alpha_bot import SkippedTick, skipped_tick_fields
+from delta_neutral_alpha.alpha_bot import (
+    SkippedTick,
+    read_fields,
+    skipped_tick_fields,
+    tick_fields,
+    tick_reads,
+)
 from delta_neutral_alpha.config import (
     ConfigError,
     node_identity,
@@ -932,19 +938,26 @@ def status(
         total=Decimal("1.50000000"), hold=Decimal("0.25000000")
     ),
 ) -> Status:
+    # One copy for both: the reads and `Status` must agree on them.
+    decimals = {
+        "usdc_decimals": hyperevm.USDC_DECIMALS,
+        "ubtc_decimals": hyperevm.UBTC_DECIMALS,
+    }
     return Status(
         pending=pending,
-        idle_usdc=Amount(idle),
-        held_ubtc=Amount(held),
-        usdc_per_ubtc=Fraction("84221.87"),
-        short_btc=Decimal(short),
-        margin_usd=margin,
-        core_usdc=core_usdc,
+        reads=tick_reads(
+            idle_usdc=Amount(idle),
+            held_ubtc=Amount(held),
+            usdc_per_ubtc=Fraction("84221.87"),
+            margin_usd=margin,
+            core_usdc=core_usdc,
+            short_btc=Decimal(short),
+            **decimals,
+        ),
         funding=funding,
         totals=totals,
         withdrawal=withdrawal,
-        usdc_decimals=hyperevm.USDC_DECIMALS,
-        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+        **decimals,
     )
 
 
@@ -1107,25 +1120,28 @@ FIELD_LABELS: dict[str, str | None] = {
     "pending_until": "core action",
     "timeout_at": "core action",
     "core_l1_block": "core action",
-    # The parts of total assets are shown inside its line.
+    # The tick event's read fields (`read_fields`), in its order.
+    # A part of total assets, shown inside its line.
     "idle_usdc": "total assets",
-    "total_assets_usdc": "total assets",
-    "spot_market_usdc": "total assets",
-    "cache_drift_usd": "cache drift",
-    "total_supply_shares": "supply",
-    "share_price_usdc": "share price",
-    "spot_ubtc": "held",
-    "spot_usd": "held",
-    "perp_short_btc": "short",
-    "perp_short_usd": "short",
-    "spot_ahead_usd": "delta",
-    "spot_target_ubtc": "target",
     "margin_usd": "margin",
     "core_usdc": "core spot",
     "core_usdc_free": "core spot free",
     "deployable_usd": "deployable",
     "margin_target_usd": "margin target",
     "btc_usd": "BTC",
+    "spot_ahead_usd": "delta",
+    "spot_ubtc": "held",
+    "perp_short_btc": "short",
+    # Status only.
+    "spot_usd": "held",
+    "perp_short_usd": "short",
+    "spot_target_ubtc": "target",
+    # Total assets and its other part, shown in one line.
+    "total_assets_usdc": "total assets",
+    "spot_market_usdc": "total assets",
+    "cache_drift_usd": "cache drift",
+    "total_supply_shares": "supply",
+    "share_price_usdc": "share price",
     "funding_usdc": "funding",
     "funding_payments": "funding",
     "funding_since": "funding",
@@ -1172,7 +1188,8 @@ def test_the_text_and_the_json_carry_the_same_fields(warsaw: None):
         pending=PENDING_TRANSFER,
     )
     fields = status_fields(read)
-    assert set(fields) == set(FIELD_LABELS)
+    # In order, as SETUP.md lists them: a change here changes that list too.
+    assert list(fields) == list(FIELD_LABELS)
     assert [k for k, v in fields.items() if v is None] == ["withdraw_quote_refused"]
     del fields["withdraw_quote_refused"]
     pairs = status_lines(format_status(read))
@@ -1703,7 +1720,7 @@ def test_status_shows_an_isolated_short_the_tick_refuses():
     # Status sends nothing, so it reports the short the tick will not trade.
     venue = StubVenue(position=short_position("0.0002", is_cross=False))
     read = read_stub_status(StubSpotLeg(idle_usdc=100 * _USDC), venue)
-    assert read.short_btc == Decimal("0.0002")
+    assert read.reads.short_btc == Decimal("0.0002")
 
 
 def test_status_reads_what_the_tick_reads():
@@ -1723,14 +1740,20 @@ def test_status_reads_what_the_tick_reads():
     report = ran(bot(spot, venue, tick_core))
     spot, venue, status_core = *legs(), core()
     read = read_stub_status(spot, venue, status_core)
-    assert read.spot_ahead_usd == report.reads.spot_ahead_usd == Fraction(30)
-    assert read.targets == report.reads.targets
-    assert read.margin_usd == report.reads.margin_usd
-    assert read.core_usdc == report.reads.core_usdc == core_usdc
-    assert read.held_ubtc == report.reads.held_ubtc == held
-    assert read.short_btc == report.reads.short_btc == Decimal("0.0002")
+    assert read.reads == report.reads
+    assert read.reads.spot_ahead_usd == Fraction(30)
+    assert read.reads.core_usdc == core_usdc
+    assert read.reads.held_ubtc == held
+    assert read.reads.short_btc == Decimal("0.0002")
+    # And the JSON shows them as the tick event logs them.
+    decimals = {
+        "spot_decimals": hyperevm.UBTC_DECIMALS,
+        "usdc_decimals": hyperevm.USDC_DECIMALS,
+    }
+    shown, logged = status_fields(read), tick_fields(report, **decimals)
+    for key, value in read_fields(report.reads, **decimals).items():
+        assert shown[key] == logged[key] == value, key
     assert status_core.read_methods == tick_core.read_methods
-    assert read.short_btc == Decimal("0.0002")
     assert "step_towards" not in spot.calls
     assert venue.orders == []
 
@@ -1743,8 +1766,8 @@ def test_status_reads_the_pending_action_the_tick_stops_at():
     venue = StubVenue(account_value=Decimal(0), position=short_position("0.0002"))
     read = read_stub_status(venue=venue, core=StubCoreAccount(PENDING_TRANSFER))
     assert skipped == SkippedTick(pending=read.pending)
-    assert read.margin_usd == 0
-    assert read.short_btc == Decimal("0.0002")
+    assert read.reads.margin_usd == 0
+    assert read.reads.short_btc == Decimal("0.0002")
     assert venue.orders == []
 
 

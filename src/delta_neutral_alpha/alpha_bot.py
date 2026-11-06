@@ -261,6 +261,45 @@ def capital_targets(
     )
 
 
+def tick_reads(
+    *,
+    idle_usdc: Amount,
+    held_ubtc: Amount,
+    usdc_per_ubtc: Fraction,
+    margin_usd: Decimal,
+    core_usdc: CoreSpotUsdc,
+    short_btc: Decimal,
+    usdc_decimals: int,
+    ubtc_decimals: int,
+) -> TickReads:
+    """Steps 2-4's reads with what step 5 computes from them: the targets by
+    the margin rule and the unhedged delta. The one place the alpha bot and
+    `vault-admin status` turn reads into `TickReads`."""
+    targets = capital_targets(
+        idle_usdc,
+        held_ubtc,
+        usdc_per_ubtc,
+        core_free_usd=core_usdc.free,
+        margin_usd=margin_usd,
+        margin_leverage=MARGIN_LEVERAGE,
+        usdc_decimals=usdc_decimals,
+        ubtc_decimals=ubtc_decimals,
+    )
+    spot_ahead_usd = (
+        Fraction(int(held_ubtc), 10**ubtc_decimals) - Fraction(short_btc)
+    ) * usdc_per_ubtc
+    return TickReads(
+        idle_usdc=idle_usdc,
+        held_ubtc=held_ubtc,
+        usdc_per_ubtc=usdc_per_ubtc,
+        margin_usd=margin_usd,
+        core_usdc=core_usdc,
+        short_btc=short_btc,
+        targets=targets,
+        spot_ahead_usd=spot_ahead_usd,
+    )
+
+
 # Where the margin step moves USDC: "to_core" from the vault on HyperEVM to
 # its Core spot balance, "to_perp" from Core spot to the perp margin; "none"
 # is no move.
@@ -399,7 +438,7 @@ def tick_fields(
 ) -> dict[str, object]:
     """The fields of the one event a tick logs: what an operator reads."""
     return {
-        **_read_fields(report.reads, spot_decimals, usdc_decimals),
+        **read_fields(report.reads, spot_decimals, usdc_decimals),
         # True when the hedge lags too far for the spot leg to grow this tick.
         # Once is normal, the hedge catches up on the next tick; true tick
         # after tick means the perp venue is not filling.
@@ -410,14 +449,16 @@ def tick_fields(
     }
 
 
-def _read_fields(
+def read_fields(
     reads: TickReads, spot_decimals: int, usdc_decimals: int
 ) -> dict[str, object]:
+    """The tick event's fields from the top-of-tick reads; `vault-admin
+    status` uses them too."""
     return {
         "idle_usdc": units_to_str(int(reads.idle_usdc), usdc_decimals),
         "margin_usd": usd_to_str(reads.margin_usd),
-        **core_usdc_fields(reads.core_usdc),
-        **target_fields(reads.targets),
+        **_core_usdc_fields(reads.core_usdc),
+        **_target_fields(reads.targets),
         "btc_usd": usd_to_str(reads.usdc_per_ubtc),
         # The unhedged delta is the strategy's whole point, so it is always
         # there. Positive is spot ahead (net long), negative hedge ahead (net
@@ -429,10 +470,9 @@ def _read_fields(
     }
 
 
-def core_usdc_fields(core_usdc: CoreSpotUsdc) -> dict[str, object]:
-    """The vault's Core spot USDC under the tick event's names; `vault-admin
-    status` uses them too. Exact, as `idle_usdc`: to Core's wei precision
-    (`weiDecimals`; USDC: 8)."""
+def _core_usdc_fields(core_usdc: CoreSpotUsdc) -> dict[str, object]:
+    """The vault's Core spot USDC under the tick event's names. Exact, as
+    `idle_usdc`: to Core's wei precision (`weiDecimals`; USDC: 8)."""
     return {
         "core_usdc": decimal_to_str(core_usdc.total),
         # What a move to perp margin can take: `core_usdc` minus Core's hold.
@@ -440,11 +480,11 @@ def core_usdc_fields(core_usdc: CoreSpotUsdc) -> dict[str, object]:
     }
 
 
-def target_fields(targets: CapitalTargets) -> dict[str, object]:
-    """The margin rule's `D` and `M`, under the tick event's names;
-    `vault-admin status` uses them too. `S` is logged apart, as
-    `spot_target_ubtc`: in the tick from the spot leg's step report (the
-    target after the hold-back), in `status_fields` from `Status.targets`."""
+def _target_fields(targets: CapitalTargets) -> dict[str, object]:
+    """The margin rule's `D` and `M`, under the tick event's names. `S` is
+    logged apart, as `spot_target_ubtc`: in the tick from the spot leg's
+    step report (the target after the hold-back), in `status_fields` from
+    the reads' `targets`."""
     return {
         "deployable_usd": usd_to_str(targets.deployable_usd),
         "margin_target_usd": usd_to_str(targets.margin_target_usd),
@@ -659,36 +699,22 @@ class AlphaBot:
         usdc_per_ubtc = self._spot.usdc_per_ubtc()
 
         # Step 5. Compute the targets by the margin rule, from step 2's and
-        # step 4's reads. Only the spot target is acted on: nothing tops the
-        # margin up, so the short grows against the margin the deployment
-        # left, at any leverage. Not safe with real money until a margin
-        # step runs before the spot step.
-        targets = capital_targets(
-            idle_usdc,
-            held_ubtc,
-            usdc_per_ubtc,
-            core_free_usd=core_usdc.free,
-            margin_usd=margin_usd,
-            margin_leverage=MARGIN_LEVERAGE,
-            usdc_decimals=self._config.spot.usdc_decimals,
-            ubtc_decimals=self._config.spot.ubtc_decimals,
-        )
-        # The unhedged delta, from step 3's and step 4's reads.
-        spot_ahead_usd = (
-            Fraction(int(held_ubtc), 10**self._config.spot.ubtc_decimals)
-            - Fraction(short_btc)
-        ) * usdc_per_ubtc
-        reads = TickReads(
+        # step 4's reads, and the unhedged delta, from step 3's and step 4's.
+        # Only the spot target is acted on: nothing tops the margin up, so
+        # the short grows against the margin the deployment left, at any
+        # leverage. Not safe with real money until a margin step runs before
+        # the spot step.
+        reads = tick_reads(
             idle_usdc=idle_usdc,
             held_ubtc=held_ubtc,
             usdc_per_ubtc=usdc_per_ubtc,
             margin_usd=margin_usd,
             core_usdc=core_usdc,
             short_btc=short_btc,
-            targets=targets,
-            spot_ahead_usd=spot_ahead_usd,
+            usdc_decimals=self._config.spot.usdc_decimals,
+            ubtc_decimals=self._config.spot.ubtc_decimals,
         )
-        target = targets.spot_target_ubtc
+        target = reads.targets.spot_target_ubtc
 
         # Step 6. Hold that target back if the hedge is too far behind.
         #
@@ -712,7 +738,7 @@ class AlphaBot:
         # skipped, which keeps the leg convergent: it is asked for a real
         # target and truthfully reports nothing to do.
         spot_target = target
-        is_spot_held_back = spot_ahead_usd > Fraction(
+        is_spot_held_back = reads.spot_ahead_usd > Fraction(
             self._config.max_hedge_lag_usd
         ) and int(target) > int(held_ubtc)
         if is_spot_held_back:

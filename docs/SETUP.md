@@ -245,13 +245,13 @@ and the rest at any time.
       where the tick has the value ([Logs](#logs)): `core_action_pending`,
       then the skipped tick's `action_class`, `action_nonce`,
       `pending_until`, `timeout_at` and `core_l1_block` (all `null` when
-      nothing is pending), then `idle_usdc`,
-      `total_assets_usdc`, `spot_market_usdc` (the spot market's cached
-      balance), `cache_drift_usd`, `total_supply_shares`,
-      `share_price_usdc`, `spot_ubtc`, `spot_usd`, `perp_short_btc`,
-      `perp_short_usd`, `spot_ahead_usd`, `spot_target_ubtc`, `margin_usd`,
-      `core_usdc`, `core_usdc_free`, `deployable_usd`, `margin_target_usd`,
-      `btc_usd`, then `funding_usdc` (the exact signed sum),
+      nothing is pending), then the `tick` event's read fields:
+      `idle_usdc`, `margin_usd`, `core_usdc`, `core_usdc_free`,
+      `deployable_usd`, `margin_target_usd`, `btc_usd`, `spot_ahead_usd`,
+      `spot_ubtc`, `perp_short_btc`; then `spot_usd`, `perp_short_usd`,
+      `spot_target_ubtc`, `total_assets_usdc`, `spot_market_usdc` (the spot
+      market's cached balance), `cache_drift_usd`, `total_supply_shares`,
+      `share_price_usdc`, then `funding_usdc` (the exact signed sum),
       `funding_payments` and `funding_since` (RFC 3339 UTC, `null` without
       payments), then `withdraw_manager_configured`,
       `withdraw_request_shares`, `withdraw_request_usdc` (`null` too when

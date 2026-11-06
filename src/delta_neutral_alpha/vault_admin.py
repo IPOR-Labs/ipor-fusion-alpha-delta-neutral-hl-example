@@ -69,18 +69,16 @@ from web3.types import RPCEndpoint, Timestamp
 
 from delta_neutral_alpha import hl_info, hyperevm
 from delta_neutral_alpha.alpha_bot import (
-    MARGIN_LEVERAGE,
-    CapitalTargets,
     CoreAccountReads,
     SpotLegProtocol,
+    TickReads,
     action_class_name,
-    capital_targets,
-    core_usdc_fields,
     core_venue_from_config,
     format_btc,
     pending_fields,
+    read_fields,
     spot_leg_from_config,
-    target_fields,
+    tick_reads,
 )
 from delta_neutral_alpha.config import (
     ConfigError,
@@ -90,7 +88,7 @@ from delta_neutral_alpha.config import (
     refuse_unless_mainnet,
 )
 from delta_neutral_alpha.core_venue import FundingEntry, is_funded
-from delta_neutral_alpha.core_venue_vault import CorePendingState, CoreSpotUsdc
+from delta_neutral_alpha.core_venue_vault import CorePendingState
 from delta_neutral_alpha.logging_config import (
     decimal_to_str,
     units_to_str,
@@ -1153,12 +1151,8 @@ class Status:
 
     # the vault's last Core action; the tick stops while it is pending
     pending: CorePendingState
-    idle_usdc: Amount
-    held_ubtc: Amount
-    usdc_per_ubtc: Fraction
-    short_btc: Decimal
-    margin_usd: Decimal
-    core_usdc: CoreSpotUsdc
+    # the tick's reads, built as the tick builds them (`tick_reads`)
+    reads: TickReads
     # the hedge's funding payments on its coin, in time order
     funding: tuple[FundingEntry, ...]
     totals: VaultTotals
@@ -1169,23 +1163,18 @@ class Status:
 
     @property
     def held_btc(self) -> Fraction:
-        return Fraction(int(self.held_ubtc), 10**self.ubtc_decimals)
+        return Fraction(int(self.reads.held_ubtc), 10**self.ubtc_decimals)
 
     def usdc_to_usd(self, usdc_units: int) -> Fraction:
         return Fraction(usdc_units, 10**self.usdc_decimals)
 
     @property
     def spot_usd(self) -> Fraction:
-        return self.held_btc * self.usdc_per_ubtc
+        return self.held_btc * self.reads.usdc_per_ubtc
 
     @property
     def short_usd(self) -> Fraction:
-        return Fraction(self.short_btc) * self.usdc_per_ubtc
-
-    @property
-    def spot_ahead_usd(self) -> Fraction:
-        """Signed as in `AlphaBot.tick`: positive is net long."""
-        return (self.held_btc - Fraction(self.short_btc)) * self.usdc_per_ubtc
+        return Fraction(self.reads.short_btc) * self.reads.usdc_per_ubtc
 
     @property
     def cache_drift_usd(self) -> Fraction:
@@ -1193,22 +1182,8 @@ class Status:
         positive when `totalAssets` overstates it."""
         return cache_drift_usd(
             self.totals.spot_market,
-            self.held_ubtc,
-            self.usdc_per_ubtc,
-            usdc_decimals=self.usdc_decimals,
-            ubtc_decimals=self.ubtc_decimals,
-        )
-
-    @property
-    def targets(self) -> CapitalTargets:
-        """As `AlphaBot.tick` step 5 computes them from the same reads."""
-        return capital_targets(
-            self.idle_usdc,
-            self.held_ubtc,
-            self.usdc_per_ubtc,
-            core_free_usd=self.core_usdc.free,
-            margin_usd=self.margin_usd,
-            margin_leverage=MARGIN_LEVERAGE,
+            self.reads.held_ubtc,
+            self.reads.usdc_per_ubtc,
             usdc_decimals=self.usdc_decimals,
             ubtc_decimals=self.ubtc_decimals,
         )
@@ -1250,12 +1225,16 @@ def read_status(
     )
     return Status(
         pending=pending,
-        idle_usdc=idle_usdc,
-        held_ubtc=held_ubtc,
-        usdc_per_ubtc=usdc_per_ubtc,
-        short_btc=short_btc,
-        margin_usd=margin_usd,
-        core_usdc=core_usdc,
+        reads=tick_reads(
+            idle_usdc=idle_usdc,
+            held_ubtc=held_ubtc,
+            usdc_per_ubtc=usdc_per_ubtc,
+            margin_usd=margin_usd,
+            core_usdc=core_usdc,
+            short_btc=short_btc,
+            usdc_decimals=usdc_decimals,
+            ubtc_decimals=ubtc_decimals,
+        ),
         funding=funding,
         totals=vault_totals,
         withdrawal=withdrawal_status,
@@ -1413,7 +1392,7 @@ def format_total_assets(status: Status) -> str:
     cent. Each part is rounded on its own, so the parts can miss the total by
     a cent."""
     totals = status.totals
-    parts = [("idle", int(status.idle_usdc)), ("spot", totals.spot_market)]
+    parts = [("idle", int(status.reads.idle_usdc)), ("spot", totals.spot_market)]
     other = status.usdc_to_usd(totals.total_assets - sum(units for _, units in parts))
     terms = [f"{name} {format_usd(status.usdc_to_usd(units))}" for name, units in parts]
     if other:
@@ -1422,30 +1401,32 @@ def format_total_assets(status: Status) -> str:
 
 
 def format_spot(status: Status) -> str:
-    held = units_to_str(int(status.held_ubtc), status.ubtc_decimals)
-    target = units_to_str(int(status.targets.spot_target_ubtc), status.ubtc_decimals)
+    reads = status.reads
+    held = units_to_str(int(reads.held_ubtc), status.ubtc_decimals)
+    target = units_to_str(int(reads.targets.spot_target_ubtc), status.ubtc_decimals)
     return format_section(
         "spot",
         [
             format_field("held", f"{held} UBTC ({format_usd(status.spot_usd)})"),
             format_field("target", f"{target} UBTC"),
-            format_field("BTC", format_usd(status.usdc_per_ubtc)),
+            format_field("BTC", format_usd(reads.usdc_per_ubtc)),
         ],
     )
 
 
 def format_hedge(status: Status) -> str:
-    short = f"{format_btc(status.short_btc)} BTC ({format_usd(status.short_usd)})"
-    targets = status.targets
+    reads = status.reads
+    short = f"{format_btc(reads.short_btc)} BTC ({format_usd(status.short_usd)})"
+    targets = reads.targets
     return format_section(
         "hedge",
         [
             format_field("short", short),
-            format_field("delta", format_delta(status.spot_ahead_usd)),
-            format_field("margin", format_usd(status.margin_usd)),
+            format_field("delta", format_delta(reads.spot_ahead_usd)),
+            format_field("margin", format_usd(reads.margin_usd)),
             format_field("margin target", format_usd(targets.margin_target_usd)),
-            format_field("core spot", format_usd(status.core_usdc.total)),
-            format_field("core spot free", format_usd(status.core_usdc.free)),
+            format_field("core spot", format_usd(reads.core_usdc.total)),
+            format_field("core spot free", format_usd(reads.core_usdc.free)),
             format_field("deployable", format_usd(targets.deployable_usd)),
             format_field("funding", format_funding(status.funding)),
         ],
@@ -1544,7 +1525,7 @@ def unfunded_warning(status: Status) -> str | None:
     """A warning for an unfunded Core account, which the tick refuses: never
     funded, or the configured vault is not the one holding the margin. None
     while a Core action is pending: it may be the transfer that funds it."""
-    if is_funded(status.margin_usd) or status.pending.is_action_pending:
+    if is_funded(status.reads.margin_usd) or status.pending.is_action_pending:
         return None
     return (
         "the vault's Core account has no funded margin and no Core action is"
@@ -1618,8 +1599,9 @@ def _latest_block_field(ctx: Web3Context, field: Literal["number", "timestamp"])
 
 def status_fields(status: Status) -> dict[str, object]:
     """`status` as one flat JSON object, under the tick log's field names where
-    the tick has the value. Every key is always there: null when there is
-    nothing to report, and a sum of no funding payments is `"0"`."""
+    the tick has the value: the read fields are the tick event's own
+    (`read_fields`). Every key is always there: null when there is nothing to
+    report, and a sum of no funding payments is `"0"`."""
     funding, totals = status.funding, status.totals
     withdrawal = status.withdrawal
     requested = (
@@ -1633,26 +1615,22 @@ def status_fields(status: Status) -> dict[str, object]:
             key: value if is_pending else None
             for key, value in pending_fields(status.pending).items()
         },
-        "idle_usdc": units_to_str(int(status.idle_usdc), status.usdc_decimals),
+        **read_fields(
+            status.reads,
+            spot_decimals=status.ubtc_decimals,
+            usdc_decimals=status.usdc_decimals,
+        ),
+        "spot_usd": usd_to_str(status.spot_usd),
+        "perp_short_usd": usd_to_str(status.short_usd),
+        "spot_target_ubtc": units_to_str(
+            int(status.reads.targets.spot_target_ubtc), status.ubtc_decimals
+        ),
         "total_assets_usdc": units_to_str(totals.total_assets, status.usdc_decimals),
         "spot_market_usdc": units_to_str(totals.spot_market, status.usdc_decimals),
         # Positive is `totalAssets` overstating the spot leg.
         "cache_drift_usd": usd_to_str(status.cache_drift_usd),
         "total_supply_shares": units_to_str(totals.total_supply, totals.share_decimals),
         "share_price_usdc": units_to_str(totals.share_price, status.usdc_decimals),
-        "spot_ubtc": units_to_str(int(status.held_ubtc), status.ubtc_decimals),
-        "spot_usd": usd_to_str(status.spot_usd),
-        "perp_short_btc": format_btc(status.short_btc),
-        "perp_short_usd": usd_to_str(status.short_usd),
-        # Positive is spot ahead (net long), negative hedge ahead.
-        "spot_ahead_usd": usd_to_str(status.spot_ahead_usd),
-        "spot_target_ubtc": units_to_str(
-            int(status.targets.spot_target_ubtc), status.ubtc_decimals
-        ),
-        "margin_usd": usd_to_str(status.margin_usd),
-        **core_usdc_fields(status.core_usdc),
-        **target_fields(status.targets),
-        "btc_usd": usd_to_str(status.usdc_per_ubtc),
         # Exact: an hourly payment on a small hedge is a fraction of a cent.
         "funding_usdc": decimal_to_str(sum((e.usdc for e in funding), Decimal(0))),
         "funding_payments": len(funding),

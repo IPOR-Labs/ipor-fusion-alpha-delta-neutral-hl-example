@@ -238,7 +238,11 @@ changing the strategy. What a tick does, step by step, is in
   neither stops at a pending action nor refuses an unfunded account
   (`PerpLeg.account_value` in place of `require_funded`): it shows them.
   It takes the venue as `CoreAccountReads`, so pyright refuses a send
-  through `core` there. A change to what the tick reads belongs in both.
+  through `core` there. Both turn the reads into a `TickReads` through
+  `tick_reads` (targets and delta included), and `status --json` takes
+  the tick event's read fields from `read_fields`: a field that
+  `read_fields` emits reaches both. A new read itself is made in both, and
+  the text of `status` (`format_status`) shows it by hand.
 - `vault-admin` quotes deposits and exits at the price the capital-flow
   pre-hook's refresh sets (`read_fresh_quote`): `totalAssets` with each
   market of `REFRESHED_MARKETS` (55 and its dependencies) revalued by its
@@ -266,10 +270,10 @@ changing the strategy. What a tick does, step by step, is in
   cannot reach the margin, so `D` moves when such an order opens or
   closes, and differs from the NAV (market 55 counts the total) by the
   hold. The bot places no Core spot orders, so the hold is 0.
-  `vault-admin status` (`Status.targets`) calls it on the same reads. Only
-  `S` is acted on: no step moves USDC to the margin yet, so until one
-  does, the spot leg spends idle USDC down to zero and the margin stays
-  where the deployment left it.
+  `tick_reads` calls it, for the tick and for `vault-admin status` alike.
+  Only `S` is acted on: no step moves USDC to the margin yet, so until
+  one does, the spot leg spends idle USDC down to zero and the margin
+  stays where the deployment left it.
 - Margin step: `margin_step`, a pure function returning one `MarginStep`
   towards `M`: `to_core` (vault USDC to Core spot), `to_perp` (Core spot
   to the perp margin) or `none`. With `margin_shortfall = M - margin`, it
