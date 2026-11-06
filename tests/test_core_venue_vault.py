@@ -59,7 +59,7 @@ from delta_neutral_alpha.alpha_bot import (
     TickReport,
     tick_fields,
 )
-from delta_neutral_alpha.config import load_config
+from delta_neutral_alpha.config import PERP_MIN_TRADE_USD, load_config
 from delta_neutral_alpha.core_scales import usd_from_raw
 from delta_neutral_alpha.core_venue import (
     CoreVenue,
@@ -1313,6 +1313,60 @@ SHORT_AHEAD_BTC = Decimal("0.001")
 TICK_PERP_ACCOUNT_VALUE_USDC = 25_000 * 10**hyperevm.USDC_DECIMALS
 
 
+def _set_up_tick(
+    alpha_ctx: Web3Context,
+    sandbox: Sandbox,
+    venue: CoreVenueVault,
+    spot_leg: SpotLeg,
+    stubs: AnvilForkContainer,
+    *,
+    short_btc: Decimal,
+    mark_per_feed: int = 1,
+) -> tuple[AlphaBot, Decimal]:
+    """The alpha bot of the sandbox vault, with Core stubbed for a tick: the
+    mark at `mark_per_feed` times the price the sandbox's UBTC feed reports,
+    a short of `short_btc`, and the perp account value at
+    TICK_PERP_ACCOUNT_VALUE_USDC. Asserts the premises every tick test
+    shares; returns the bot and the mark."""
+    mark_raw = (
+        mark_per_feed
+        * sandbox.ubtc_feed_answer
+        // 10 ** (price_feed.FEED_DECIMALS - MARK_DECIMALS)
+    )
+    core_precompiles.install_mark_px(stubs, mark_raw)
+    mark_px = Decimal(mark_raw).scaleb(-MARK_DECIMALS)
+    szi = -int(short_btc.scaleb(BTC_SZ_DECIMALS))
+    entry_ntl = int(short_btc * mark_px * USD6)
+    core_precompiles.install_position(
+        stubs, replace(SHORT, szi=szi, entry_ntl=entry_ntl)
+    )
+    install_core_account(stubs, perp_account_value_usdc=TICK_PERP_ACCOUNT_VALUE_USDC)
+    # The NAV-jump breaker skips a stored value of 0, so the jump to the
+    # stubbed account passes; a changed fixture order fails here, not as a
+    # revert.
+    stored = sandbox.vault.total_assets_in_market(HYPERCORE_MARKET)
+    assert stored.call(alpha_ctx) == 0, (
+        "premise: market 55 stores 0 (the deposit ran before Core knew the account)"
+    )
+    assert (
+        TICK_PERP_ACCOUNT_VALUE_USDC * MARGIN_LEVERAGE
+        >= int(DEPOSIT_USDC) + CORE_SPOT_USDC
+    ), "premise: the perp account value is at the margin target or above"
+    config = load_config(
+        env(
+            PLASMA_VAULT_ADDRESS=sandbox.instance.plasma_vault,
+            MAX_STEP_USD=str(SANDBOX_MAX_STEP_USD),
+        )
+    )
+    bot = AlphaBot(
+        spot=spot_leg,
+        perp=PerpLeg(venue, config.perp),
+        core=venue,
+        config=config,
+    )
+    return bot, mark_px
+
+
 @pytest.mark.parametrize(
     ("short_btc", "mark_per_feed", "direction", "clamped_by"),
     [
@@ -1338,43 +1392,14 @@ def test_the_tick_hedges_the_sandbox_vault(
     # what it bought stays under the step cap and is the realized UBTC itself;
     # at 2x the cap binds, at MAX_STEP_USD's worth of BTC at the mark. A short
     # of SHORT_AHEAD_BTC exceeds what one step buys by more than the cap.
-    mark_raw = (
-        mark_per_feed
-        * funded_sandbox.ubtc_feed_answer
-        // 10 ** (price_feed.FEED_DECIMALS - MARK_DECIMALS)
-    )
-    core_precompiles.install_mark_px(trading_stubs, mark_raw)
-    mark_px = Decimal(mark_raw).scaleb(-MARK_DECIMALS)
-    szi = -int(short_btc.scaleb(BTC_SZ_DECIMALS))
-    entry_ntl = int(short_btc * mark_px * USD6)
-    core_precompiles.install_position(
-        trading_stubs, replace(SHORT, szi=szi, entry_ntl=entry_ntl)
-    )
-    install_core_account(
-        trading_stubs, perp_account_value_usdc=TICK_PERP_ACCOUNT_VALUE_USDC
-    )
-    # The NAV-jump breaker skips a stored value of 0, so the jump to the
-    # stubbed account passes; a changed fixture order fails here, not as a
-    # revert.
-    stored = funded_sandbox.vault.total_assets_in_market(HYPERCORE_MARKET)
-    assert stored.call(alpha_ctx) == 0, (
-        "premise: market 55 stores 0 (the deposit ran before Core knew the account)"
-    )
-    assert (
-        TICK_PERP_ACCOUNT_VALUE_USDC * MARGIN_LEVERAGE
-        >= int(DEPOSIT_USDC) + CORE_SPOT_USDC
-    ), "premise: the perp account value is at the margin target or above"
-    config = load_config(
-        env(
-            PLASMA_VAULT_ADDRESS=funded_sandbox.instance.plasma_vault,
-            MAX_STEP_USD=str(SANDBOX_MAX_STEP_USD),
-        )
-    )
-    bot = AlphaBot(
-        spot=spot_leg,
-        perp=PerpLeg(sandbox_venue, config.perp),
-        core=sandbox_venue,
-        config=config,
+    bot, mark_px = _set_up_tick(
+        alpha_ctx,
+        funded_sandbox,
+        sandbox_venue,
+        spot_leg,
+        trading_stubs,
+        short_btc=short_btc,
+        mark_per_feed=mark_per_feed,
     )
     vault_ubtc = funded_sandbox.ubtc.balance_of(funded_sandbox.instance.plasma_vault)
     # Starts at zero, so the balance after the tick is what the swap bought.
@@ -1443,3 +1468,51 @@ def test_the_tick_hedges_the_sandbox_vault(
     for prefix, tx_hash in (("spot", spot_hash), ("perp", perp_hash)):
         receipt = alpha_ctx.web3.eth.get_transaction_receipt(tx_hash)  # pyright: ignore[reportArgumentType]
         assert fields[f"{prefix}_gas_used"] == receipt["gasUsed"]
+
+
+def test_a_tick_with_no_perp_order_refreshes_market_55(
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    sandbox_venue: CoreVenueVault,
+    spot_leg: SpotLeg,
+    trading_stubs: AnvilForkContainer,
+):
+    """The tick's last step, the market-55 refresh, which a sent order makes
+    unnecessary: here the short already matches what the spot step buys."""
+    # One spot step's worth of BTC at the UBTC feed price, floored to the lot
+    # (the mark is that price to Core's one decimal). The swap buys a little
+    # less (its fees) or more (pool vs feed price); the gap stays far below
+    # the perp leg's floor.
+    feed_px = Decimal(funded_sandbox.ubtc_feed_answer).scaleb(-price_feed.FEED_DECIMALS)
+    short_btc = _floor_to_lot(SANDBOX_MAX_STEP_USD / feed_px)
+    bot, mark_px = _set_up_tick(
+        alpha_ctx,
+        funded_sandbox,
+        sandbox_venue,
+        spot_leg,
+        trading_stubs,
+        short_btc=short_btc,
+    )
+    vault_ubtc = funded_sandbox.ubtc.balance_of(funded_sandbox.instance.plasma_vault)
+    assert vault_ubtc.call(alpha_ctx) == 0, "premise: the vault holds no UBTC"
+
+    report = bot.tick()
+
+    assert isinstance(report, TickReport)
+    assert report.spot.direction == "increase", "premise: the spot leg buys"
+    held = Decimal(int(vault_ubtc.call(alpha_ctx))).scaleb(-hyperevm.UBTC_DECIMALS)
+    assert abs(held - short_btc) * mark_px < PERP_MIN_TRADE_USD, (
+        "premise: the short matches the UBTC bought within the perp leg's floor"
+    )
+    assert_sent_fits_small_block(report.spot.tx)
+    # Dust, not a refused order: either way nothing is sent and the tick
+    # refreshes. A swap that buys exactly the short leaves no gap at all,
+    # which the perp leg reports as unclamped.
+    perp = report.perp
+    assert (perp.error, perp.direction, perp.sent) == (None, "none", None)
+    assert perp.clamped_by in ("dust", None)
+    assert report.refresh is not None
+    assert (report.refresh.error, report.refresh.uncertain) == (None, False)
+    assert_sent_fits_small_block(report.refresh.tx)
+    market_value = funded_sandbox.vault.total_assets_in_market(HYPERCORE_MARKET)
+    assert market_value.call(alpha_ctx) == CORE_SPOT_USDC + TICK_PERP_ACCOUNT_VALUE_USDC
