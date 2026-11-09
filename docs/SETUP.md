@@ -512,12 +512,13 @@ Start the alpha bot; what startup checks; what a tick does and logs.
        deposit takes two moves and their pending time before the legs
        trade.
      - A refused move shows as `margin_error`, and the tick goes on to the
-       legs.
+       legs. Spot increases wait meanwhile (step 7).
      - While a move is pending, users' deposits and redeems revert too
        (the capital-flow pre-hook,
        [The Hyper Core market](#the-hyper-core-market));
-  7. if the spot leg is ahead of the short by more than
-     `PERP_MIN_TRADE_USD` ($10), it may not grow this tick (it may shrink);
+  7. the spot leg may not grow this tick (it may shrink) if step 6's move
+     was refused, or if the spot leg is ahead of the short by more than
+     `PERP_MIN_TRADE_USD` ($10);
   8. spot leg: at most one swap towards the target, at most
      `MAX_STEP_USD`;
   9. re-read the UBTC held; perp leg: at most one order towards a short of
@@ -580,7 +581,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | Field | Meaning; watch for |
 |---|---|
 | `spot_ahead_usd` | the unhedged delta at the top of the tick. Positive: spot ahead (net long); negative: hedge ahead (net short). Should stay within about `PERP_MIN_TRADE_USD` ($10). |
-| `spot_held` | `true`: step 7 applied. Once is normal; tick after tick, the perp is not filling. |
+| `spot_held_by` | why step 7 held a spot increase back, or `null`. `hedge_lag`: the spot leg is ahead of the short; once is normal, tick after tick the perp is not filling. `margin_refused`: the margin move was refused (see `margin_error`). |
 | `spot_direction`, `perp_direction` | what each leg did; `none`: no trade. |
 | `spot_clamped_by`, `perp_clamped_by` | why a step was smaller or skipped: `max_step`, `dust`, or (spot only) `usdc_available`; `null` with no trade: at target. |
 | `perp_error` | set: the exchange refused the order; the tick goes on. Repeated: a real problem. |
@@ -603,7 +604,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `margin_direction` | the margin step's move (step 6): `to_core`, `to_perp`, or `none` (no move needed, or each part under the floor). |
 | `margin_step_usd` | the move, exact to 6 decimals; `null` for `none`. |
 | `margin_sent_usd` | what left the source, exact; `null` when nothing was sent. Below `margin_step_usd`: a `to_core` that found less USDC in the vault than the tick read (a redeem in between). |
-| `margin_error` | set: the move failed; the legs ran, and the next tick tries again. Repeated: a real problem. A `to_perp` above the market's margin transfer cap (`MaxUsdClassTransferUsd6`, `V`) is refused every tick: the margin step does not split a move, and it needs one above `V` only when `D` exceeds 6 x `V`. |
+| `margin_error` | set: the move failed; the legs ran with spot increases held back (`spot_held_by`), and the next tick tries again. Repeated: a real problem. A `to_core` refused every tick also keeps Core spot USDC off the margin: the margin step tries the refill first and moves nothing to perp meanwhile; check the deposit path to Core. A `to_perp` above the market's margin transfer cap (`MaxUsdClassTransferUsd6`, `V`) is refused every tick, and spot increases stay held back meanwhile: the margin step does not split a move, and it needs one above `V` only when `D` exceeds 6 x `V`. |
 | `margin_uncertain` | `true`: the outcome of the failed move is unknown; it may have applied, so the tick stopped. `null` without `margin_error`. |
 | `margin_tx_hash` | the move's transaction (the vault's `execute`), `0x`-prefixed; `null` with no move, or when sending it raised. A move that mined but sent nothing shows its hash only in `margin_error`. |
 | `margin_gas_used` | gas used by that transaction; `null` with none. Must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
@@ -611,7 +612,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 A tick ended by its margin step (a sent or uncertain move) logs the
 same `tick` event: the read fields and the `margin_*` fields are set,
 every leg and refresh field (`spot_*` but `spot_ubtc`, `perp_*` but
-`perp_short_btc`, `refresh_*`, `spot_held`) is `null`. The next ticks log
+`perp_short_btc`, `refresh_*`, `spot_held_by`) is `null`. The next ticks log
 `tick skipped: Core action pending` until the move settles. Why a
 `margin_direction` of `none` with a shortfall: the shortfall is
 `margin_target_usd` - `margin_usd`; a refill is that minus

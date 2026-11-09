@@ -298,12 +298,17 @@ changing the strategy. What a tick does, step by step, is in
   `AlphaBot._move_margin`. A sent or uncertain move ends the tick (a
   `MarginMoveTick`): it makes a Core action pending, so the legs would
   only fail. A refused move (`CoreVenueError`) is reported in
-  `MarginStepReport.error`, as a failed refresh is, and the tick goes on.
-- The spot leg may not outrun the hedge: an increase waits while the spot
-  is ahead by more than `AppConfig.max_hedge_lag_usd`. That is the perp
-  leg's `min_trade_usd`: a smaller delta is one the perp leg will not
-  trade, so it is the resting state. The delta is signed: a hedge ahead of
-  the spot never blocks an increase; a decrease is never blocked.
+  `MarginStepReport.error`, as a failed refresh is, and the tick goes on
+  with spot increases held back (below). A refused refill blocks the move
+  to perp, with no fallback. `margin_step`'s docstring gives the reasons.
+- The spot leg may not outrun the hedge or the margin: an increase waits
+  while the margin move is refused, or while the spot is ahead by more
+  than `AppConfig.max_hedge_lag_usd`. That is the perp leg's
+  `min_trade_usd`: a smaller delta is one the perp leg will not trade, so
+  it is the resting state. The delta is signed: a hedge ahead of the spot
+  never blocks an increase; a decrease is never blocked.
+  `FullTick.spot_held_by` names the reason: `hedge_lag` or
+  `margin_refused`, the latter when both apply.
 - The perp leg aims at the UBTC re-read after the swap, not at the planned
   step: fees and price impact make them differ.
 - `SpotLegProtocol`: what the tick needs from the spot leg. Tests stub it

@@ -41,6 +41,7 @@ from delta_neutral_alpha.alpha_bot import (
     RefreshReport,
     SentMove,
     SkippedTick,
+    SpotHeldBy,
     TickReads,
     FullTick,
     _usdc_units,
@@ -749,6 +750,65 @@ def test_a_refused_move_is_reported_and_the_legs_run(
         assert core.refreshes == 0
 
 
+# A refused move of each direction with the spot leg below `S` = $500, so
+# that it would increase: these rows leave $400-$440 of UBTC (`D` = $600
+# minus the row's USDC). In `refill-first`, both moves reach the floor and
+# the refill wins: the tick must not fall back to the $20 `to_perp`.
+REFUSED_INCREASE_ROWS = [
+    pytest.param("70", "0", "130", "to_core", "30", id="to-core"),
+    pytest.param("70", "30", "100", "to_perp", "30", id="to-perp"),
+    pytest.param("40", "20", "100", "to_core", "40", id="refill-first"),
+]
+
+
+@pytest.mark.parametrize("hedged", [False, True], ids=["unhedged", "hedged"])
+@pytest.mark.parametrize(ONE_MOVE_COLUMNS, REFUSED_INCREASE_ROWS)
+def test_a_refused_move_holds_a_spot_increase_back(
+    margin: str,
+    core_free: str,
+    idle: str,
+    direction: MarginDirection,
+    usd: str,
+    hedged: bool,
+) -> None:
+    """While the shortfall stays, a spot increase would grow the short
+    against a margin that cannot grow. Unhedged, the hedge lags too, and the
+    refused move is the reason given; the perp leg still hedges the spot
+    already held."""
+    strategy, spot, venue, core = margin_setup(
+        margin, core_free, idle, hedged=hedged, transfer_raises=CoreVenueError("no")
+    )
+    report = ran(strategy)
+    assert report.margin.step == MarginStep(direction, Decimal(usd))
+    assert report.margin.error == "no"
+    assert core.transfers == [(direction, Decimal(usd))]
+    held = report.reads.held_ubtc
+    assert int(report.reads.targets.spot_target_ubtc) > int(held), (
+        "premise: the spot leg would increase"
+    )
+    lag_limit = Fraction(config().max_hedge_lag_usd)
+    assert (report.reads.spot_ahead_usd > lag_limit) is not hedged, (
+        "premise: the hedge lags exactly when unhedged"
+    )
+    assert report.spot_held_by == "margin_refused"
+    assert spot.targets[0][0] == held
+    assert report.spot.direction == "none"
+    assert len(venue.orders) == (0 if hedged else 1)
+
+
+def test_a_refused_move_does_not_hold_a_spot_decrease_back() -> None:
+    """$70 margin, $20 idle, $510 of UBTC: `S` = $500, below the UBTC, and
+    the refill is all of idle, $20."""
+    strategy, spot, _, _ = margin_setup(
+        "70", "0", "20", hedged=True, transfer_raises=CoreVenueError("no")
+    )
+    report = ran(strategy)
+    assert report.margin.step == MarginStep("to_core", Decimal(20))
+    assert report.margin.error == "no"
+    assert report.spot_held_by is None
+    assert int(spot.targets[0][0]) < int(report.reads.held_ubtc)
+
+
 @pytest.mark.parametrize(ONE_MOVE_COLUMNS, ONE_MOVE_ROWS)
 def test_an_uncertain_move_ends_the_tick_before_the_legs(
     margin: str, core_free: str, idle: str, direction: MarginDirection, usd: str
@@ -1109,7 +1169,7 @@ def test_the_spot_leg_is_held_back_when_the_hedge_trails_too_far() -> None:
     report = ran(bot(spot, venue))
 
     assert int(report.reads.targets.spot_target_ubtc) > held  # an increase, held back
-    assert report.is_spot_held_back is True
+    assert report.spot_held_by == "hedge_lag"
     # The leg was still called, with a target equal to what it already holds,
     # so it converges honestly instead of being skipped.
     assert int(spot.targets[0][0]) == held
@@ -1136,7 +1196,7 @@ def test_a_decrease_is_never_held_back() -> None:
     venue = StubVenue(account_value=Decimal(1))
     spot = StubSpotLeg(idle_usdc=0, position=held)
     report = ran(bot(spot, venue))
-    assert report.is_spot_held_back is False
+    assert report.spot_held_by is None
     assert int(spot.targets[0][0]) < held
 
 
@@ -1150,7 +1210,7 @@ def test_a_hedge_lagging_within_tolerance_does_not_hold_the_spot_back() -> None:
     )
     spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
     report = ran(bot(spot, venue))
-    assert report.is_spot_held_back is False
+    assert report.spot_held_by is None
     assert int(spot.targets[0][0]) > held
 
 
@@ -1170,7 +1230,7 @@ def tick_report(
     perp: PerpStepReport,
     spot: StepReport | None = None,
     spot_ahead_usd: Fraction = Fraction(0),
-    is_spot_held_back: bool = False,
+    spot_held_by: SpotHeldBy = None,
     refresh: RefreshReport | None = None,
     held_ubtc: Amount = Amount(0),
     short_btc: Decimal = Decimal(0),
@@ -1193,7 +1253,7 @@ def tick_report(
             spot_ahead_usd=spot_ahead_usd,
         ),
         margin=margin,
-        is_spot_held_back=is_spot_held_back,
+        spot_held_by=spot_held_by,
         spot=spot or no_spot_trade(targets.spot_target_ubtc, Amount(0)),
         perp=perp,
         refresh=refresh,
@@ -1359,14 +1419,12 @@ def test_the_event_carries_the_legs_as_the_tick_read_them() -> None:
     assert logged["perp_short_btc"] == "0.00030000"
 
 
-def test_the_event_flags_a_held_spot_leg() -> None:
+@pytest.mark.parametrize("held_by", ["hedge_lag", "margin_refused", None])
+def test_the_event_says_why_the_spot_leg_was_held(held_by: SpotHeldBy) -> None:
     # The condition that stops the bot deploying capital must not be inferable
     # only from the absence of a spot step.
-    logged = fields(
-        tick_report(perp_report(), spot_ahead_usd=Fraction(50), is_spot_held_back=True)
-    )
-    assert logged["spot_ahead_usd"] == "50.00"
-    assert logged["spot_held"] is True
+    logged = fields(tick_report(perp_report(), spot_held_by=held_by))
+    assert logged["spot_held_by"] == held_by
 
 
 @pytest.mark.parametrize(
@@ -1546,7 +1604,7 @@ def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
     assert app.max_step_usd == Decimal(5000)
     assert app.max_hedge_lag_usd == Decimal(10)
     assert report.reads.spot_ahead_usd == Fraction(4950)
-    assert report.is_spot_held_back is True
+    assert report.spot_held_by == "hedge_lag"
     assert int(spot.targets[0][0]) == held
 
 
@@ -1578,7 +1636,7 @@ def test_an_over_hedged_position_does_not_hold_the_spot_leg_back() -> None:
 
     # Signed: the hedge is ahead, which is a different risk from being behind.
     assert report.reads.spot_ahead_usd == Fraction(-30)
-    assert report.is_spot_held_back is False
+    assert report.spot_held_by is None
     assert int(spot.targets[0][0]) > held  # the increase went through
 
 

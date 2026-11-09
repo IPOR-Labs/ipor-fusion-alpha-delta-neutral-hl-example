@@ -27,7 +27,9 @@ The margin step comes before the spot leg, since an order that grows the
 short needs the margin first. It moves USDC one hop towards `M` (HyperEVM
 to Core spot, or Core spot to the perp margin), at most one move per tick.
 A sent move makes a Core action pending, so it ends the tick; the next
-ticks skip until it settles, then the legs run.
+ticks skip until it settles, then the legs run. A refused move lets the
+legs run, but holds spot increases back: the spot, and with it the short,
+must not grow against a margin that cannot.
 """
 
 from __future__ import annotations
@@ -256,6 +258,12 @@ class TickReads:
     spot_ahead_usd: Fraction
 
 
+# Why step 7 held a spot increase back this tick: `hedge_lag`, the spot leg
+# is ahead of the hedge by more than the hedge-lag limit; `margin_refused`,
+# step 6's margin move was refused. None when it did not.
+SpotHeldBy = Literal["hedge_lag", "margin_refused"] | None
+
+
 @dataclass(frozen=True)
 class FullTick:
     """A tick that ran every step: what it saw (`reads`) and what each leg
@@ -269,9 +277,7 @@ class FullTick:
     # No move, or a refused one: a move that may be pending ends the tick
     # (`MarginMoveTick`).
     margin: MarginStepReport
-    # True when `reads.spot_ahead_usd` held the spot leg back from increasing
-    # this tick.
-    is_spot_held_back: bool
+    spot_held_by: SpotHeldBy
     spot: StepReport
     perp: PerpStepReport
     # The market-55 refresh; None when the tick sent none: the order's
@@ -445,6 +451,16 @@ def margin_step(
     `margin_shortfall - core_free - idle`, is under its own floor. It
     clears on a deposit or a price move.
 
+    A refused refill blocks the move to perp: while `to_core` reaches the
+    floor it is the step returned, refused tick after tick, and the free
+    Core spot USDC never moves on. The step does not fall back to `to_perp`
+    while the refill is refused, for three reasons:
+
+    - Core spot rarely holds free USDC: the refill leaves none parked.
+    - The tick holds spot increases back while a move is refused, which
+      bounds the cost.
+    - A refill refused on every tick needs the operator anyway.
+
     `core_free_usd` is Core spot's free USDC (`CoreSpotUsdc.free`), in the
     refill (`margin_shortfall - core_free`) and in the move
     (`min(core_free, margin_shortfall)`): USDC held by an open Core spot
@@ -562,7 +578,7 @@ def _margin_fields(report: MarginStepReport) -> dict[str, object]:
 # `MarginMoveTick`, where nothing ran after it. A test holds the two kinds'
 # key sets equal.
 _AFTER_MARGIN_FIELDS = (
-    "spot_held",
+    "spot_held_by",
     "spot_target_ubtc",
     "spot_direction",
     "spot_clamped_by",
@@ -612,10 +628,10 @@ def _after_margin_fields(report: FullTick, spot_decimals: int) -> dict[str, obje
     """The fields named in `_AFTER_MARGIN_FIELDS`, from a tick that went on
     to the legs."""
     return {
-        # True when the hedge lags too far for the spot leg to grow this tick.
-        # Once is normal, the hedge catches up on the next tick; true tick
-        # after tick means the perp venue is not filling.
-        "spot_held": report.is_spot_held_back,
+        # `SpotHeldBy`. `hedge_lag`: normal once, as the hedge catches up on
+        # the next tick; tick after tick, the perp venue is not filling.
+        # `margin_refused`: see `margin_error`.
+        "spot_held_by": report.spot_held_by,
         **_spot_fields(report.spot, report.reads.usdc_per_ubtc, spot_decimals),
         **_perp_fields(report.perp),
         **_refresh_fields(report.refresh),
@@ -835,7 +851,8 @@ class AlphaBot:
         6. move USDC towards the margin target (`margin_step`), at most one
            move; stop here if a move was sent or its outcome is unknown
            (`MarginMoveTick`);
-        7. hold the spot target back if the hedge is too far behind;
+        7. hold a spot increase back if step 6's move was refused or the
+           hedge is too far behind;
         8. step the spot leg toward it;
         9. re-read the spot position and step the perp leg at it;
         10. refresh market 55, unless step 9 sent an order or cannot tell
@@ -895,7 +912,8 @@ class AlphaBot:
         # tick ends here; so does a move whose outcome is unknown, which may
         # still land. The next ticks skip at step 1 until it settles, the
         # hedge included. A refused move is reported, and the tick goes on:
-        # a move refused every tick must not freeze the legs.
+        # a move refused every tick must not freeze the legs. Step 7 holds
+        # spot increases back meanwhile.
         idle_usd = Fraction(int(idle_usdc), 10**self._config.spot.usdc_decimals)
         margin = self._move_margin(
             margin_step(
@@ -909,7 +927,8 @@ class AlphaBot:
         if margin.may_be_pending:
             return MarginMoveTick(reads=reads, margin=margin)
 
-        # Step 7. Hold the spot target back if the hedge is too far behind.
+        # Step 7. Hold a spot increase back if step 6's move was refused or
+        # the hedge is too far behind.
         #
         # The delta is signed, and the sign matters: positive means the spot
         # leg is ahead of the hedge -- net long, the exposure this guard exists
@@ -917,25 +936,35 @@ class AlphaBot:
         # the gap rather than widening it, so holding the spot back would block
         # the very trade that fixes it.
         #
-        # Two conditions answering different questions. The first holds the
-        # spot leg back while the hedge trails by more than the perp leg will
-        # trade, so spot cannot outgrow the hedge: max_step_usd bounds one
-        # tick, never the running total. The second is a direction test only:
-        # decreases always pass, because selling spot can only move the delta
-        # downward and so can never widen the gap this guard is about. It can
-        # carry the delta past zero into net short -- a withdrawal shrinks the
-        # target while the hedge is still whole -- which the perp leg closes on
-        # the same tick at step 9.
+        # Three conditions answering different questions, tested in this
+        # order. The first is a direction test only: decreases always pass,
+        # because selling spot can only move the delta downward and so can
+        # never widen the gap this guard is about. It can carry the delta
+        # past zero into net short -- a withdrawal shrinks the target while
+        # the hedge is still whole -- which the perp leg closes on the same
+        # tick at step 9. The second: a refused margin move holds the spot
+        # leg back. The move had a shortfall of at least the floor to close,
+        # and while it stays, a spot increase would grow the short against a
+        # margin that cannot grow. The third: a hedge that trails by more
+        # than the perp leg will trade holds it back too, so spot cannot
+        # outgrow the hedge: max_step_usd bounds one tick, never the running
+        # total. When both of the last two apply, the refused move is the
+        # reason given: it points the operator at `margin_error`, which needs
+        # action, while a lagging hedge usually clears on the next tick.
         #
         # The target is held at the current position rather than the call
         # skipped, which keeps the leg convergent: it is asked for a real
         # target and truthfully reports nothing to do.
-        spot_target = target
-        is_spot_held_back = reads.spot_ahead_usd > Fraction(
-            self._config.max_hedge_lag_usd
-        ) and int(target) > int(held_ubtc)
-        if is_spot_held_back:
-            spot_target = held_ubtc
+        spot_held_by: SpotHeldBy
+        if int(target) <= int(held_ubtc):
+            spot_held_by = None
+        elif margin.error is not None:
+            spot_held_by = "margin_refused"
+        elif reads.spot_ahead_usd > Fraction(self._config.max_hedge_lag_usd):
+            spot_held_by = "hedge_lag"
+        else:
+            spot_held_by = None
+        spot_target = target if spot_held_by is None else held_ubtc
 
         # Step 8. Step the spot leg toward it.
         spot = self._spot.step_towards(spot_target, self._config.max_step_usd)
@@ -965,7 +994,7 @@ class AlphaBot:
         return FullTick(
             reads=reads,
             margin=margin,
-            is_spot_held_back=is_spot_held_back,
+            spot_held_by=spot_held_by,
             spot=spot,
             perp=perp,
             refresh=refresh,
