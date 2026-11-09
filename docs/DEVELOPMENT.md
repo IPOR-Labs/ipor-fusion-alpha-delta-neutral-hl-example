@@ -307,11 +307,12 @@ changing the strategy. What a tick does, step by step, is in
   the move to perp, with no fallback. `margin_step`'s docstring gives the
   reasons.
 - The spot leg may not outrun the hedge or the margin: an increase waits
-  while the margin move is refused, or while the spot is ahead by more
-  than `AppConfig.max_hedge_lag_usd`. That is the perp leg's
-  `min_trade_usd`: a smaller delta is one the perp leg will not trade, so
-  it is the resting state. The delta is signed: a hedge ahead of the spot
-  never blocks an increase; a decrease is never blocked.
+  while the margin move is refused, or while the spot is ahead by a gap
+  the perp leg would trade (`PerpLeg.would_trade`: the gap floored to the
+  lot grid, at the mark, is at least the perp leg's `min_trade_usd`). A
+  gap the perp leg will not trade is the resting state, so waiting for it
+  would hold the spot leg back for good. The delta is signed: a hedge
+  ahead of the spot never blocks an increase; a decrease is never blocked.
   `FullTick.spot_held_by` names the reason: `hedge_lag` or
   `margin_refused`, the latter when both apply.
 - The perp leg aims at the UBTC re-read after the swap, not at the planned
@@ -366,6 +367,11 @@ When changing how the bot hedges.
 - `PerpLeg.step_towards(target_btc, max_step_usd)`: at most one order
   towards the target short, then a `PerpStepReport`. Same contract as the
   spot leg: call it every tick; each call re-reads the venue.
+- `PerpLeg.would_trade(gap_btc)`: whether an uncapped `step_towards`
+  would send an order for a gap of either sign: the gap floored to the lot
+  grid, valued at the mark, is at least `min_trade_usd`. It reads the mark
+  and `sz_decimals`, and raises `CoreVenueError` on a non-positive mark.
+  Step 7 of the tick asks it before holding the spot leg back.
 - Position: the short held on the hedge account (`PerpLeg.read_short_btc`,
   a positive size, 0 when flat). A long position raises: this leg only ever
   holds a short. So does one on isolated margin (`VenuePerpPosition.is_cross`

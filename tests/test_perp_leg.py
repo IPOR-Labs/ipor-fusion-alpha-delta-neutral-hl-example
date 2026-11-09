@@ -369,6 +369,29 @@ def test_non_positive_mark_px_raises(mark_px: Decimal) -> None:
     venue = StubVenue(mark_px=mark_px, position=None)
     with pytest.raises(CoreVenueError, match="mark_px"):
         _leg(venue).step_towards(Decimal("0.001"))
+    with pytest.raises(CoreVenueError, match="mark_px"):
+        _leg(venue).would_trade(Decimal("0.001"))
+
+
+@pytest.mark.parametrize(
+    ("gap_btc", "trades"),
+    [
+        # $10.07 at the mark, over the floor; floored to the lot grid,
+        # 0.00010 BTC is $9.50, under it.
+        ("0.000106", False),
+        ("-0.000106", False),
+        # 0.00011 BTC is $10.45.
+        ("0.00011", True),
+        ("-0.00011", True),
+        ("0", False),
+    ],
+)
+def test_would_trade_sizes_the_gap_as_a_step_does(gap_btc: str, trades: bool) -> None:
+    venue = StubVenue(mark_px=Decimal(95_000), position=short_position("0.001"))
+    leg = _leg(venue)
+    assert leg.would_trade(Decimal(gap_btc)) is trades
+    step = leg.step_towards(Decimal("0.001") + Decimal(gap_btc))
+    assert (step.direction != "none") is trades
 
 
 # arguments and configuration

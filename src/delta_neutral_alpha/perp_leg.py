@@ -253,6 +253,70 @@ class PerpLeg:
             )
         return position.size_abs
 
+    def _read_mark_px(self) -> Decimal:
+        """The venue's mark price: what it values the short, its margin and
+        its liquidation at."""
+        mark_px = self._venue.mark_px(self._config.coin)
+        if mark_px <= 0:
+            # The wrapper parses whatever the venue sent; a non-positive mark
+            # would collapse every notional below the dust floor and read as
+            # "converged" forever.
+            raise CoreVenueError(f"mark_px({self._config.coin}) is {mark_px}")
+        return mark_px
+
+    def would_trade(self, gap_btc: Number) -> bool:
+        """Whether an uncapped `step_towards` would send an order for a gap
+        of `gap_btc` (either sign) at the current mark: the gap, floored to
+        the lot grid, is worth at least `min_trade_usd`.
+
+        It sizes the gap as `step_towards` does, so a caller that waits for
+        the hedge by this answer never waits for a gap the leg leaves alone."""
+        gap = abs(to_decimal(gap_btc))
+        if gap == 0:
+            return False
+        sz_decimals = self._venue.sz_decimals(self._config.coin)
+        step, _ = self._sized_step(gap, self._read_mark_px(), sz_decimals, None)
+        return step > 0
+
+    def _sized_step(
+        self,
+        gap_btc: Decimal,
+        mark_px: Decimal,
+        sz_decimals: int,
+        max_step_usd: Decimal | None,
+    ) -> tuple[Decimal, Literal["max_step", "dust"] | None]:
+        """The order size for a non-negative gap of `gap_btc`, and what
+        limited it below the gap: capped at `max_step_usd` at the mark (None
+        = no cap), floored to the lot grid. 0 when the order would be dust,
+        with the limit that made it so."""
+        if gap_btc * mark_px < self._config.min_trade_usd:
+            # Self-termination: an increase toward an exact target rarely lands
+            # on gap == 0 (a partial fill leaves a residue). Sizing such a gap
+            # to 0 lets `step_towards` report no trade rather than send a dust
+            # order the venue rejects for being under its minimum notional.
+            return Decimal(0), "dust"
+
+        step = gap_btc
+        clamped_by: Literal["max_step", "dust"] | None = None
+        if max_step_usd is not None:
+            max_step_btc = max_step_usd / mark_px
+            if step > max_step_btc:
+                step = max_step_btc
+                clamped_by = "max_step"
+
+        # Floor to the lot grid: `CoreVenue.order` raises on an off-grid size
+        # rather than rounding on our behalf (rounding there would send an
+        # order the caller did not ask for). Floor never grows the step past the
+        # gap; a sub-lot step floors to 0.
+        step = normalize_sz(step, sz_decimals)
+
+        # Re-check after the clamp and the floor: a step that cleared the
+        # full-gap dust check can still be shrunk to dust, and sending it would
+        # only buy a venue rejection.
+        if step * mark_px < self._config.min_trade_usd:
+            return Decimal(0), clamped_by or "dust"
+        return step, clamped_by
+
     def step_towards(
         self, target_btc: Number, max_step_usd: Number | None = None
     ) -> PerpStepReport:
@@ -291,36 +355,11 @@ class PerpLeg:
             # exactly at target -- nothing clamped, nothing to do
             return _no_trade(target, short_btc_before, gap, clamped_by=None)
 
-        # The venue's mark price: what it values the short, its margin and its
-        # liquidation at.
-        mark_px = self._venue.mark_px(self._config.coin)
-        if mark_px <= 0:
-            # The wrapper parses whatever the venue sent; a non-positive mark
-            # would collapse every notional below the dust floor and read as
-            # "converged" forever.
-            raise CoreVenueError(f"mark_px({self._config.coin}) is {mark_px}")
-
-        if abs(gap) * mark_px < self._config.min_trade_usd:
-            # Self-termination: an increase toward an exact target rarely lands
-            # on gap == 0 (a partial fill leaves a residue), so without this a
-            # caller looping "until direction == 'none'" sends dust orders the
-            # venue rejects for being under its minimum notional.
-            return _no_trade(target, short_btc_before, gap, clamped_by="dust")
-
-        step = abs(gap)
-        clamped_by: Literal["max_step", "dust"] | None = None
-        if max_step is not None:
-            max_step_btc = max_step / mark_px
-            if step > max_step_btc:
-                step = max_step_btc
-                clamped_by = "max_step"
-
-        # Floor to the lot grid: `CoreVenue.order` raises on an off-grid size
-        # rather than rounding on our behalf (rounding there would send an
-        # order the caller did not ask for). Floor never grows the step past the
-        # gap; a sub-lot step floors to 0 and is handled as dust below.
+        mark_px = self._read_mark_px()
         sz_decimals = self._venue.sz_decimals(self._config.coin)
-        step = normalize_sz(step, sz_decimals)
+        step, clamped_by = self._sized_step(abs(gap), mark_px, sz_decimals, max_step)
+        if step == 0:
+            return _no_trade(target, short_btc_before, gap, clamped_by=clamped_by)
 
         if gap > 0:
             direction: Literal["increase", "decrease"] = "increase"
@@ -338,14 +377,6 @@ class PerpLeg:
                 raise ValueError(
                     f"reduce step {step} exceeds the short held {short_btc_before}"
                 )
-
-        # Re-check after the clamp and the floor: a step that cleared the
-        # full-gap dust check can still be shrunk to dust, and sending it would
-        # only buy a venue rejection.
-        if step * mark_px < self._config.min_trade_usd:
-            return _no_trade(
-                target, short_btc_before, gap, clamped_by=clamped_by or "dust"
-            )
 
         # The price the limit is offset from, kept apart from the sizing price
         # above although both are the mark: the IOC crosses the book, and the

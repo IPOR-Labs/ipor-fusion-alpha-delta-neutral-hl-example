@@ -994,10 +994,8 @@ def test_a_refused_move_holds_a_spot_increase_back(
     assert int(report.reads.targets.spot_target_ubtc) > int(held), (
         "premise: the spot leg would increase"
     )
-    lag_limit = Fraction(config().max_hedge_lag_usd)
-    assert (report.reads.spot_ahead_usd > lag_limit) is not hedged, (
-        "premise: the hedge lags exactly when unhedged"
-    )
+    lags = PerpLeg(venue, config().perp).would_trade(report.reads.spot_ahead_btc)
+    assert lags is not hedged, "premise: the hedge lags exactly when unhedged"
     assert report.spot_held_by == "margin_refused"
     assert spot.targets[0][0] == held
     assert report.spot.direction == "none"
@@ -1398,7 +1396,7 @@ def test_a_decrease_is_never_held_back() -> None:
     assert int(spot.targets[0][0]) < held
 
 
-def test_a_hedge_lagging_within_tolerance_does_not_hold_the_spot_back() -> None:
+def test_a_hedge_lag_under_the_perp_floor_does_not_hold_the_spot_back() -> None:
     # The perp leg will not send below its own dust floor, so a residual under
     # that floor is the resting state rather than a failure.
     held = ubtc_worth(50)
@@ -1427,7 +1425,7 @@ def test_the_unhedged_delta_is_measured_before_either_leg_moves() -> None:
 def tick_report(
     perp: PerpStepReport,
     spot: StepReport | None = None,
-    spot_ahead_usd: Fraction = Fraction(0),
+    spot_ahead_btc: Decimal = Decimal(0),
     spot_held_by: SpotHeldBy = None,
     refresh: RefreshReport | None = None,
     held_ubtc: Amount = Amount(0),
@@ -1448,7 +1446,7 @@ def tick_report(
             core_usdc=core_usdc,
             short_btc=short_btc,
             targets=targets,
-            spot_ahead_usd=spot_ahead_usd,
+            spot_ahead_btc=spot_ahead_btc,
         ),
         margin=margin,
         spot_held_by=spot_held_by,
@@ -1781,17 +1779,17 @@ def test_an_uncertain_perp_error_does_not_kill_the_tick() -> None:
     assert "gateway 502" in str(fields(report)["perp_error"])
 
 
-def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
-    """The guard must stay absolute, or it stops firing as the cap grows.
+def test_a_large_step_cap_does_not_loosen_the_hold_back() -> None:
+    """The guard must not grow with the cap, or it stops firing as the cap
+    grows.
 
-    With the tolerance derived from `max_step_usd`, a delta settles just under
-    the cap and parks there: the guard never fires, and the spot leg keeps
-    buying while carrying a permanently unhedged position that scales with the
-    cap. Deriving it from the dust floors instead keeps the tolerance fixed
-    while the cap is free to grow."""
+    A hold that tolerated a gap up to `max_step_usd` would let a delta
+    settle just under the cap and park there: the guard would never fire,
+    and the spot leg would keep buying while carrying an unhedged position
+    that scales with the cap. The hold follows what the perp leg would
+    trade, which does not depend on the cap."""
     app = load_config(env(MAX_STEP_USD="5000"))
-    # Just under the cap, and far above the dust floors: the case that used to
-    # sail through.
+    # Just under the cap, and far above the dust floors.
     held = ubtc_worth(4950)
     # Flat hedge, so the whole $4,950 is unhedged.
     venue = StubVenue(account_value=margin_at_target(100_000, held))
@@ -1800,20 +1798,32 @@ def test_the_tolerance_does_not_scale_with_the_step_cap() -> None:
 
     assert int(report.reads.targets.spot_target_ubtc) > held  # an increase, held back
     assert app.max_step_usd == Decimal(5000)
-    assert app.max_hedge_lag_usd == Decimal(10)
     assert report.reads.spot_ahead_usd == Fraction(4950)
     assert report.spot_held_by == "hedge_lag"
     assert int(spot.targets[0][0]) == held
 
 
-def test_the_tolerance_is_what_the_perp_leg_will_trade() -> None:
-    """Which is what makes the guard deadlock-free: any delta wide enough to
-    hold the spot leg back is wide enough for the perp leg to trade away."""
-    app = load_config(env())
-    assert app.max_hedge_lag_usd == app.perp.min_trade_usd
-    assert app.min_trade_usd == max(
-        Decimal(str(app.spot.min_trade_usd)), app.perp.min_trade_usd
+def test_a_lag_the_perp_leg_leaves_as_dust_does_not_hold_the_spot_back() -> None:
+    """Over the perp floor at the oracle, but dust to the perp leg: floored
+    to the lot grid at the mark, it is under the floor. The perp leg never
+    closes such a gap, so holding the spot leg back for it would hold it
+    back every tick."""
+    held = ubtc_worth(Fraction("50.6"))  # 0.000506 BTC
+    venue = StubVenue(
+        mark_px=Decimal(95_000),
+        position=short_position("0.0004"),
+        account_value=margin_at_target(100, held),
     )
+    spot = StubSpotLeg(idle_usdc=100 * _USDC, position=held)
+    report = ran(bot(spot, venue))
+
+    # 0.000106 BTC: $10.60 at the oracle, $9.50 once floored at the mark.
+    assert report.reads.spot_ahead_usd == Fraction("10.6")
+    assert report.reads.spot_ahead_usd > config().perp.min_trade_usd
+    assert report.spot_held_by is None
+    assert int(spot.targets[0][0]) > held
+    assert report.perp.direction == "none"
+    assert report.perp.clamped_by == "dust"
 
 
 def test_an_over_hedged_position_does_not_hold_the_spot_leg_back() -> None:
@@ -1841,8 +1851,9 @@ def test_an_over_hedged_position_does_not_hold_the_spot_leg_back() -> None:
 def test_the_event_says_which_way_the_delta_runs() -> None:
     """Net long and net short are different risks, so the event must not
     collapse them into one magnitude."""
-    ahead = fields(tick_report(perp_report(), spot_ahead_usd=Fraction(30)))
-    behind = fields(tick_report(perp_report(), spot_ahead_usd=Fraction(-30)))
+    # 0.0003 BTC at $100k.
+    ahead = fields(tick_report(perp_report(), spot_ahead_btc=Decimal("0.0003")))
+    behind = fields(tick_report(perp_report(), spot_ahead_btc=Decimal("-0.0003")))
     assert ahead["spot_ahead_usd"] == "30.00"
     assert behind["spot_ahead_usd"] == "-30.00"
 

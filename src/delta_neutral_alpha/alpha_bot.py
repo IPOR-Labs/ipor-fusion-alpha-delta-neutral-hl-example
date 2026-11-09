@@ -328,16 +328,22 @@ class TickReads:
     core_usdc: CoreSpotUsdc
     short_btc: Decimal
     targets: CapitalTargets
-    # Unhedged delta at the top of the tick, before either leg moved: the
-    # number a delta-neutral strategy exists to keep near zero, so it goes in
-    # the tick event whether or not it bound anything. Signed -- positive is the spot
-    # leg ahead of the hedge (net long), negative the hedge ahead (net short).
-    # Those are different risks, and the sign is what tells them apart.
-    spot_ahead_usd: Fraction
+    # Unhedged delta at the top of the tick, before either leg moved, in BTC:
+    # the number a delta-neutral strategy exists to keep near zero, so it goes
+    # in the tick event (as `spot_ahead_usd`) whether or not it bound anything.
+    # Signed -- positive is the spot leg ahead of the hedge (net long),
+    # negative the hedge ahead (net short). Those are different risks, and the
+    # sign is what tells them apart.
+    spot_ahead_btc: Decimal
+
+    @property
+    def spot_ahead_usd(self) -> Fraction:
+        """`spot_ahead_btc` at the vault's oracle price."""
+        return Fraction(self.spot_ahead_btc) * self.usdc_per_ubtc
 
 
 # Why step 7 held a spot increase back this tick: `hedge_lag`, the spot leg
-# is ahead of the hedge by more than the hedge-lag limit; `margin_refused`,
+# is ahead of the hedge by a gap the perp leg would trade; `margin_refused`,
 # step 6's margin move was refused. None when it did not.
 SpotHeldBy = Literal["hedge_lag", "margin_refused"] | None
 
@@ -439,6 +445,11 @@ def capital_targets(
     )
 
 
+def ubtc_to_btc(ubtc: Amount, ubtc_decimals: int) -> Decimal:
+    """UBTC is wrapped BTC 1:1, so the spot quantity *is* the hedge size."""
+    return Decimal(int(ubtc)).scaleb(-ubtc_decimals)
+
+
 def tick_reads(
     *,
     idle_usdc: Amount,
@@ -463,9 +474,6 @@ def tick_reads(
         usdc_decimals=usdc_decimals,
         ubtc_decimals=ubtc_decimals,
     )
-    spot_ahead_usd = (
-        Fraction(int(held_ubtc), 10**ubtc_decimals) - Fraction(short_btc)
-    ) * usdc_per_ubtc
     return TickReads(
         idle_usdc=idle_usdc,
         held_ubtc=held_ubtc,
@@ -474,7 +482,7 @@ def tick_reads(
         core_usdc=core_usdc,
         short_btc=short_btc,
         targets=targets,
-        spot_ahead_usd=spot_ahead_usd,
+        spot_ahead_btc=ubtc_to_btc(held_ubtc, ubtc_decimals) - short_btc,
     )
 
 
@@ -934,10 +942,6 @@ class AlphaBot:
             tick_s=self._config.tick_seconds,
         )
 
-    def _ubtc_to_btc(self, ubtc: Amount) -> Decimal:
-        """UBTC is wrapped BTC 1:1, so the spot quantity *is* the hedge size."""
-        return Decimal(int(ubtc)).scaleb(-self._config.spot.ubtc_decimals)
-
     def tick(self) -> FullTick | MarginMoveTick | SkippedTick:
         """One convergent pass over the margin and both legs.
 
@@ -1069,12 +1073,17 @@ class AlphaBot:
         # tick at step 9. The second: a refused margin move holds the spot
         # leg back. The move had a shortfall of at least the floor to close,
         # and while it stays, a spot increase would grow the short against a
-        # margin that cannot grow. The third: a hedge that trails by more
-        # than the perp leg will trade holds it back too, so spot cannot
-        # outgrow the hedge: max_step_usd bounds one tick, never the running
-        # total. When both of the last two apply, the refused move is the
-        # reason given: it points the operator at `margin_error`, which needs
-        # action, while a lagging hedge usually clears on the next tick.
+        # margin that cannot grow. The third: a hedge that trails by a gap
+        # the perp leg would trade holds it back too, so spot cannot outgrow
+        # the hedge: max_step_usd bounds one tick, never the running total.
+        # The perp leg answers by its own sizing (the mark, the lot grid, its
+        # dust floor); a gap it leaves alone is the resting state, and
+        # waiting for it would hold spot back for good. A hold that tolerated
+        # a gap up to max_step_usd would let the delta park just under a
+        # large cap while the spot leg kept buying. When both of the last
+        # two apply, the refused move is the reason given: it points the
+        # operator at `margin_error`, which needs action, while a lagging
+        # hedge usually clears on the next tick.
         #
         # The target is held at the current position rather than the call
         # skipped, which keeps the leg convergent: it is asked for a real
@@ -1084,7 +1093,7 @@ class AlphaBot:
             spot_held_by = None
         elif margin.error is not None:
             spot_held_by = "margin_refused"
-        elif reads.spot_ahead_usd > Fraction(self._config.max_hedge_lag_usd):
+        elif reads.spot_ahead_btc > 0 and self._perp.would_trade(reads.spot_ahead_btc):
             spot_held_by = "hedge_lag"
         else:
             spot_held_by = None
@@ -1103,7 +1112,8 @@ class AlphaBot:
         # since the position is read rather than remembered.
         realized_ubtc = self._spot.read_position_ubtc()
         perp = self._perp.step_towards(
-            self._ubtc_to_btc(realized_ubtc), self._config.max_step_usd
+            ubtc_to_btc(realized_ubtc, self._config.spot.ubtc_decimals),
+            self._config.max_step_usd,
         )
 
         # Step 10. Refresh market 55 unless step 9's order already did, so its

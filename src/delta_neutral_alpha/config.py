@@ -133,30 +133,6 @@ class AppConfig:
         trip rather than `Decimal(float)`, which would carry binary noise in."""
         return max(Decimal(str(self.spot.min_trade_usd)), self.perp.min_trade_usd)
 
-    @property
-    def max_hedge_lag_usd(self) -> Decimal:
-        """How far the hedge may trail the spot leg before the spot leg stops
-        growing: exactly what the perp leg is prepared to trade.
-
-        Below its own dust floor the perp leg sends nothing, so a delta under
-        that floor is the resting state and there is nothing to wait for;
-        above it the leg will act, so a delta that persists means it could
-        not. The threshold therefore states something true -- the hedge is
-        behind by more than the hedge is willing to fix -- rather than naming
-        a number chosen for headroom.
-
-        It is the perp floor and not `max_step_usd`: the tolerable lag is set
-        by what the hedge can trade, not by how fast capital moves. Scaling it
-        with the cap would let the unhedged position grow with the cap, and at
-        a large cap the guard stops firing at all, because the delta settles
-        just under the threshold and parks there while the spot leg keeps
-        buying.
-
-        Being the perp floor is also what makes the guard unable to deadlock:
-        any delta wide enough to hold the spot leg back is, by construction,
-        wide enough for the perp leg to trade away."""
-        return self.perp.min_trade_usd
-
 
 def read_secret(name: str, env: Mapping[str, str]) -> str:
     """One secret, straight from the environment to its consumer.
