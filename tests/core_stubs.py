@@ -123,7 +123,8 @@ class StubVenue:
     ) -> None:
         self._mark_px = mark_px
         self._position = position
-        self._account_value = account_value
+        # Public: a test drains or funds the account between ticks.
+        self.account_value_usd = account_value
         self._sz_decimals = sz_decimals
         self._order_raises = order_raises
         self._account_address = account_address
@@ -148,7 +149,7 @@ class StubVenue:
 
     def account_value(self, address: str) -> Decimal:
         self.reads.append(ReadCall("account_value", address, None))
-        return self._account_value
+        return self.account_value_usd
 
     def venue_position(self, address: str, coin: str) -> VenuePerpPosition | None:
         self.reads.append(ReadCall("venue_position", address, coin))

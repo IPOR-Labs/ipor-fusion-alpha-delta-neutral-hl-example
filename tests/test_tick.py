@@ -1,8 +1,9 @@
 """The strategy tick, offline.
 
 Two things are pinned here that nothing else can pin. First the *order* of the
-tick: the funded check before anything is signed, and the hedge sized from the
-spot position re-read after the swap rather than from the one asked for.
+tick: the margin step and the funded check before the legs, and the hedge
+sized from the spot position re-read after the swap rather than from the one
+asked for.
 Second the tick's log event, which is the operator's whole view of the
 strategy -- a perp rejection and the sent order's cloid exist nowhere else, so
 a refactor that drops either from the event loses them entirely.
@@ -51,6 +52,7 @@ from delta_neutral_alpha.alpha_bot import (
     margin_step,
     read_fields,
     skipped_tick_fields,
+    smallest_fundable_usd,
     tick_fields,
 )
 from delta_neutral_alpha.config import AppConfig, load_config
@@ -62,11 +64,12 @@ from delta_neutral_alpha.core_venue import (
     cloid_hex,
 )
 from delta_neutral_alpha.core_venue_vault import (
+    CORE_ACTIVATION_FEE_USD,
     CorePendingState,
     CoreSpotUsdc,
     CoreVenueVault,
 )
-from delta_neutral_alpha.logging_config import get_logger
+from delta_neutral_alpha.logging_config import get_logger, usd_to_str
 from delta_neutral_alpha.perp_leg import PerpLeg, PerpStepReport
 from delta_neutral_alpha.sent_tx import SentTx
 from delta_neutral_alpha.spot_leg import StepReport
@@ -620,14 +623,7 @@ def test_a_sent_move_ends_the_tick_before_the_legs(
     assert core.refreshes == 0
 
 
-SCENARIOS_WITH_MARGIN = [
-    row
-    for row in MARGIN_SCENARIOS
-    if Decimal(str(row.values[SCENARIO_COLUMNS.index("margin")])) > 0
-]
-
-
-@pytest.mark.parametrize(SCENARIO_COLUMNS, SCENARIOS_WITH_MARGIN)
+@pytest.mark.parametrize(SCENARIO_COLUMNS, MARGIN_SCENARIOS)
 def test_the_tick_walks_the_scenarios(
     margin: str,
     core_free: str,
@@ -637,8 +633,8 @@ def test_the_tick_walks_the_scenarios(
     usd: str,
 ) -> None:
     """The pure step's scenarios through the real tick: the tick hands
-    `margin_step` its own reads. A row with no margin needs a bot that funds
-    a fresh vault, which the funded check refuses."""
+    `margin_step` its own reads. The rows with no margin are a fresh vault,
+    which the tick funds."""
     strategy, _, _, core = margin_setup(margin, core_free, idle, target)
     report = strategy.tick()
     assert not isinstance(report, SkippedTick)
@@ -653,7 +649,7 @@ def test_the_tick_walks_the_scenarios(
 
 @pytest.mark.parametrize(
     SCENARIO_COLUMNS,
-    [row for row in SCENARIOS_WITH_MARGIN if str(row.id).endswith("waits-for-sale")],
+    [row for row in MARGIN_SCENARIOS if str(row.id).endswith("waits-for-sale")],
 )
 def test_a_shortfall_with_no_move_sells_spot_for_it(
     margin: str,
@@ -672,6 +668,218 @@ def test_a_shortfall_with_no_move_sells_spot_for_it(
     assert report.margin.step.direction == "none"
     [(target_ubtc, _)] = spot.targets
     assert int(target_ubtc) < int(report.reads.held_ubtc)
+
+
+# --- funding a fresh vault --------------------------------------------------
+
+
+def fresh_vault(
+    margin: str | Decimal, core_free: str | Decimal, idle: str | Decimal
+) -> tuple[AlphaBot, StubSpotLeg, StubVenue, StubCoreAccount]:
+    """A vault holding no UBTC and no short, with `margin`, free Core spot
+    USDC `core_free` and idle USDC `idle` (USD)."""
+    spot = StubSpotLeg(idle_usdc=int(Decimal(idle) * _USDC), position=0)
+    venue = StubVenue(account_value=Decimal(margin))
+    core = StubCoreAccount(
+        core_usdc=CoreSpotUsdc(total=Decimal(core_free), hold=Decimal(0))
+    )
+    return bot(spot, venue, core), spot, venue, core
+
+
+def test_a_freshly_funded_vault_trades() -> None:
+    """The `fresh-done` row of `MARGIN_SCENARIOS`: after the two moves (and
+    Core's $1 activation fee) the margin step has nothing to do, and the legs
+    run on the funded account, the spot leg buying."""
+    strategy, spot, _, _ = fresh_vault("99", "0", "500")
+    report = ran(strategy)
+    assert report.margin.step.direction == "none"
+    assert report.spot_held_by is None
+    [(target_ubtc, _)] = spot.targets
+    assert int(target_ubtc) > 0
+
+
+MOVE_FLOOR_USD = config().min_trade_usd
+SMALLEST_FUNDABLE_USD = smallest_fundable_usd(
+    MOVE_FLOOR_USD, MARGIN_LEVERAGE, Decimal(0)
+)
+CENT = Decimal("0.01")
+
+
+def hint_figure(core_free: Decimal) -> str:
+    """The capital `unfunded_hint` names for `core_free` on Core spot, as a
+    regex."""
+    usd = smallest_fundable_usd(MOVE_FLOOR_USD, MARGIN_LEVERAGE, core_free)
+    return re.escape(f"reaches ${usd_to_str(usd)}")
+
+
+@pytest.mark.parametrize(
+    ("idle", "funded"),
+    [(SMALLEST_FUNDABLE_USD, True), (SMALLEST_FUNDABLE_USD - CENT, False)],
+    ids=["smallest", "a-cent-less"],
+)
+def test_the_smallest_vault_the_tick_funds(idle: Decimal, funded: bool) -> None:
+    """At `smallest_fundable_usd` the move to perp, the refill less the
+    activation fee, reaches the floor. A cent below, the refill goes, the
+    move does not, and the tick stops at the unfunded account, naming the
+    capital it needs now that USDC waits on Core spot."""
+    strategy, _, _, core = fresh_vault("0", "0", idle)
+    assert isinstance(strategy.tick(), MarginMoveTick)
+    [(direction, refill)] = core.transfers
+    assert direction == "to_core"
+
+    parked = refill - CORE_ACTIVATION_FEE_USD
+    strategy, _, _, core = fresh_vault("0", parked, idle - refill)
+    if funded:
+        assert isinstance(strategy.tick(), MarginMoveTick)
+        assert core.transfers == [("to_perp", parked)]
+    else:
+        with pytest.raises(CoreVenueError, match=hint_figure(parked)):
+            strategy.tick()
+        assert core.transfers == []
+
+
+@pytest.mark.parametrize(
+    ("idle", "funded"),
+    [(Decimal(85), True), (Decimal(85) - CENT, False)],
+    ids=["named-figure", "a-cent-less"],
+)
+def test_usdc_left_on_core_spot_raises_the_capital_needed(
+    idle: Decimal, funded: bool
+) -> None:
+    """With $5 waiting on Core spot, the refill is `M` less those $5, so the
+    vault needs (L + 1) x (floor + $5) = $90: the figure the error names.
+    At $90 the refill goes; a cent below, nothing moves."""
+    parked = Decimal(5)
+    strategy, _, _, core = fresh_vault("0", parked, idle)
+    if funded:
+        assert isinstance(strategy.tick(), MarginMoveTick)
+        assert core.transfers == [("to_core", MOVE_FLOOR_USD)]
+    else:
+        with pytest.raises(CoreVenueError, match=hint_figure(parked)):
+            strategy.tick()
+        assert core.transfers == []
+
+
+@pytest.mark.parametrize(
+    ("idle", "refills"),
+    [
+        ((MARGIN_LEVERAGE + 1) * MOVE_FLOOR_USD, True),
+        ((MARGIN_LEVERAGE + 1) * MOVE_FLOOR_USD - CENT, False),
+    ],
+    ids=["floor-refill", "a-cent-less"],
+)
+def test_a_fresh_vault_refills_once_its_margin_target_reaches_the_floor(
+    idle: Decimal, refills: bool
+) -> None:
+    """The refill is `M` = `D` / (`MARGIN_LEVERAGE` + 1), so it reaches the
+    floor from (`MARGIN_LEVERAGE` + 1) floors of capital; below, nothing
+    moves and the tick stops at once."""
+    strategy, _, _, core = fresh_vault("0", "0", idle)
+    if refills:
+        assert isinstance(strategy.tick(), MarginMoveTick)
+        assert core.transfers == [("to_core", MOVE_FLOOR_USD)]
+    else:
+        with pytest.raises(CoreVenueError, match="moves nothing"):
+            strategy.tick()
+        assert core.transfers == []
+
+
+def test_negative_equity_refills_the_whole_shortfall() -> None:
+    """A liquidation can leave the account below zero: the refill covers
+    `M` and the deficit, and the tick does not stop."""
+    strategy, _, _, core = fresh_vault("-1", "0", "600")
+    assert isinstance(strategy.tick(), MarginMoveTick)
+    # D = $599, M = $599 / 6, the shortfall M + $1, floored to 6 decimals.
+    assert core.transfers == [("to_core", Decimal("100.833333"))]
+
+
+@pytest.mark.parametrize(
+    ("margin", "idle"),
+    [("0", "0"), ("0", "5"), ("-1", "0")],
+    ids=["empty", "idle-under-floor", "negative-equity"],
+)
+def test_an_unfunded_account_with_nothing_to_move_stops_before_the_legs(
+    margin: str, idle: str
+) -> None:
+    """An order on an unfunded account fails on Core a block later, where
+    nothing on HyperEVM reports it: the tick raises after its reads."""
+    strategy, spot, venue, core = fresh_vault(margin, "0", idle)
+    with pytest.raises(CoreVenueError, match="no funded margin"):
+        strategy.tick()
+    assert spot.calls == SPOT_READS
+    assert venue.orders == []
+    assert core.transfers == []
+    assert core.refreshes == 0
+
+
+def test_an_unfunded_account_holding_ubtc_stops_with_a_deposit_hint() -> None:
+    """A liquidated short: $600 of UBTC, no USDC to move. The tick stops
+    before the spot leg could sell, and the error asks for one move's worth
+    of USDC (the $10 floor + the $1 activation fee), not for a larger vault."""
+    strategy, spot, venue, core = margin_setup("0", "0", "0")
+    with pytest.raises(
+        CoreVenueError, match=r"does not sell the vault's .* UBTC.* at least \$11\.00"
+    ):
+        strategy.tick()
+    assert spot.calls == SPOT_READS
+    assert venue.orders == []
+    assert core.transfers == []
+
+
+@pytest.mark.parametrize(
+    ("core_free", "idle", "target", "direction", "usd"),
+    [
+        ("0", "600", Fraction(100), "to_core", "100"),
+        ("99", "500", Fraction(599, 6), "to_perp", "99"),
+    ],
+    ids=["fresh-refill", "fresh-move"],
+)
+def test_a_refused_move_on_an_unfunded_account_stops_before_the_legs(
+    core_free: str,
+    idle: str,
+    target: Fraction,
+    direction: MarginDirection,
+    usd: str,
+) -> None:
+    """With nothing funded, the legs cannot run as they do after a refused
+    move on a funded account. `do_fusion` raises, and the one event is the
+    tick's own, with its reads and the refused move: the raise comes before
+    `do_fusion` could log the tick."""
+    strategy, spot, venue, core = margin_setup(
+        "0",
+        core_free,
+        idle,
+        target,
+        transfer_raises=CoreVenueError("guard says no"),
+    )
+    with (
+        capture_logs() as logs,
+        pytest.raises(
+            CoreVenueError, match="refused: guard says no. The next tick tries it"
+        ),
+    ):
+        strategy.do_fusion()
+    [entry] = logs
+    assert entry["event"] == "tick stopped: unfunded Core account"
+    assert entry["log_level"] == "error"
+    assert entry["margin_usd"] == "0.00"
+    assert entry["margin_direction"] == direction
+    assert entry["margin_error"] == "guard says no"
+    assert core.transfers == [(direction, Decimal(usd))]
+    assert spot.calls == SPOT_READS
+    assert venue.orders == []
+    assert core.refreshes == 0
+
+
+def test_an_uncertain_move_on_an_unfunded_account_ends_the_tick() -> None:
+    """The move may still land and fund the account: no raise, and the
+    next ticks skip while it is pending."""
+    strategy, _, _, _ = margin_setup(
+        "0", "0", "600", transfer_raises=CoreVenueUncertainError("gateway 502")
+    )
+    report = strategy.tick()
+    assert isinstance(report, MarginMoveTick)
+    assert report.margin.uncertain
 
 
 @pytest.mark.parametrize(
@@ -974,28 +1182,18 @@ def test_a_skipped_tick_reads_no_core_spot_usdc() -> None:
     assert core.read_methods == ["pending_state"]
 
 
-def test_the_funded_check_runs_before_anything_is_read_or_sent() -> None:
-    """Every tick, not only at startup: it catches the margin account being
-    drained mid-run, which would otherwise surface as a rejected order."""
-    venue = StubVenue(account_value=Decimal(0))
-    spot = StubSpotLeg(idle_usdc=100 * _USDC)
-    core = StubCoreAccount()
-    with pytest.raises(CoreVenueError, match="no funded Core account"):
-        bot(spot, venue, core).tick()
-    assert spot.calls == []
-    assert venue.orders == []
-    assert core.transfers == []
-    assert core.read_methods == ["pending_state"]
-
-
-def test_the_funded_check_runs_on_every_tick_not_just_the_first() -> None:
+def test_an_account_drained_between_ticks_stops_the_next_tick() -> None:
+    """The funded check runs every tick, so it also catches an account
+    drained mid-run. The $5 idle is under the floor of one move, so nothing
+    can refund it."""
     venue = StubVenue()
-    spot = StubSpotLeg(idle_usdc=100 * _USDC)
-    strategy = bot(spot, venue)
-    strategy.tick()
-    strategy.tick()
-    account_value_reads = [r for r in venue.reads if r.method == "account_value"]
-    assert len(account_value_reads) == 2
+    strategy = bot(StubSpotLeg(idle_usdc=5 * _USDC), venue)
+    ran(strategy)
+    orders = len(venue.orders)
+    venue.account_value_usd = Decimal(0)
+    with pytest.raises(CoreVenueError, match="no funded margin"):
+        strategy.tick()
+    assert len(venue.orders) == orders
 
 
 def test_the_hedge_is_sized_from_the_realized_spot_position() -> None:
@@ -1801,11 +1999,11 @@ def test_an_isolated_short_stops_the_tick_before_the_spot_leg_trades() -> None:
     assert venue.orders == []
 
 
-def test_start_refuses_an_unfunded_account() -> None:
-    venue = StubVenue(account_value=Decimal(0))
-    with capture_logs() as logs, pytest.raises(CoreVenueError, match="no funded"):
-        bot(StubSpotLeg(), venue).start()
-    assert logs == []
+@pytest.mark.parametrize(("value", "logged"), [("0", "0.00"), ("-1", "-1.00")])
+def test_start_logs_an_unfunded_account(value: str, logged: str) -> None:
+    """The tick funds it; startup only shows it."""
+    entry = started(StubVenue(account_value=Decimal(value)))
+    assert entry["margin_usd"] == logged
 
 
 # --- the signer's gas, checked once at startup -------------------------------

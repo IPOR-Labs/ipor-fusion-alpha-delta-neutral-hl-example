@@ -172,7 +172,10 @@ setting.
   ($5), `PERP_MIN_TRADE_USD` ($10). The margin step's moves use the
   larger of the two floors as well, so a larger floor also leaves a larger
   margin shortfall unmoved: at most 2 x that floor + the spot floor ($25
-  with these values; the comment above the floors in `config.py`).
+  with these values; the comment above the floors in `config.py`). It
+  also raises the smallest vault the bot can fund
+  (`alpha_bot.smallest_fundable_usd`, $66 with these values for a fresh
+  account; more once a first move has left USDC on Core spot).
 - `PLASMA_VAULT_ADDRESS` is also `PerpLegConfig.address`: the vault is
   its own Hyper Core account.
 - Check across settings (`AppConfig.__post_init__`): `MAX_STEP_USD` below
@@ -243,8 +246,8 @@ changing the strategy. What a tick does, step by step, is in
   builds the spot leg for both, and `core_venue_from_config` the one venue
   that is both the perp leg's and the Core account. `read_status` makes
   the tick's reads in the tick's order, the pending state first, but
-  neither stops at a pending action nor refuses an unfunded account
-  (`PerpLeg.account_value` in place of `require_funded`): it shows them.
+  neither stops at a pending action nor at an unfunded account it cannot
+  fund (step 6): it shows them.
   It takes the venue as `CoreAccountReads`, so pyright refuses a send
   through `core` there. Both turn the reads into a `TickReads` through
   `tick_reads` (targets and delta included), and `status --json` takes
@@ -299,8 +302,10 @@ changing the strategy. What a tick does, step by step, is in
   `MarginMoveTick`): it makes a Core action pending, so the legs would
   only fail. A refused move (`CoreVenueError`) is reported in
   `MarginStepReport.error`, as a failed refresh is, and the tick goes on
-  with spot increases held back (below). A refused refill blocks the move
-  to perp, with no fallback. `margin_step`'s docstring gives the reasons.
+  with spot increases held back (below), unless the account is unfunded:
+  then the tick raises (`AlphaBot.tick` below). A refused refill blocks
+  the move to perp, with no fallback. `margin_step`'s docstring gives the
+  reasons.
 - The spot leg may not outrun the hedge or the margin: an increase waits
   while the margin move is refused, or while the spot is ahead by more
   than `AppConfig.max_hedge_lag_usd`. That is the perp leg's
@@ -402,17 +407,25 @@ When changing how the bot hedges.
   (`VenuePerpPosition.leverage`), None when flat. The bot never sets it, so
   it behaves the same on a vault's Core account, where CoreWriter has no
   action for it.
-- `PerpLeg.require_funded`: the account's USD value, or `CoreVenueError`
-  when it is not funded (`core_venue.is_funded`). Meant for every tick: it
-  also catches an account drained mid-run. `PerpLeg.account_value` is the
-  same read without the check, for a display.
+- `PerpLeg.account_value`: the account's USD value, signed; 0 or below
+  when it is not funded (`core_venue.is_funded`).
 - `PerpLegConfig.address` must be the account the venue writes on (for
   the alpha bot, the vault); the constructor checks it.
 - `PerpLeg.funding_received(since_ms)`: the funding payments on the leg's
   coin and account since `since_ms` (epoch milliseconds, inclusive), as
   `FundingEntry` values. The tick does not read it.
-- `AlphaBot.tick` calls `require_funded` and `read_short_btc` every tick;
-  `AlphaBot.start` calls both once and logs `read_leverage`.
+- `AlphaBot.tick` calls `account_value` and `read_short_btc` every tick;
+  after its margin step, it raises `CoreVenueError` on an unfunded account
+  when no move is under way (`unfunded_message`): an order there fails on
+  Core a block later, unseen from HyperEVM. It logs `tick stopped:
+  unfunded Core account` first, with the `tick` event's keys
+  (`margin_step_fields`), since `do_fusion` never logs a raising tick.
+  The error and `vault-admin status`'s warning end with the same hint
+  (`unfunded_hint`), but for a refused move and for UBTC held with no
+  USDC to move, which get advice of their own. The check runs every tick,
+  so it also catches an account drained mid-run. `AlphaBot.start` calls
+  both once and logs `read_leverage` and the account value, 0 or below
+  while unfunded: the ticks fund it.
 
 ## The Hyper Core venue
 

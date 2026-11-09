@@ -229,25 +229,9 @@ class CoreVenueUncertainError(CoreVenueError):
     that assumes either."""
 
 
-def require_funded(value: Decimal, address: str) -> Decimal:
-    """Assert `value`, the account value of `address`, is funded, returning it.
-
-    Call this at startup, before anything is signed, and every tick. An
-    address with no Core account (never funded, or not the account that
-    holds the margin) reads as a zero rather than an error, and an order
-    for it is queued on HyperEVM but fails on Core a block later, where
-    nothing on HyperEVM reports it. This turns it into one clear failure at
-    the point where the address is still in view."""
-    if not is_funded(value):
-        raise CoreVenueError(
-            f"{address} has no funded Core account (account_value {value}); "
-            f"deposit margin to its Perps balance first, and check this is the "
-            f"account that holds it"
-        )
-    return value
-
-
 def is_funded(account_value: Decimal) -> bool:
     """Whether a Core account value counts as funded; signed, so an account in
-    negative equity is not."""
+    negative equity is not. An address with no Core account (never funded,
+    or not the account that holds the margin) reads as a zero, not an
+    error."""
     return account_value > 0

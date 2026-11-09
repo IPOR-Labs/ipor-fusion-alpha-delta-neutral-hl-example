@@ -47,6 +47,7 @@ from delta_neutral_alpha.alpha_bot import (
     skipped_tick_fields,
     tick_fields,
     tick_reads,
+    unfunded_hint,
 )
 from delta_neutral_alpha.config import (
     ConfigError,
@@ -1283,7 +1284,7 @@ def test_the_core_action_line_is_none_unless_pending(
     ("margin", "pending", "warned"),
     [
         ("0", NOT_PENDING, True),
-        # Negative equity is unfunded too, as `require_funded` sees it.
+        # Negative equity is unfunded too, as `is_funded` sees it.
         ("-1", NOT_PENDING, True),
         # The pending action may be the transfer that funds the account.
         ("0", PENDING_TRANSFER, False),
@@ -1294,7 +1295,11 @@ def test_an_unfunded_core_account_is_warned_about_unless_an_action_is_pending(
     margin: str, pending: CorePendingState, warned: bool
 ):
     read = status(0, "0", margin=Decimal(margin), pending=pending)
-    assert (unfunded_warning(read) is not None) is warned
+    floor = tick_config().min_trade_usd
+    warning = unfunded_warning(read, floor)
+    assert (warning is not None) is warned
+    if warning is not None:
+        assert warning.endswith(unfunded_hint(floor, read.reads.core_usdc.free))
 
 
 @pytest.mark.parametrize(
@@ -1760,8 +1765,8 @@ def test_status_reads_what_the_tick_reads():
 
 def test_status_reads_the_pending_action_the_tick_stops_at():
     """The vault's first transfer to Core, still pending: the tick stops at
-    it, and would refuse the unfunded account next; status shows both, and
-    the legs as they stand while it waits."""
+    it, and would fund the unfunded account or stop at it next; status shows
+    both, and the legs as they stand while it waits."""
     skipped = bot(StubSpotLeg(), core=StubCoreAccount(PENDING_TRANSFER)).tick()
     venue = StubVenue(account_value=Decimal(0), position=short_position("0.0002"))
     read = read_stub_status(venue=venue, core=StubCoreAccount(PENDING_TRANSFER))

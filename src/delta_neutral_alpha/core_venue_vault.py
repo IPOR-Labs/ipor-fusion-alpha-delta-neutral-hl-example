@@ -116,6 +116,10 @@ _READER = HyperCoreReader()
 # Stateless: the vault delegatecalls it, so one deployment serves every vault.
 _PENDING_READER = HYPERCORE_PENDING_READERS[ChainId(hyperevm.CHAIN_ID)]
 
+# What Core keeps of a fresh account's first transfer to Core spot
+# (`CoreVenueVault.transfer_to_core`; measured on mainnet).
+CORE_ACTIVATION_FEE_USD = Decimal(1)
+
 
 @dataclass(frozen=True)
 class CorePendingState:
@@ -515,8 +519,8 @@ class CoreVenueVault:
         before anything is sent.
 
         Core credits the transfer a block or more later. A fresh Core account
-        pays a 1 USDC activation fee out of its first transfer (measured on
-        mainnet); the fuse's expected credit allows for it. Until the credit
+        pays `CORE_ACTIVATION_FEE_USD` out of its first transfer; the fuse's
+        expected credit allows for it. Until the credit
         shows on Core spot, or the transfer times out, the vault's action is
         pending (`pending_state`): its `execute` and `updateMarketsBalances`
         revert."""

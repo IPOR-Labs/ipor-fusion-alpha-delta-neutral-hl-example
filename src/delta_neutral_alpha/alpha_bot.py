@@ -29,7 +29,9 @@ to Core spot, or Core spot to the perp margin), at most one move per tick.
 A sent move makes a Core action pending, so it ends the tick; the next
 ticks skip until it settles, then the legs run. A refused move lets the
 legs run, but holds spot increases back: the spot, and with it the short,
-must not grow against a margin that cannot.
+must not grow against a margin that cannot. A fresh vault's account is
+funded the same way, from its idle USDC; while the account is unfunded and
+no move is under way, the tick raises before the legs.
 """
 
 from __future__ import annotations
@@ -48,8 +50,10 @@ from delta_neutral_alpha.core_venue import (
     CoreVenueError,
     CoreVenueUncertainError,
     cloid_hex,
+    is_funded,
 )
 from delta_neutral_alpha.core_venue_vault import (
+    CORE_ACTIVATION_FEE_USD,
     CorePendingState,
     CoreSpotUsdc,
     CoreVenueVault,
@@ -221,6 +225,80 @@ class MarginStepReport:
         """A sent or uncertain move: the vault's Core action can be pending,
         and then its `execute` reverts for everyone."""
         return self.sent is not None or self.uncertain
+
+
+def smallest_fundable_usd(
+    floor: Decimal, margin_leverage: int, core_free_usd: Decimal
+) -> Decimal:
+    """The deployable capital `D` from which the margin step funds an unfunded
+    Core account holding `core_free_usd` on Core spot; `floor` is the move
+    floor (`AppConfig.min_trade_usd`), L the leverage.
+
+    A fresh account (nothing on Core spot): the first move takes `M` =
+    `D` / (L + 1) to Core spot, which keeps `CORE_ACTIVATION_FEE_USD` of it;
+    the second moves the rest to perp and must reach the floor, so `D` >=
+    (L + 1) x (floor + fee). Below that, from (L + 1) x floor, the first move
+    goes and the second does not: the USDC waits on Core spot. With USDC
+    there already, the refill is `M` less it and must reach the floor, so
+    `D` >= (L + 1) x (floor + `core_free_usd`). The larger of the two
+    covers both cases; it overstates for an account that already paid the
+    fee and holds less than it."""
+    return (margin_leverage + 1) * (floor + max(core_free_usd, CORE_ACTIVATION_FEE_USD))
+
+
+_CHECK_VAULT_ADDRESS_HINT = "Check also that PLASMA_VAULT_ADDRESS names the vault."
+
+
+def unfunded_hint(floor: Decimal, core_free_usd: Decimal) -> str:
+    """What an operator does about an unfunded Core account holding
+    `core_free_usd` on Core spot; the tick's error and `vault-admin
+    status`'s warning both end with it."""
+    smallest = smallest_fundable_usd(floor, MARGIN_LEVERAGE, core_free_usd)
+    return (
+        f"The alpha bot funds it from the vault's USDC once the vault's capital "
+        f"reaches ${usd_to_str(smallest)}, and stops before the legs "
+        f"otherwise. {_CHECK_VAULT_ADDRESS_HINT}"
+    )
+
+
+def unfunded_message(
+    reads: TickReads, margin: MarginStepReport, floor: Decimal, ubtc_decimals: int
+) -> str:
+    """Why the tick stops on an unfunded margin account (`reads.margin_usd`,
+    0 or below), with what its margin step did instead of funding it;
+    `floor` as in `unfunded_hint`.
+
+    The advice depends on why. A refused move: its reason, as capital is not
+    the problem. UBTC held and no USDC to move (a liquidated short): the
+    vault is large enough, and a deposit of one move's worth funds the
+    margin and lets the legs sell the excess UBTC on later ticks. Otherwise
+    the vault is too small: `unfunded_hint`'s capital figure."""
+    margin_usd = usd_to_str(reads.margin_usd)
+    head = (
+        f"the vault's Core account has no funded margin (account value ${margin_usd})"
+    )
+    if margin.error is not None:
+        return (
+            f"{head}, and the margin step's {margin.step.direction} move of "
+            f"${usd_to_str(margin.step.usd)} was refused: {margin.error}. The "
+            f"next tick tries it again; act on the refusal. "
+            f"{_CHECK_VAULT_ADDRESS_HINT}"
+        )
+    no_move = (
+        "the margin step moves nothing: the vault's USDC, on HyperEVM or on "
+        "Core spot, is under the floor of one move"
+    )
+    if int(reads.held_ubtc) == 0:
+        hint = unfunded_hint(floor, reads.core_usdc.free)
+        return f"{head}, and {no_move}. {hint}"
+    held = units_to_str(int(reads.held_ubtc), ubtc_decimals)
+    deposit = usd_to_str(floor + CORE_ACTIVATION_FEE_USD)
+    return (
+        f"{head}, and {no_move}; the alpha bot does not sell the vault's "
+        f"{held} UBTC while the account is unfunded. Deposit at least "
+        f"${deposit} of USDC to the vault: the alpha bot moves it to the margin "
+        f"and rebalances from there. {_CHECK_VAULT_ADDRESS_HINT}"
+    )
 
 
 @dataclass(frozen=True)
@@ -612,15 +690,35 @@ def tick_fields(
     and fills all three; a `MarginMoveTick` stopped at its margin step and
     logs the third group's keys as None, so every tick event that ran past
     step 1 has the same keys."""
-    after_margin: dict[str, object]
-    if isinstance(report, MarginMoveTick):
-        after_margin = {key: None for key in _AFTER_MARGIN_FIELDS}
-    else:
-        after_margin = _after_margin_fields(report, spot_decimals)
+    after_margin = (
+        None
+        if isinstance(report, MarginMoveTick)
+        else _after_margin_fields(report, spot_decimals)
+    )
+    return margin_step_fields(
+        report.reads, report.margin, after_margin, spot_decimals, usdc_decimals
+    )
+
+
+def margin_step_fields(
+    reads: TickReads,
+    margin: MarginStepReport,
+    after_margin: dict[str, object] | None,
+    spot_decimals: int,
+    usdc_decimals: int,
+) -> dict[str, object]:
+    """`tick_fields`' three groups from their parts; `after_margin` None:
+    nothing ran after the margin step, and its keys are logged as None. The
+    tick's stop on an unfunded account logs these too, so its event has the
+    `tick` event's keys."""
     return {
-        **read_fields(report.reads, spot_decimals, usdc_decimals),
-        **_margin_fields(report.margin),
-        **after_margin,
+        **read_fields(reads, spot_decimals, usdc_decimals),
+        **_margin_fields(margin),
+        **(
+            after_margin
+            if after_margin is not None
+            else {key: None for key in _AFTER_MARGIN_FIELDS}
+        ),
     }
 
 
@@ -819,15 +917,17 @@ class AlphaBot:
     def start(self) -> None:
         """The once-only startup work, before the scheduler takes over.
 
-        Checks the margin account is funded and the hedge is one the perp leg
-        trades (a short on cross margin, or flat), then logs the short and the
-        leverage the venue holds it at, None while flat."""
-        self._perp.require_funded()
+        Checks the hedge is one the perp leg trades (a short on cross margin,
+        or flat), then logs the short, the leverage the venue holds it at
+        (None while flat) and the margin: 0 or below while the account is
+        unfunded, which the ticks fund (step 6)."""
         short_btc = self._perp.read_short_btc()
+        margin_usd = self._perp.account_value()
         self.logger.info(
             "bot started",
             coin=self._config.perp.coin,
             short_btc=format_btc(short_btc),
+            margin_usd=usd_to_str(margin_usd),
             leverage=self._perp.read_leverage(),
             account=self._config.perp.address,
             max_step_usd=usd_to_str(self._config.max_step_usd),
@@ -842,15 +942,15 @@ class AlphaBot:
         """One convergent pass over the margin and both legs.
 
         1. stop here if the vault has a Core action pending;
-        2. read the Core account: assert its margin is funded, read its spot
-           USDC;
+        2. read the Core account: its margin and its spot USDC;
         3. read the hedge;
         4. read the vault -- idle USDC, spot position, price;
         5. compute the targets by the margin rule (`capital_targets`) and the
            unhedged delta; steps 2-5 make the tick's `TickReads`;
         6. move USDC towards the margin target (`margin_step`), at most one
            move; stop here if a move was sent or its outcome is unknown
-           (`MarginMoveTick`);
+           (`MarginMoveTick`); raise if no move is under way and the margin
+           account is still unfunded;
         7. hold a spot increase back if step 6's move was refused or the
            hedge is too far behind;
         8. step the spot leg toward it;
@@ -873,14 +973,13 @@ class AlphaBot:
         if pending.is_action_pending:
             return SkippedTick(pending=pending)
 
-        # Step 2. Read the Core account. Its margin must be funded, checked
-        # every tick, not only at startup: the same read that catches a wrong
-        # or never-funded account also catches it being drained mid-run.
-        # Then its USDC on Core spot: deposited to Core, not yet margin.
+        # Step 2. Read the Core account: its margin, signed, and its USDC on
+        # Core spot, deposited to Core but not yet margin. A margin of 0 or
+        # below is an unfunded account, which step 6 funds or stops at.
         # Either read failing raises, as step 1's does: nothing has been sent
         # yet, and a failed read here is almost always the RPC or Core
         # failing, which step 3's reads go through too.
-        margin_usd = self._perp.require_funded()
+        margin_usd = self._perp.account_value()
         core_usdc = self._core.core_usdc()
 
         # Step 3. Read the hedge.
@@ -911,9 +1010,9 @@ class AlphaBot:
         # settles the vault's `execute` reverts for every caller, so the
         # tick ends here; so does a move whose outcome is unknown, which may
         # still land. The next ticks skip at step 1 until it settles, the
-        # hedge included. A refused move is reported, and the tick goes on:
-        # a move refused every tick must not freeze the legs. Step 7 holds
-        # spot increases back meanwhile.
+        # hedge included. On a funded account a refused move is reported,
+        # and the tick goes on: a move refused every tick must not freeze the
+        # legs. Step 7 holds spot increases back meanwhile.
         idle_usd = Fraction(int(idle_usdc), 10**self._config.spot.usdc_decimals)
         margin = self._move_margin(
             margin_step(
@@ -926,6 +1025,31 @@ class AlphaBot:
         )
         if margin.may_be_pending:
             return MarginMoveTick(reads=reads, margin=margin)
+        # No move is under way, so the margin is what the legs trade on. On
+        # an unfunded account an order fails on Core a block later, where
+        # nothing on HyperEVM reports it: stop here instead. The check runs
+        # every tick, so it also catches an account drained mid-run. The
+        # raise ends the tick before `do_fusion` logs it, so the reads and
+        # the margin step (a refused move's error) are logged here.
+        if not is_funded(reads.margin_usd):
+            self.logger.error(
+                "tick stopped: unfunded Core account",
+                **margin_step_fields(
+                    reads,
+                    margin,
+                    None,
+                    self._config.spot.ubtc_decimals,
+                    self._config.spot.usdc_decimals,
+                ),
+            )
+            raise CoreVenueError(
+                unfunded_message(
+                    reads,
+                    margin,
+                    self._config.min_trade_usd,
+                    self._config.spot.ubtc_decimals,
+                )
+            )
 
         # Step 7. Hold a spot increase back if step 6's move was refused or
         # the hedge is too far behind.
@@ -1044,9 +1168,11 @@ class AlphaBot:
         than have this loop invent a recovery it has not been designed for.
         A failed margin move, the perp leg's rejections and a failed refresh
         do not raise -- they arrive as `error` on the report and are logged in
-        the event below. A tick ended by its margin step logs the same
-        `tick` event, its leg and refresh fields None. A skipped tick logs an event
-        of its own, so a filter on `tick` sees only ticks that ran."""
+        the event below -- except on an unfunded Core account: there `tick`
+        logs `tick stopped: unfunded Core account` and raises. A tick ended by
+        its margin step logs the same `tick` event, its leg and refresh fields
+        None. A skipped tick logs an event of its own, so a filter on `tick`
+        sees only ticks that ran."""
         report = self.tick()
         if isinstance(report, SkippedTick):
             self.logger.info(

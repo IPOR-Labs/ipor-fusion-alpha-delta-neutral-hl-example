@@ -89,16 +89,26 @@ Refused at startup:
   other account and no other key: an order is the vault's `execute`,
   signed by the alpha bot signer, so both legs go through `PROVIDER_URL`.
 - The margin is the vault account's Perps balance. Hyper Core keeps Spot
-  and Perps balances apart; USDC in Spot does not count. Startup, and every
-  tick, stop if the Perps account value is 0.
-- The alpha bot tops the margin up from the vault's USDC (tick step 6,
-  [Running](#running)), but only on a funded account: before the first
-  run, move a first margin yourself with the vault's deposit and margin
-  fuses (`execute` as the alpha bot signer; no `vault-admin` command does
-  it). **Planned:** the alpha bot funds a fresh vault's account too. The
-  short's notional follows the vault's spot position (see
-  [Running](#running)); it needs at least notional / leverage of margin,
-  plus room for BTC to rise.
+  and Perps balances apart; USDC in Spot does not count.
+- The alpha bot moves the margin from the vault's USDC (tick step 6,
+  [Running](#running)), a fresh vault's first margin included: deposit
+  USDC to the vault and start the bot. The short's notional follows the
+  vault's spot position (see [Running](#running)); it needs at least
+  notional / leverage of margin, plus room for BTC to rise.
+- The smallest vault the alpha bot can fund: deployable capital `D` of
+  (`MARGIN_LEVERAGE` + 1) x (`PERP_MIN_TRADE_USD` +
+  `CORE_ACTIVATION_FEE_USD`), with `MARGIN_LEVERAGE` (5),
+  `PERP_MIN_TRADE_USD` ($10) and `CORE_ACTIVATION_FEE_USD` ($1): $66.
+  The first move takes `M` = `D` / (`MARGIN_LEVERAGE` + 1) to Core spot,
+  Core keeps the fee, and the rest must reach `PERP_MIN_TRADE_USD` to
+  move to perp.
+- Below that, from (`MARGIN_LEVERAGE` + 1) x `PERP_MIN_TRADE_USD` ($60),
+  the first move goes and the second does not. The USDC stays on Core
+  spot (the bot never moves USDC back from Core), and every tick stops at
+  the unfunded account. The vault then needs (`MARGIN_LEVERAGE` + 1) x
+  (`PERP_MIN_TRADE_USD` + that USDC) of capital, about $119 for a $9.83
+  remainder: the next refill is `M` less that USDC, and must itself reach
+  the floor. The error and `vault-admin status` name the figure.
 - The alpha bot does not set the leverage: it is whatever the vault's
   account holds for BTC on Hyper Core, Core's default, since CoreWriter has
   no action to change it. `bot started` logs it as `leverage` (null while
@@ -195,10 +205,11 @@ and the rest at any time.
     the layout stays the same.
     Sends nothing: safe beside a running alpha bot.
     - `margin`: the vault's Core account value; unfunded at `$0.00` or
-      below (negative equity, shown as `-$1.00`). The tick refuses an
-      unfunded account; `status` shows it, and prints a `WARNING:` on
-      stderr when no Core action is pending either (a pending one may be
-      the transfer that funds it): the account was never funded, or
+      below (negative equity, shown as `-$1.00`). The tick funds an
+      unfunded account from the vault's USDC, or stops at it (tick step
+      6); `status` shows it, and prints a `WARNING:` on stderr when no
+      Core action is pending either (a pending one may be the transfer
+      that funds it): the account was never funded, or
       `PLASMA_VAULT_ADDRESS` names another vault.
     - `core spot`: the vault's USDC on Hyper Core's spot side: deposited
       from HyperEVM, not yet moved to the perp margin (Core keeps the two
@@ -461,10 +472,10 @@ Start the alpha bot; what startup checks; what a tick does and logs.
      `SCHEDULE_INTERVAL_SECONDS`), plus each trade's `spot_gas_used` and
      `perp_gas_used` and each margin move's `margin_gas_used`; watch
      `balance_hype` across restarts, or the signer's balance directly;
-  4. check the margin account is funded, and that the BTC position is a
-     short on cross margin, or flat; log `bot started`, with the short
-     (`short_btc`) and the leverage it is held at (`leverage`, null while
-     flat).
+  4. check that the BTC position is a short on cross margin, or flat; log
+     `bot started`, with the short (`short_btc`), the leverage it is held
+     at (`leverage`, null while flat) and the Core account's value
+     (`margin_usd`; 0 or below while unfunded, which the ticks fund).
 - One tick at start, then each next one `SCHEDULE_INTERVAL_SECONDS` after
   the previous one ends (plus up to a second: the scheduler polls once a
   second).
@@ -473,8 +484,8 @@ Start the alpha bot; what startup checks; what a tick does and logs.
      skipped: Core action pending` (fields below): until it settles, the
      vault's `execute` reverts for every caller (the pending-action
      pre-hook, [The Hyper Core market](#the-hyper-core-market));
-  2. check the margin account is funded; read the vault's USDC on Core
-     spot;
+  2. read the Core account's value (the margin) and the vault's USDC on
+     Core spot;
   3. read the short;
   4. read the vault: idle USDC, UBTC held, the BTC price from the vault's
      own price oracle;
@@ -515,7 +526,21 @@ Start the alpha bot; what startup checks; what a tick does and logs.
        legs. Spot increases wait meanwhile (step 7).
      - While a move is pending, users' deposits and redeems revert too
        (the capital-flow pre-hook,
-       [The Hyper Core market](#the-hyper-core-market));
+       [The Hyper Core market](#the-hyper-core-market)).
+     - With no move under way and the Core account still unfunded (its
+       value 0 or below), the tick stops with an error before the legs:
+       an order on an unfunded account fails on Core a block later, where
+       nothing on HyperEVM reports it. This is a vault below the smallest
+       one the bot can fund (prerequisites), a refused move, or an account
+       drained mid-run. It logs `tick stopped: unfunded Core account`
+       first: the `tick` event's read fields and its `margin_*` fields
+       (a refused move in `margin_error`).
+     - A liquidated short can leave the account at 0 or below with the
+       vault's capital in UBTC and no USDC to move. The tick stops before
+       the spot leg could sell that UBTC, every tick. Deposit at least one
+       move's worth of USDC (`PERP_MIN_TRADE_USD` +
+       `CORE_ACTIVATION_FEE_USD`, $11; the error names it): the bot moves
+       it to the margin, and the legs rebalance from there;
   7. the spot leg may not grow this tick (it may shrink) if step 6's move
      was refused, or if the spot leg is ahead of the short by more than
      `PERP_MIN_TRADE_USD` ($10);
@@ -597,7 +622,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
 | `core_usdc` | the vault's USDC on Core spot, exact to Core's wei decimals for USDC (`weiDecimals`, 8): deposited, not yet margin. |
 | `core_usdc_free` | the part of `core_usdc` a move to perp margin can take, exact as `core_usdc`: Core holds the rest (`hold`) for open spot orders. Below `core_usdc` only while the vault has such orders. |
-| `deployable_usd` | `D` of step 5: the capital the targets split. Jumps: a deposit or a withdrawal, or a change in the hold of a Core spot order (none with this bot); drifts: the BTC price, the hedge's PnL and funding. Negative only with the Core account below zero (`vault-admin status`; the tick refuses an unfunded account). |
+| `deployable_usd` | `D` of step 5: the capital the targets split. Jumps: a deposit or a withdrawal, or a change in the hold of a Core spot order (none with this bot); drifts: the BTC price, the hedge's PnL and funding. Negative only with the Core account below zero, which the tick funds or stops at (step 6). |
 | `margin_target_usd` | `M` of step 5. `margin_usd` stays below it by less than 2 floors of `min_trade_usd` (2 floors plus `SPOT_MIN_TRADE_USD` when idle USDC is short too; step 6). Further below, tick after tick: the margin step is not moving (see `margin_error`). |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |
 | `spot_gas_used` | gas used by that transaction; `null` with no swap. A swap batch costs about `GAS_PER_BATCH` (1.6M), near the small-block limit ([Small and big blocks](#small-and-big-blocks)). |

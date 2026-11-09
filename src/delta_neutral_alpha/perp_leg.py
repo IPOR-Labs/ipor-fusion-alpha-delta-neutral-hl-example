@@ -26,7 +26,6 @@ from delta_neutral_alpha.core_venue import (
     CoreVenueUncertainError,
     FundingEntry,
     SentOrder,
-    require_funded,
 )
 from delta_neutral_alpha.hl_precision import (
     Number,
@@ -205,20 +204,9 @@ class PerpLeg:
         self._last_cloid = max(self._clock_ns(), self._last_cloid + 1)
         return self._last_cloid
 
-    def require_funded(self) -> Decimal:
-        """Assert the hedge account is funded, returning its USD value.
-
-        The tick loop calls this at the top of *every* tick, not only at
-        startup: the same read that catches a never-funded or wrong account
-        before anything is signed also catches the account being drained
-        mid-run, which would otherwise surface as a rejected order and read as
-        a bug in the leg."""
-        return require_funded(self.account_value(), self._config.address)
-
     def account_value(self) -> Decimal:
-        """The hedge account's USD value, signed: 0 or below when unfunded;
-        for a display, which shows an unfunded account rather than refusing
-        it."""
+        """The hedge account's USD value, signed: 0 or below when unfunded
+        (`core_venue.is_funded`)."""
         return self._venue.account_value(self._config.address)
 
     def read_leverage(self) -> int | None:

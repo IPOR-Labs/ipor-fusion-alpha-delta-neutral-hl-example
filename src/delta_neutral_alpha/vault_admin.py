@@ -79,6 +79,7 @@ from delta_neutral_alpha.alpha_bot import (
     read_fields,
     spot_leg_from_config,
     tick_reads,
+    unfunded_hint,
 )
 from delta_neutral_alpha.config import (
     ConfigError,
@@ -1204,9 +1205,9 @@ def read_status(
     vault's totals, the funding paid to the hedge from `since_ms` on, then
     `depositor`'s withdrawal unless `withdrawal` is `None`; nothing is sent.
 
-    The tick stops at a pending Core action (step 1) and refuses an unfunded
-    Core account (step 2); this shows both. While the vault's first transfer
-    to Core is pending, both hold at once.
+    The tick stops at a pending Core action (step 1) and at an unfunded Core
+    account it cannot fund (step 6); this shows both. While the vault's
+    first transfer to Core is pending, both hold at once.
 
     The reads are not pinned to one block: a tick trading between the spot
     leg's reads and the totals shows part of its trade as cache drift."""
@@ -1513,7 +1514,7 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
         withdrawal=withdraw_reads(ctx, vault),
         depositor=_signer(ctx),
     )
-    warning = unfunded_warning(status)
+    warning = unfunded_warning(status, config.min_trade_usd)
     if warning is not None:
         _warn(warning)
     as_json = json_output(args.json)
@@ -1521,16 +1522,17 @@ def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str
     return 0
 
 
-def unfunded_warning(status: Status) -> str | None:
-    """A warning for an unfunded Core account, which the tick refuses: never
-    funded, or the configured vault is not the one holding the margin. None
-    while a Core action is pending: it may be the transfer that funds it."""
+def unfunded_warning(status: Status, floor: Decimal) -> str | None:
+    """A warning for an unfunded Core account: never funded, or the
+    configured vault is not the one holding the margin; `floor` as in
+    `unfunded_hint`. None while a Core action is pending: it may be the
+    transfer that funds it."""
     if is_funded(status.reads.margin_usd) or status.pending.is_action_pending:
         return None
+    hint = unfunded_hint(floor, status.reads.core_usdc.free)
     return (
         "the vault's Core account has no funded margin and no Core action is"
-        " pending: the alpha bot refuses to trade until it is funded; it was"
-        " never funded, or PLASMA_VAULT_ADDRESS names another vault"
+        f" pending. {hint}"
     )
 
 

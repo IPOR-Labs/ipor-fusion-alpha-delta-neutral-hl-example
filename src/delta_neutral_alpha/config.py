@@ -59,7 +59,9 @@ PERP_COIN = "BTC"
 # The margin step uses the larger floor (AppConfig.min_trade_usd) for each
 # hop of a USDC move. A larger floor leaves a larger margin shortfall
 # unmoved: at most 2 x that floor + the spot floor ($25 with the values
-# below), the margin step's residual (`alpha_bot.margin_step`).
+# below), the margin step's residual (`alpha_bot.margin_step`). It also
+# raises the smallest vault the bot can fund (`alpha_bot.smallest_fundable_usd`,
+# $66 with the values below).
 SPOT_MIN_TRADE_USD = 5.0
 PERP_MIN_TRADE_USD = Decimal(10)
 
