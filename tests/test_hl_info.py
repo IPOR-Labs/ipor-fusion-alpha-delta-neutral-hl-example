@@ -130,9 +130,16 @@ def test_funding_since_raises_on_a_response_that_is_not_a_list() -> None:
         _read([{"error": "nope"}])
 
 
-def test_funding_since_wraps_an_sdk_failure() -> None:
+@pytest.mark.parametrize(
+    "failure",
+    # KeyError and AttributeError: the SDK's error handling parsing a 4xx
+    # body without a "code", or a JSON scalar, before its typed errors.
+    [ServerError(503, "unavailable"), KeyError("code"), AttributeError("get")],
+    ids=["typed", "KeyError", "AttributeError"],
+)
+def test_funding_since_wraps_an_sdk_failure(failure: Exception) -> None:
     with pytest.raises(CoreVenueError, match="read failed"):
-        _read([ServerError(503, "unavailable")])
+        _read([failure])
 
 
 def test_funding_since_raises_when_a_later_page_fails() -> None:
