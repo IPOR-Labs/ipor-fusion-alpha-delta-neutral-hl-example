@@ -9,13 +9,16 @@ so which market and account are read is checked on the calldata instead.
 Orders go through the sandbox vault and the real order fuse. CoreWriter is
 real code on the fork, so a sent order is checked on the action it logs.
 
-The last test runs one strategy tick over the real spot leg and this venue.
+The closing tests run strategy ticks (the hedge, the refresh, the margin step)
+over the real spot leg and this venue.
 """
 
 import json
+import math
 from collections.abc import Callable
 from dataclasses import replace
 from decimal import ROUND_DOWN, Decimal
+from fractions import Fraction
 from types import SimpleNamespace
 from typing import Any
 
@@ -57,6 +60,9 @@ from delta_neutral_alpha.alpha_bot import (
     MARGIN_LEVERAGE,
     AlphaBot,
     FullTick,
+    MarginMoveTick,
+    MarginStep,
+    SkippedTick,
     tick_fields,
 )
 from delta_neutral_alpha.config import PERP_MIN_TRADE_USD, load_config
@@ -85,6 +91,7 @@ from tests.conftest import (
     SANDBOX_MAX_STEP_USD,
     Sandbox,
     assert_sent_fits_small_block,
+    latest_timestamp,
 )
 from tests.constants import TEST_WALLET
 from tests.forked_context import ForkedWeb3Context
@@ -99,6 +106,7 @@ from tests.core_stubs import (
 from tests.test_config import env
 from tests.test_sandbox import (
     CORE_ACCOUNT_USDC,
+    CORE_PERP_ACCOUNT_VALUE_USDC,
     CORE_SPOT_USDC,
     CORE_SPOT_USDC_DECIMAL,
     USDC_CORE_DEPOSIT_WALLET,
@@ -651,6 +659,8 @@ MOVE_USD = Decimal("100")
 MOVE_USD6 = 100_000_000  # MOVE_USD at 1e6
 # The margin fuse's pending window when `WindowTransferSeconds` is unset.
 DEFAULT_TRANSFER_WINDOW_S = 2
+# The trading stubs' Core L1 block; it stays there unless a test moves it.
+TRADING_L1_BLOCK = 1_000
 # Distinct from the trading stubs' L1 block, so its read-back is this test's.
 L1_BLOCK = 4_321_987
 
@@ -662,7 +672,7 @@ def trading_stubs(btc_stubs: AnvilForkContainer) -> AnvilForkContainer:
     `execute` reads the account and the venue position."""
     install_core_account(btc_stubs)
     core_precompiles.install_withdrawable(btc_stubs, 0)
-    core_precompiles.install_l1_block_number(btc_stubs, 1_000)
+    core_precompiles.install_l1_block_number(btc_stubs, TRADING_L1_BLOCK)
     return btc_stubs
 
 
@@ -1352,19 +1362,23 @@ def _set_up_tick(
         TICK_PERP_ACCOUNT_VALUE_USDC * MARGIN_LEVERAGE
         >= int(DEPOSIT_USDC) + CORE_SPOT_USDC
     ), "premise: the perp account value is at the margin target or above"
+    return _tick_bot(sandbox, venue, spot_leg), mark_px
+
+
+def _tick_bot(sandbox: Sandbox, venue: CoreVenueVault, spot_leg: SpotLeg) -> AlphaBot:
+    """The alpha bot of the sandbox vault over the real spot leg and venue."""
     config = load_config(
         env(
             PLASMA_VAULT_ADDRESS=sandbox.instance.plasma_vault,
             MAX_STEP_USD=str(SANDBOX_MAX_STEP_USD),
         )
     )
-    bot = AlphaBot(
+    return AlphaBot(
         spot=spot_leg,
         perp=PerpLeg(venue, config.perp),
         core=venue,
         config=config,
     )
-    return bot, mark_px
 
 
 @pytest.mark.parametrize(
@@ -1516,3 +1530,169 @@ def test_a_tick_with_no_perp_order_refreshes_market_55(
     assert_sent_fits_small_block(report.refresh.tx)
     market_value = funded_sandbox.vault.total_assets_in_market(HYPERCORE_MARKET)
     assert market_value.call(alpha_ctx) == CORE_SPOT_USDC + TICK_PERP_ACCOUNT_VALUE_USDC
+
+
+# the tick's margin step
+
+
+def _margin_shortfall(idle_usdc: int, perp_account_value_usdc: int) -> Fraction:
+    """The margin target `M` (`D` / (MARGIN_LEVERAGE + 1)) minus the perp
+    account value, in USD, for a vault holding no UBTC: the margin rule
+    spelled out apart from `capital_targets` (all amounts in EVM USDC
+    units)."""
+    deployable = Fraction(idle_usdc + CORE_SPOT_USDC + perp_account_value_usdc, USD6)
+    return deployable / (MARGIN_LEVERAGE + 1) - Fraction(perp_account_value_usdc, USD6)
+
+
+def _assert_premises_of_a_margin_tick(alpha_ctx: Web3Context, sandbox: Sandbox) -> int:
+    """The premises both margin-step tests share; returns the vault's idle
+    USDC."""
+    stored = sandbox.vault.total_assets_in_market(HYPERCORE_MARKET)
+    assert stored.call(alpha_ctx) == 0, (
+        "premise: market 55 stores 0 (the deposit ran before Core knew the account)"
+    )
+    vault = sandbox.instance.plasma_vault
+    assert sandbox.ubtc.balance_of(vault).call(alpha_ctx) == 0, (
+        "premise: the vault holds no UBTC"
+    )
+    return int(sandbox.usdc.balance_of(vault).call(alpha_ctx))
+
+
+def _assert_stubs_read(report: MarginMoveTick, perp_account_value_usdc: int) -> None:
+    """The tick read the stubbed perp account value and Core spot USDC, from
+    which the test computed the move."""
+    assert report.reads.margin_usd == Decimal(perp_account_value_usdc) / USD6
+    assert report.reads.core_usdc == CoreSpotUsdc(
+        total=CORE_SPOT_USDC_DECIMAL, hold=Decimal(0)
+    )
+
+
+def _assert_move_logged(alpha_ctx: Web3Context, report: MarginMoveTick) -> SentTx:
+    """The move's batch fits a small block, and the tick event's
+    `margin_tx_hash` and `margin_gas_used` are its receipt's."""
+    assert report.margin.sent is not None
+    tx = assert_sent_fits_small_block(report.margin.sent.tx)
+    fields = tick_fields(
+        report,
+        spot_decimals=hyperevm.UBTC_DECIMALS,
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+    )
+    tx_hash = fields["margin_tx_hash"]
+    assert isinstance(tx_hash, str)
+    receipt = alpha_ctx.web3.eth.get_transaction_receipt(tx_hash)  # pyright: ignore[reportArgumentType]
+    assert receipt["transactionHash"].to_0x_hex() == tx.tx_hash
+    assert fields["margin_gas_used"] == receipt["gasUsed"]
+    return tx
+
+
+def _assert_next_tick_skips(
+    alpha_ctx: Web3Context, bot: AlphaBot, venue: CoreVenueVault, *, times_out: bool
+) -> None:
+    """The move is still pending, so the next tick stops at step 1. A
+    transfer settles only once the Core L1 block has moved past the one it
+    was enqueued in, and the stubbed block has not. A move that waits for
+    its effect (`times_out`: a move to Core, waiting for the Core credit)
+    then also needs the credit or its `timeout_at`; the stub never shows
+    the credit, and the timeout is not reached."""
+    state = venue.pending_state()
+    assert state.current_l1_block == TRADING_L1_BLOCK, (
+        "premise: the Core L1 block is the one the move was enqueued in"
+    )
+    if times_out:
+        assert state.timeout_at is not None, "premise: the move has a timeout"
+        assert latest_timestamp(alpha_ctx) < state.timeout_at, (
+            "premise: the transfer has not timed out"
+        )
+    else:
+        assert state.timeout_at is None, "premise: the move waits for no effect"
+    skipped = bot.tick()
+    assert isinstance(skipped, SkippedTick)
+    assert skipped.pending.action_class == HyperCoreActionClass.TRANSFER
+
+
+def test_the_tick_moves_usdc_to_core_and_the_next_tick_skips(
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    sandbox_venue: CoreVenueVault,
+    spot_leg: SpotLeg,
+    trading_stubs: AnvilForkContainer,
+):
+    """The default stubs: $50 on perp and $123.456789 on Core spot, far
+    under `M` for the deposit. The refill comes first."""
+    idle = _assert_premises_of_a_margin_tick(alpha_ctx, funded_sandbox)
+    shortfall = _margin_shortfall(idle, CORE_PERP_ACCOUNT_VALUE_USDC)
+    # Floored to 1e-6 USD, the resolution of both transfers; a move to Core
+    # in USDC units, which USDC's 6 decimals make the same number.
+    move_usd6 = math.floor((shortfall - Fraction(CORE_SPOT_USDC, USD6)) * USD6)
+    assert PERP_MIN_TRADE_USD * USD6 <= move_usd6 < idle, (
+        "premise: the refill is over the floor and idle USDC covers it"
+    )
+    move_usd = Decimal(move_usd6) / USD6
+    bot = _tick_bot(funded_sandbox, sandbox_venue, spot_leg)
+    vault = funded_sandbox.instance.plasma_vault
+
+    report = bot.tick()
+
+    assert isinstance(report, MarginMoveTick)
+    _assert_stubs_read(report, CORE_PERP_ACCOUNT_VALUE_USDC)
+    assert report.margin.step == MarginStep("to_core", move_usd)
+    assert report.margin.sent is not None
+    assert report.margin.sent.usd == move_usd
+    tx = _assert_move_logged(alpha_ctx, report)
+    assert _usdc_transfers(alpha_ctx, tx.tx_hash) == [
+        (vault, USDC_CORE_DEPOSIT_WALLET, move_usd6)
+    ]
+    assert _raw_actions(alpha_ctx, tx.tx_hash) == []
+    assert funded_sandbox.usdc.balance_of(vault).call(alpha_ctx) == idle - move_usd6
+    # The tick ended at the move: no swap.
+    assert funded_sandbox.ubtc.balance_of(vault).call(alpha_ctx) == 0
+    _assert_next_tick_skips(alpha_ctx, bot, sandbox_venue, times_out=True)
+
+
+# The shortfall the next test sets up: between PERP_MIN_TRADE_USD ($10, the
+# margin step's floor) and the Core spot USDC, so Core spot covers it and the
+# step moves it to perp.
+PERP_MOVE_SHORTFALL_USD = 60
+
+
+def test_the_tick_moves_core_spot_usdc_to_perp(
+    alpha_ctx: Web3Context,
+    funded_sandbox: Sandbox,
+    sandbox_venue: CoreVenueVault,
+    spot_leg: SpotLeg,
+    trading_stubs: AnvilForkContainer,
+):
+    """Core spot USDC covers the shortfall, so the step moves it to perp."""
+    idle = _assert_premises_of_a_margin_tick(alpha_ctx, funded_sandbox)
+    # The perp account value that leaves the shortfall s: with L =
+    # MARGIN_LEVERAGE, M - value = s and M = (idle + Core spot + value) /
+    # (L + 1) give value = (idle + Core spot - (L + 1) s) / L. Floored to what
+    # the stub takes; the move is then computed from the stubbed value.
+    account_value = (
+        idle + CORE_SPOT_USDC - (MARGIN_LEVERAGE + 1) * PERP_MOVE_SHORTFALL_USD * USD6
+    ) // MARGIN_LEVERAGE
+    install_core_account(trading_stubs, perp_account_value_usdc=account_value)
+    move_usd6 = math.floor(_margin_shortfall(idle, account_value) * USD6)
+    assert PERP_MIN_TRADE_USD * USD6 <= move_usd6 <= CORE_SPOT_USDC, (
+        "premise: the shortfall is over the floor and Core spot covers it"
+    )
+    move_usd = Decimal(move_usd6) / USD6
+    bot = _tick_bot(funded_sandbox, sandbox_venue, spot_leg)
+    vault = funded_sandbox.instance.plasma_vault
+
+    report = bot.tick()
+
+    assert isinstance(report, MarginMoveTick)
+    _assert_stubs_read(report, account_value)
+    assert report.margin.step == MarginStep("to_perp", move_usd)
+    assert report.margin.sent is not None
+    assert report.margin.sent.usd == move_usd
+    tx = _assert_move_logged(alpha_ctx, report)
+    assert _raw_actions(alpha_ctx, tx.tx_hash) == [
+        (sandbox_venue.account_address, _usd_class_transfer_to_perp(move_usd6))
+    ]
+    assert _usdc_transfers(alpha_ctx, tx.tx_hash) == []
+    # A move inside Core: the vault's EVM balances stay.
+    assert funded_sandbox.usdc.balance_of(vault).call(alpha_ctx) == idle
+    assert funded_sandbox.ubtc.balance_of(vault).call(alpha_ctx) == 0
+    _assert_next_tick_skips(alpha_ctx, bot, sandbox_venue, times_out=False)
