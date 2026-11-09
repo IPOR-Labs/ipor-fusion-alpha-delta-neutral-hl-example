@@ -238,7 +238,7 @@ class CapitalTargets:
 @dataclass(frozen=True)
 class TickReads:
     """What steps 2-5 of a tick read and computed, before anything is sent.
-    Both kinds of tick that get past step 1 hold it: a `TickReport` and a
+    Both kinds of tick that get past step 1 hold it: a `FullTick` and a
     `MarginMoveTick`; a `SkippedTick` stops before them."""
 
     idle_usdc: Amount
@@ -257,8 +257,9 @@ class TickReads:
 
 
 @dataclass(frozen=True)
-class TickReport:
-    """What one tick saw (`reads`) and what each leg did with it.
+class FullTick:
+    """A tick that ran every step: what it saw (`reads`) and what each leg
+    did with it.
 
     Built so `tick_fields` is a pure function of it: the tick's event is what
     an operator follows the strategy by, and the only place a perp rejection
@@ -280,7 +281,7 @@ class TickReport:
     def __post_init__(self) -> None:
         if self.margin.may_be_pending:
             raise ValueError(
-                "TickReport with a margin move that may be pending: such a "
+                "FullTick with a margin move that may be pending: such a "
                 "move ends the tick, as a MarginMoveTick"
             )
 
@@ -298,7 +299,7 @@ class MarginMoveTick:
         if not self.margin.may_be_pending:
             raise ValueError(
                 "MarginMoveTick with a margin step that cannot be pending: "
-                "the tick goes on to the legs, as a TickReport"
+                "the tick goes on to the legs, as a FullTick"
             )
 
 
@@ -557,7 +558,7 @@ def _margin_fields(report: MarginStepReport) -> dict[str, object]:
 
 
 # The fields of what a tick does after its margin step (the legs, the
-# refresh): from the step reports in a `TickReport`, all None in a
+# refresh): from the step reports in a `FullTick`, all None in a
 # `MarginMoveTick`, where nothing ran after it. A test holds the two kinds'
 # key sets equal.
 _AFTER_MARGIN_FIELDS = (
@@ -586,12 +587,12 @@ _AFTER_MARGIN_FIELDS = (
 
 
 def tick_fields(
-    report: TickReport | MarginMoveTick, spot_decimals: int, usdc_decimals: int
+    report: FullTick | MarginMoveTick, spot_decimals: int, usdc_decimals: int
 ) -> dict[str, object]:
     """The fields of the one event a tick logs: what an operator reads.
 
     Three groups: what the tick read, its margin step, and what it did after
-    the margin step (the legs, the refresh). A `TickReport` ran to the end
+    the margin step (the legs, the refresh). A `FullTick` ran to the end
     and fills all three; a `MarginMoveTick` stopped at its margin step and
     logs the third group's keys as None, so every tick event that ran past
     step 1 has the same keys."""
@@ -607,7 +608,7 @@ def tick_fields(
     }
 
 
-def _after_margin_fields(report: TickReport, spot_decimals: int) -> dict[str, object]:
+def _after_margin_fields(report: FullTick, spot_decimals: int) -> dict[str, object]:
     """The fields named in `_AFTER_MARGIN_FIELDS`, from a tick that went on
     to the legs."""
     return {
@@ -821,7 +822,7 @@ class AlphaBot:
         """UBTC is wrapped BTC 1:1, so the spot quantity *is* the hedge size."""
         return Decimal(int(ubtc)).scaleb(-self._config.spot.ubtc_decimals)
 
-    def tick(self) -> TickReport | MarginMoveTick | SkippedTick:
+    def tick(self) -> FullTick | MarginMoveTick | SkippedTick:
         """One convergent pass over the margin and both legs.
 
         1. stop here if the vault has a Core action pending;
@@ -961,7 +962,7 @@ class AlphaBot:
         # refreshes then. A failed refresh is reported (`RefreshReport`).
         refresh = self._refresh() if perp.sent is None and not perp.uncertain else None
 
-        return TickReport(
+        return FullTick(
             reads=reads,
             margin=margin,
             is_spot_held_back=is_spot_held_back,

@@ -42,7 +42,7 @@ from delta_neutral_alpha.alpha_bot import (
     SentMove,
     SkippedTick,
     TickReads,
-    TickReport,
+    FullTick,
     _usdc_units,
     capital_targets,
     check_signer_gas,
@@ -172,10 +172,10 @@ def bot(
     )
 
 
-def ran(strategy: AlphaBot) -> TickReport:
+def ran(strategy: AlphaBot) -> FullTick:
     """One tick, which must run rather than skip."""
     report = strategy.tick()
-    assert isinstance(report, TickReport)
+    assert isinstance(report, FullTick)
     return report
 
 
@@ -643,7 +643,7 @@ def test_the_tick_walks_the_scenarios(
     assert not isinstance(report, SkippedTick)
     assert report.margin.step == MarginStep(direction, Decimal(usd))
     if direction == "none":
-        assert isinstance(report, TickReport)
+        assert isinstance(report, FullTick)
         assert core.transfers == []
     else:
         assert isinstance(report, MarginMoveTick)
@@ -735,7 +735,7 @@ def test_a_refused_move_is_reported_and_the_legs_run(
         margin, core_free, idle, hedged=hedged, transfer_raises=CoreVenueError("no")
     )
     report = strategy.tick()
-    assert isinstance(report, TickReport)
+    assert isinstance(report, FullTick)
     assert report.margin.step == MarginStep(direction, Decimal(usd))
     assert (report.margin.error, report.margin.uncertain) == ("no", False)
     assert report.margin.sent is None
@@ -811,7 +811,7 @@ def test_the_tick_moves_from_the_config_floor(
     assert not isinstance(report, SkippedTick)
     assert report.margin.step == MarginStep(direction, Decimal(usd))
     if direction == "none":
-        assert isinstance(report, TickReport)
+        assert isinstance(report, FullTick)
         assert "step_towards" in spot.calls
     else:
         assert isinstance(report, MarginMoveTick)
@@ -1175,13 +1175,13 @@ def tick_report(
     held_ubtc: Amount = Amount(0),
     short_btc: Decimal = Decimal(0),
     margin: MarginStepReport = NO_MOVE,
-) -> TickReport:
+) -> FullTick:
     margin_usd = "43.07"
     core_usdc = CoreSpotUsdc(total=Decimal("12.34567800"), hold=Decimal("2.5"))
     targets = targets_of(
         idle_usd=100, core_free_usd=core_usdc.free, margin_usd=margin_usd
     )
-    return TickReport(
+    return FullTick(
         reads=TickReads(
             idle_usdc=Amount(100 * _USDC),
             held_ubtc=held_ubtc,
@@ -1240,7 +1240,7 @@ NO_PERP_TRADE = {
 }
 
 
-def fields(report: TickReport | MarginMoveTick) -> dict[str, object]:
+def fields(report: FullTick | MarginMoveTick) -> dict[str, object]:
     return tick_fields(
         report,
         spot_decimals=hyperevm.UBTC_DECIMALS,
@@ -1412,7 +1412,7 @@ SENT_TO_PERP = MarginStepReport(
 )
 
 
-def margin_logged(report: TickReport | MarginMoveTick) -> tuple[object, ...]:
+def margin_logged(report: FullTick | MarginMoveTick) -> tuple[object, ...]:
     logged = fields(report)
     return tuple(logged[key] for key in MARGIN_KEYS)
 
@@ -1452,7 +1452,7 @@ def margin_logged(report: TickReport | MarginMoveTick) -> tuple[object, ...]:
     ids=["none", "to-core", "to-perp", "refused", "uncertain"],
 )
 def test_the_event_carries_the_margin_step(
-    report: TickReport | MarginMoveTick, logged: tuple[object, ...]
+    report: FullTick | MarginMoveTick, logged: tuple[object, ...]
 ) -> None:
     assert margin_logged(report) == logged
 

@@ -223,10 +223,10 @@ changing the strategy. What a tick does, step by step, is in
     step's moves, EVM USDC to Core spot and Core spot to perp margin
     (`CoreVenueVault` below), called by the tick's step 6 through
     `AlphaBot._move_margin`.
-- `AlphaBot.tick` returns a `TickReport`, a `MarginMoveTick` when its
+- `AlphaBot.tick` returns a `FullTick`, a `MarginMoveTick` when its
   margin step sent a move or cannot tell whether it did, or a
-  `SkippedTick` when it stopped at a pending action. A `TickReport` holds
-  what steps 2-5 read and computed in `TickReport.reads` (a `TickReads`),
+  `SkippedTick` when it stopped at a pending action. A `FullTick` holds
+  what steps 2-5 read and computed in `FullTick.reads` (a `TickReads`),
   the margin step's outcome (`margin`, a `MarginStepReport`: no move, or
   a refused one), and what each leg did; a `MarginMoveTick` holds the
   reads and the move. The tick event's `spot_ubtc` and `perp_short_btc`
@@ -234,7 +234,7 @@ changing the strategy. What a tick does, step by step, is in
   the legs read again before they step, and the perp leg's target,
   direction and step come from its own read, so on a venue that moved in
   between, `perp_short_btc` and the step do not add up. `do_fusion` logs
-  a `TickReport` or a `MarginMoveTick` as one `tick` event, its fields
+  a `FullTick` or a `MarginMoveTick` as one `tick` event, its fields
   from `tick_fields` (the same keys for both: a `MarginMoveTick`'s leg
   and refresh fields are `None`), and a `SkippedTick` as `tick skipped:
   Core action pending`, from `skipped_tick_fields` (pure functions: tests

@@ -56,7 +56,7 @@ from delta_neutral_alpha import core_venue_vault, hl_info, hyperevm
 from delta_neutral_alpha.alpha_bot import (
     MARGIN_LEVERAGE,
     AlphaBot,
-    TickReport,
+    FullTick,
     tick_fields,
 )
 from delta_neutral_alpha.config import PERP_MIN_TRADE_USD, load_config
@@ -1407,7 +1407,7 @@ def test_the_tick_hedges_the_sandbox_vault(
 
     report = bot.tick()
 
-    assert isinstance(report, TickReport)
+    assert isinstance(report, FullTick)
     # The stubbed spot balance, read through the real venue.
     assert report.reads.core_usdc == CoreSpotUsdc(
         total=CORE_SPOT_USDC_DECIMAL, hold=Decimal(0)
@@ -1498,7 +1498,7 @@ def test_a_tick_with_no_perp_order_refreshes_market_55(
 
     report = bot.tick()
 
-    assert isinstance(report, TickReport)
+    assert isinstance(report, FullTick)
     assert report.spot.direction == "increase", "premise: the spot leg buys"
     held = Decimal(int(vault_ubtc.call(alpha_ctx))).scaleb(-hyperevm.UBTC_DECIMALS)
     assert abs(held - short_btc) * mark_px < PERP_MIN_TRADE_USD, (
