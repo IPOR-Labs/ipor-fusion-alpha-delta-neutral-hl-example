@@ -145,6 +145,12 @@ code they describe updates them in the same commit.
 
 - Risks are split: those inherent to the strategy (better code does not
   remove them) vs limits of the current code.
+- The README's "Status and known limits" lists both kinds, one entry per
+  limit or risk, with a link to the guide section that has the details
+  where one exists.
+  Readers decide from it whether the code is fit for their money, so a
+  change that adds, removes or changes a limit updates the list in the
+  same commit. Entries describe the code's behavior only.
 - A future feature gets a `**Planned:**` note only when a plan exists
   (stated in the code or the README, or confirmed by the maintainers).
 - Extension points are prose plus pointers (`file`, `Class.method`), not
