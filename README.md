@@ -103,8 +103,6 @@ the risks no code removes.
 - **`.env` is searched upward.** With no `.env` in the checkout, the
   alpha bot and `vault-admin` load one from a parent directory, so a stray
   `.env` there can supply `PRIVATE_KEY` or `PLASMA_VAULT_ADDRESS`.
-- **The SDK is a pre-release build.** The alpha bot pins a development
-  build of the `ipor_fusion` SDK.
 
 ### Risks inherent to the strategy
 
