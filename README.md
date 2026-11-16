@@ -108,6 +108,10 @@ section lists what the code does not do and the risks no code removes.
 - **One depositor at a time.** `vault-admin release` cannot tell its own
   earlier release from another depositor's request of the same size, and
   may drop the other request.
+- **`vault-admin` prints no transaction hashes.** Its commands report
+  what changed (shares, USDC received, gas per provisioning step), but no
+  transaction hash or block. They are on a HyperEVM explorer, under the
+  alpha bot signer's address.
 - **`vault-admin` sends into a pending vault.** While a Hyper Core transfer
   of the alpha bot is pending, the vault reverts deposits and redeems.
   `deposit` and `redeem` do not check for a pending action first: they
