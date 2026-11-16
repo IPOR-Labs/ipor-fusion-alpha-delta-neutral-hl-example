@@ -39,6 +39,12 @@ section lists what the code does not do and the risks no code removes.
   proof-of-concept defaults. A margin move over the transfer cap is
   refused every tick, and spot increases wait meanwhile
   ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market)).
+- **The guards do not grow with the vault.** `provision` sizes the position
+  cap, the margin transfer cap and the NAV-jump floor from
+  `--expected-tvl-usd`. A vault that grows past it has its hedge orders
+  refused at the position cap. No command resizes the guards: they are
+  re-granted by hand
+  ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market)).
 - **The Core account mode is not checked.** The vault's Hyper Core fuses
   support only the Standard mode, which keeps Spot and Perps balances
   apart; on an account in another mode, the margin moves and the vault's
@@ -49,9 +55,18 @@ section lists what the code does not do and the risks no code removes.
   now and then) ends the process; a failed Hyper Core write is logged and
   the tick goes on. The alpha bot does not restart itself; a restarted one
   re-reads everything and carries on.
+- **A crash after a swap hides the swap.** The `tick` event is logged only
+  when a tick completes. If a read or the perp leg raises after a swap has
+  landed, the traceback carries no swap transaction and no sign that the
+  vault moved. The next start re-reads the legs and hedges the swap.
 - **Provisioning cannot resume.** A `vault-admin provision` that fails
   after the vault is cloned leaves a partly configured vault; `verify`
   lists what is missing, but no command finishes it.
+- **The big-block flag is not checked at startup.** A `provision` whose
+  clone times out can leave the alpha bot signer's big-block flag on. The
+  alpha bot does not read the flag, and every transaction it sends then
+  waits up to a minute for a big block
+  ([Small and big blocks](docs/SETUP.md#small-and-big-blocks)).
 - **UBTC is priced by a push oracle.** The vault values its UBTC by a
   RedStone feed (0.5 % deviation, 6 h heartbeat) and the short at Hyper
   Core's live mark; NAV can be off by up to 0.5 % of the spot leg, and a
@@ -68,7 +83,9 @@ section lists what the code does not do and the risks no code removes.
   gas price the node quotes, short spikes included.
 - **Order outcomes are not checked.** A perp order is immediate-or-cancel,
   and its fill is not confirmed; the next tick re-reads the position and
-  corrects it. A dropped order shows only as an unchanged position.
+  corrects it. A dropped order shows only as an unchanged position. In a
+  fast market, a limit priced off the mark may not cross the book for
+  several ticks in a row, and the hedge stalls quietly until it does.
 - **A Core transfer that settles without effect goes unnoticed.** The tick
   waits while a transfer is pending, but does not tell a transfer that
   timed out without its credit from one that landed.
@@ -86,9 +103,25 @@ section lists what the code does not do and the risks no code removes.
 - **One depositor at a time.** `vault-admin release` cannot tell its own
   earlier release from another depositor's request of the same size, and
   may drop the other request.
+- **`vault-admin` sends into a pending vault.** While a Hyper Core transfer
+  of the alpha bot is pending, the vault reverts deposits and redeems.
+  `deposit` and `redeem` do not check for a pending action first: they
+  send, revert and spend the gas.
+- **A redeem can be sent too late.** `redeem` checks that the request is
+  redeemable but ignores how much of its window is left. A window ending
+  in the next block makes the redeem revert.
+- **`vault-admin status` can show false cache drift.** Its reads are not
+  pinned to one block, so a tick trading meanwhile shows part of its trade
+  as drift.
+- **`vault-admin status` needs `PRIVATE_KEY`.** It signs nothing, but reads
+  the key to name the depositor whose withdrawal it shows, so a read-only
+  command takes the hot key.
 - **`vault-admin deposit` trusts the vault address.** It checks the
   vault's configuration, not that the address is a known deployment; a
   look-alike contract or a clone whose creator kept admin roles passes.
+  `verify` checks that every fuse the strategy needs is installed and that
+  the alpha bot signer holds its roles. Extra fuses and other role holders
+  pass.
 - **A short below the trade floor stays open.** At a target of zero, a
   short worth less than `PERP_MIN_TRADE_USD` ($10) is not closed.
 - **Problems are logged at `info`.** The `tick` event is always logged at
@@ -97,6 +130,9 @@ section lists what the code does not do and the risks no code removes.
 - **The vault address is not checksum-validated.** `PLASMA_VAULT_ADDRESS`
   is read without checking its EIP-55 checksum, so a mistyped mixed-case
   address is read as another address.
+- **`PRIVATE_KEY` is not validated.** Any non-empty value is accepted,
+  anvil's published test keys included. A malformed key fails with a
+  library traceback, not a configuration error.
 - **`.env` is searched upward.** With no `.env` in the checkout, the
   alpha bot and `vault-admin` load one from a parent directory, so a stray
   `.env` there can supply `PRIVATE_KEY` or `PLASMA_VAULT_ADDRESS`.
