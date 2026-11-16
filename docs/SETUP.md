@@ -15,6 +15,10 @@ How to set up and run the alpha bot. To change or extend it, read
   `status` and the rest at any time.
 - [Running](#running) – start the alpha bot; what startup checks; what a
   tick does and logs; the log format and what is masked in it.
+- [Winding down a vault by hand](#winding-down-a-vault-by-hand) – unwind
+  both legs, bring the USDC back from Hyper Core and redeem, step by step,
+  with the pitfalls met on mainnet. To end a run, or to pay out more than
+  the idle USDC.
 
 ## Install
 
@@ -426,7 +430,7 @@ against the WithdrawManager the vault names. Each runs `verify` first, as
   and no code in this repository unwinds the legs. The margin rule (tick
   step 5) deploys idle USDC down to about zero, so once the legs have
   converged, a withdrawal can pay out only after the legs are unwound by
-  hand.
+  hand ([Winding down a vault by hand](#winding-down-a-vault-by-hand)).
 
 ### Small and big blocks
 
@@ -653,3 +657,149 @@ which is still pending, so the tick did nothing.
 | `pending_until` | the earliest the action can settle (RFC 3339, UTC); `null` when unused. |
 | `timeout_at` | a transfer settles by then at the latest, whether Core shows its effect or not (`TransferTimeoutSeconds`); `null` for an action that waits for no effect. |
 | `core_l1_block` | Core's L1 block at the read. |
+
+## Winding down a vault by hand
+
+How to turn a running vault back into USDC and pay it out. For anyone
+ending a run, or paying out more than the vault's idle USDC. No code in
+this repository unwinds the legs, so each step below is a transaction you
+send yourself, through the SDK and this repository's classes. Every step
+and pitfall below has been tried on HyperEVM mainnet.
+
+### Before you start
+
+- Stop the alpha bot. A tick would buy the spot back, and margin moves
+  would refill the perp account.
+- Use the alpha bot's own environment in every terminal: the classes
+  below are built from its configuration (`config.load_config`), which
+  needs every variable the alpha bot needs, `PLASMA_VAULT_ADDRESS`
+  included.
+- Use the node the alpha bot runs on. `config.refuse_unless_mainnet`
+  checks the node's client version as well as the chain id, and refuses
+  a reth-based HyperEVM node, as some RPC providers run, as a fork.
+- The public HyperEVM node fails some reads with "invalid block height".
+  A failure while a transaction is being built, before it is signed, is
+  safe to retry at once. After any other failure, read the state again
+  before you send anything.
+- One key with ALPHA (the `execute` calls) and FUSE_MANAGER (the
+  substrate grants), as the alpha bot signer holds after `provision`.
+- Before every `execute`, wait until no Core transfer is pending
+  (`CoreVenueVault.pending_state`): while one is, `execute` reverts.
+- An `execute` call: build the fuse's action (for example
+  `HyperCoreMarginFuse(hyperevm.HYPERCORE_MARGIN_FUSE).enter(...)`) and
+  send `PlasmaVault(vault).execute([action]).send(ctx)`, with `ctx` the
+  alpha bot's `Web3Context`. The legs' `step_towards` and
+  `CoreVenueVault` do this themselves.
+- `vault-admin status` shows both legs, Core spot and the pending action
+  at any point; run it before you start and after every step.
+
+### 1. Unwind both legs, in rounds
+
+- Each round sells part of the UBTC (`SpotLeg.step_towards` at a target
+  of 0, capped in USD), then buys the short back to the UBTC left
+  (`PerpLeg.step_towards`, target: the UBTC in BTC, `alpha_bot.ubtc_to_btc`).
+  These are the tick's two leg steps at a target of zero.
+- Size a round below the BTC per-order cap (`ORDER_CAP_STEPS` ×
+  `MAX_STEP_USD` at `provision`; `vault-admin verify` prints it as "BTC
+  order cap"), with room for the order's price offset
+  (`PERP_SLIPPAGE_BPS`): the order fuse checks the size at the limit
+  price. At the defaults, a $45 round under a $50 cap.
+- Split the UBTC into equal rounds: n = ceil(UBTC value / round size),
+  each round the UBTC value / n. Let the last round sell all of it (no
+  cap): a remainder under `SPOT_MIN_TRADE_USD` ($5) cannot be sold. The
+  last buy-back then closes the whole short, which is always on the lot
+  grid.
+- Keep every buy-back at or above `PERP_MIN_TRADE_USD` ($10): a smaller
+  short stays open, and its margin stays on Core.
+- Orders leave no pending record: Core runs an order a few seconds after
+  the vault queues it. Read the short (`PerpLeg.read_short_btc`) every
+  few seconds until it changes, for up to about 30 s, before the next
+  round; on mainnet, it usually changes by the first read. A short that
+  moved by less than the order was partly filled. If a buy-back did not
+  fill, or only partly, buy back to the UBTC again before you sell more
+  spot.
+- Each buy-back is floored to the lot grid, so after a round the short
+  is up to one lot (0.00001 BTC) above the UBTC.
+- Costs: a swap pays the two pool fees of its path (0.05 % and 0.30 %)
+  plus price impact; on mainnet, about 0.3-0.4 % of the amount. Gas: a
+  swap about 480-510k, an order about 410-435k, both under the small-block
+  budget.
+
+### 2. Perp margin to Core spot
+
+- `HyperCoreMarginFuse.enter(usd6=..., to_perp=False)` through `execute`.
+- The amount: at most `withdrawable` (`HyperCoreReader.withdrawable`),
+  which equals the account value once the short is closed, and at most
+  the margin transfer cap (`MaxUsdClassTransferUsd6`).
+- The vault waits for the market's transfer window, a few seconds.
+
+### 3. Add the route from Core back to HyperEVM
+
+`provision` grants no way back from Core. Add it, in two calls:
+
+- `PlasmaVault.add_fuses` with the `HyperCoreSendFuse` IPOR's Fuse
+  Whitelist lists as active for market 55 on HyperEVM
+  (`0x0C7b6788716eD1563De79743C2b7690D82f7C999`; check that the
+  whitelist still lists it as active before you use it). A redeployed
+  copy is not whitelisted, and the IPOR app shows what it holds as
+  unknown.
+- `PlasmaVault.grant_market_substrates` for market 55. The grant replaces
+  the whole list, so pass the substrates the market has now
+  (`PlasmaVault.get_market_substrates`) plus three:
+  - the destination: the USDC system address
+    (`HyperCoreSubstrates.destination(USDC_SYSTEM_ADDRESS)`);
+  - a send cap for token 0 (`HyperCoreSubstrates.send_cap(0, max_wei)`,
+    in Core wei, 8 decimals for USDC), above the amount you will send:
+    for example the vault's total assets, rounded up;
+  - a loose NAV-jump limit
+    (`HyperCoreSubstrates.config(HyperCoreConfigKey.MAX_NAV_JUMP_BPS, 2**64 - 1)`,
+    the largest value the contract accepts). The send stores market 55 as
+    its value minus the amount sent. If Core drops the send, the full
+    value comes back when the transfer times out
+    (`TransferTimeoutSeconds`, 600 s by default), the NAV-jump breaker
+    trips, and every read of market 55 reverts, a retry of the send
+    included. With the loose limit, the next refresh books it.
+- Read the list back. A list without the Core USDC or the BTC perp
+  substrate breaks the vault's valuation.
+- This step moves no money; it can come first, so that a broken grant
+  shows before anything is sold.
+
+### 4. Core spot to HyperEVM
+
+- `HyperCoreSendFuse.send_asset` through `execute`: destination
+  `USDC_SYSTEM_ADDRESS`, `SPOT_DEX` as both source and destination,
+  token 0.
+- `amount_wei` is in Core wei, 8 decimals for USDC. It must be a multiple
+  of 100, as it must convert to the EVM's 6 decimals and back: any other
+  amount reverts (`HyperCoreSendFuseAmountNotRepresentable`).
+- Core charges a fee on top of the amount, and drops a send of the whole
+  balance. The contracts' documentation gives the fee as 0.002-0.0045
+  USDC; after a send, the fee is Core spot's drop minus the amount sent
+  (`vault-admin status` shows Core spot). Leave a reserve of ten times
+  the fee or more: amount = free Core spot USDC - reserve, rounded down
+  to a multiple of 100 wei. $0.05 is enough on mainnet.
+- The vault waits until the USDC lands on HyperEVM; on mainnet, in the
+  next block.
+
+### 5. Remove the route again
+
+- Grant market 55 its original list (`grant_market_substrates`, without
+  the three substrates of step 3). `vault-admin` runs `verify` before
+  `request-withdraw`, `release` and `redeem`, and `verify` refuses those
+  substrates as unexpected. The send fuse itself may stay.
+- Dropping the loose NAV-jump limit is safe after step 4: what is left
+  on Core is far below the NAV-jump floor (`NavJumpFloorUsd6`).
+
+### 6. Redeem
+
+- `request-withdraw`, `release`, `redeem`, as in
+  [Withdrawing](#withdrawing).
+- Request fewer than all the signer's shares: the reserve on Core counts
+  in the share price but is not idle USDC, and `release` refuses a payout
+  above the idle USDC. Request at most idle USDC / share price, minus a
+  margin: shares worth about twice the Core reserve stay behind.
+- `redeem` can pay a little less than `release` quoted, by about the
+  Core fee: the refresh before it books the fee, which the send's stored
+  value did not subtract.
+- Left behind: the reserve on Core, the shares you kept, and the alpha
+  bot signer's HYPE. `vault-admin status` shows what is left.

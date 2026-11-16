@@ -18,8 +18,8 @@ section lists what the code does not do and the risks no code removes.
   where it earns nothing and cannot pay withdrawals.
 - **Withdrawals are paid from idle USDC only.** Nothing unwinds the legs,
   and the alpha bot deploys idle USDC to about zero, so a vault whose legs
-  have converged cannot pay a withdrawal
-  ([Withdrawing](docs/SETUP.md#withdrawing)).
+  have converged cannot pay a withdrawal until the legs are unwound by
+  hand ([Winding down a vault by hand](docs/SETUP.md#winding-down-a-vault-by-hand)).
 - **No liquidation monitoring.** The short runs at Hyper Core's default
   leverage (a vault cannot set it), with margin sized as if at
   `MARGIN_LEVERAGE` (5x); the alpha bot neither reads the short's
