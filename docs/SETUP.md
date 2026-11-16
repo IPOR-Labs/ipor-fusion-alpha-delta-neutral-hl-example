@@ -67,7 +67,7 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 
 | Variable | Meaning | Required |
 |---|---|---|
-| `PROVIDER_URL` | HyperEVM mainnet RPC endpoint; a local fork has no Hyper Core, so startup stops there | yes |
+| `PROVIDER_URL` | HyperEVM mainnet RPC endpoint; a local fork has no Hyper Core, so startup stops there. Use `https://rpc.hyperliquid.xyz/evm`: a node whose client version does not start with "hyperliquid evm" (reth-based provider nodes included) is refused as a fork | yes |
 | `PRIVATE_KEY` | key of the alpha bot signer: pays gas in HYPE, holds the vault's ALPHA role | yes |
 | `PLASMA_VAULT_ADDRESS` | the Plasma Vault; also its own Hyper Core account, which holds the margin and the short | yes |
 | `SCHEDULE_INTERVAL_SECONDS` | seconds between ticks, at least `MIN_TICK_SECONDS` (30): Core runs a perp order a few seconds after the tick sends it, and a sooner tick would order the same step again | no (default 60) |

@@ -50,6 +50,11 @@ section lists what the code does not do and the risks no code removes.
   apart; on an account in another mode, the margin moves and the vault's
   valuation of its Core account can be wrong
   ([Hyper Core: the vault's own account](docs/SETUP.md#hyper-core-the-vaults-own-account)).
+- **Only Hyperliquid's own HyperEVM node is accepted.** The alpha bot and
+  `vault-admin` take a node whose client version does not start with
+  "hyperliquid evm" for a fork, and refuse it. Some RPC providers run
+  reth-based HyperEVM nodes, which identify differently and are refused
+  ([Creating and funding the vault](docs/SETUP.md#creating-and-funding-the-vault)).
 - **Transient RPC errors stop the alpha bot.** A read or a swap that hits
   an RPC error (the public HyperEVM endpoint reports "invalid block height"
   now and then) ends the process; a failed Hyper Core write is logged and
