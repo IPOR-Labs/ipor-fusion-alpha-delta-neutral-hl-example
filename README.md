@@ -6,25 +6,24 @@ short BTC perp on Hyper Core. The yield is the perp funding.
 
 ## Status and known limits
 
-A proof of concept: not ready for use with other people's money. The
-alpha bot has run on HyperEVM mainnet, from a freshly provisioned vault to
-a hedged position. This section lists what the code does not do yet and
-the risks no code removes.
+A proof of concept: not ready for use with other people's money.
+Development has stopped. The repository stays as a reference example, and
+no limit below is planned to be lifted. The alpha bot has run on HyperEVM
+mainnet, from a freshly provisioned vault to a hedged position. This
+section lists what the code does not do and the risks no code removes.
 
 ### Limits of the current code
 
 - **Margin only goes up.** Margin above its target stays on Hyper Core,
-  where it earns nothing and cannot pay withdrawals. **Planned:**
-  returning excess margin to the vault.
+  where it earns nothing and cannot pay withdrawals.
 - **Withdrawals are paid from idle USDC only.** Nothing unwinds the legs,
   and the alpha bot deploys idle USDC to about zero, so a vault whose legs
-  have converged cannot pay a withdrawal. **Planned:** unwinding for
-  withdrawals ([Withdrawing](docs/SETUP.md#withdrawing)).
+  have converged cannot pay a withdrawal
+  ([Withdrawing](docs/SETUP.md#withdrawing)).
 - **No liquidation monitoring.** The short runs at Hyper Core's default
   leverage (a vault cannot set it), with margin sized as if at
   `MARGIN_LEVERAGE` (5x); the alpha bot neither reads the short's
   liquidation price nor warns near it.
-  **Planned:** reading the liquidation price and warning near it.
 - **A liquidated vault does not recover by itself.** When a liquidation
   leaves the Core account at 0 or below with the vault's capital in UBTC,
   every tick stops before the spot leg can sell, and the error asks for a
@@ -38,8 +37,7 @@ the risks no code removes.
   (order and position caps, the margin transfer cap, the mark-to-oracle
   deviation, the NAV-jump breaker, the transfer timeout, send caps) are
   proof-of-concept defaults. A margin move over the transfer cap is
-  refused every tick, and spot increases wait meanwhile. **Planned:**
-  settled values
+  refused every tick, and spot increases wait meanwhile
   ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market)).
 - **The Core account mode is not checked.** The vault's Hyper Core fuses
   support only the Standard mode, which keeps Spot and Perps balances
@@ -64,7 +62,6 @@ the risks no code removes.
 - **Every tick refreshes the market value.** A tick that sends no perp
   order refreshes the vault's Hyper Core market value: a steady gas (HYPE)
   cost.
-  **Planned:** refreshing only when the BTC price has moved.
 - **Gas is checked at startup only, and its price is not capped.** The
   alpha bot signer's HYPE is checked when the alpha bot starts; the per-tick
   refresh can drain it unnoticed while it runs. A tick sends at whatever

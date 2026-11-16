@@ -422,11 +422,11 @@ against the WithdrawManager the vault names. Each runs `verify` first, as
   and the alpha bot may deploy it in the meantime. While one of the alpha
   bot's margin moves is pending (tick step 6), `redeem` reverts (the
   capital-flow pre-hook), usually for seconds; run it again.
-- Limit of the current code: a withdrawal is paid from idle USDC only.
-  Nothing unwinds the legs for it, so a withdrawal can take at most the
-  vault's idle USDC, and the margin rule (tick step 5) deploys that down
-  to about zero: once the legs have converged, a withdrawal waits until
-  they are unwound.
+- Limit of the current code: a withdrawal is paid from idle USDC only,
+  and no code in this repository unwinds the legs. The margin rule (tick
+  step 5) deploys idle USDC down to about zero, so once the legs have
+  converged, a withdrawal can pay out only after the legs are unwound by
+  hand.
 
 ### Small and big blocks
 

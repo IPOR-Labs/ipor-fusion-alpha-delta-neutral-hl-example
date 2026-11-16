@@ -406,9 +406,9 @@ class SpotLeg:
 
         # NOTE: with the stub guard returning 0, the vault's on-chain ~1% value
         # cap is the ONLY slippage protection -- sandwichable up to that on
-        # mainnet, and never exercised on the fork. A real off-chain floor from
-        # a fresh quote is future work; until then the stub must not gate a
-        # mainnet deployment.
+        # mainnet, and never exercised on the fork. Without a real off-chain
+        # floor from a fresh quote, the stub must not gate a mainnet
+        # deployment.
         min_amount_out = self._guard.min_out(
             token_in=token_in,
             token_out=token_out,

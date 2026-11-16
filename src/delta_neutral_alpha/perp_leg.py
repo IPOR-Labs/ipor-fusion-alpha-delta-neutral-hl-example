@@ -380,9 +380,9 @@ class PerpLeg:
 
         # The price the limit is offset from, kept apart from the sizing price
         # above although both are the mark: the IOC crosses the book, and the
-        # mark can sit off it. Planned: the touch (best bid to sell, best ask to
-        # buy, from Core's BBO precompile) once the SDK reads it; the sizing
-        # stays on the mark.
+        # mark can sit off it. The touch (best bid to sell, best ask to buy,
+        # from Core's BBO precompile) would be a better anchor once the SDK
+        # reads it; the sizing would stay on the mark.
         anchor_px = mark_px
         limit_px = normalize_px(anchor_px * px_factor_bps / _BPS_IN_ONE, sz_decimals)
         # The bps factor is nominal; the grid is what the venue sees. At BTC
