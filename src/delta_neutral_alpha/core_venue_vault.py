@@ -343,7 +343,12 @@ class CoreVenueVault:
         Its three reads -- the venue position, the account's margin summary and
         the mark -- go in one batch (`_read_batch`), so they see one Core
         state: read apart, a fill between them would pair a new size with an
-        old margin. No precompile reports a liquidation price, so it is None.
+        old margin.
+
+        No precompile reports a liquidation price. These reads, with
+        `perpAssetInfo`'s `max_leverage`, are enough to compute it
+        (docs/DEVELOPMENT.md, "The liquidation price, from precompiles"). The
+        code leaves it None.
 
         `margin_used` is the account's, across all its venue positions, also
         for an isolated one: the same as the venue position's while the
