@@ -437,6 +437,9 @@ When changing how the bot hedges.
   so it also catches an account drained mid-run. `AlphaBot.start` calls
   both once and logs `read_leverage` and the account value, 0 or below
   while unfunded: the ticks fund it.
+- Hyperliquid's docs:
+  [Robust price indices](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/robust-price-indices)
+  (the mark price).
 
 ## The Hyper Core venue
 
@@ -607,6 +610,21 @@ of it.
   `Exchange`) times out after `hl_info.HTTP_TIMEOUT_S` (10 s).
 - `alpha_bot.core_venue_from_config` builds it; the perp leg and the tick's
   first step use it.
+- Hyperliquid's docs:
+  - [HyperEVM](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm)
+    and
+    [Interacting with HyperCore](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/interacting-with-hypercore):
+    the read precompiles and CoreWriter's actions;
+  - [HyperCore and HyperEVM transfers](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/hypercore-less-than-greater-than-hyperevm-transfers):
+    moving tokens between the two;
+  - [Tick and lot size](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size):
+    the order grid;
+  - [Funding](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding),
+    and the `userFunding` request in
+    [Info endpoint: perpetuals](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals);
+  - [Signing](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/signing):
+    the exchange API's signatures, as `vault-admin`'s big-block toggle
+    uses them.
 
 ## Hyper Core facts
 
@@ -623,6 +641,11 @@ the vault's guards.
   they are given as "when measured", next to the request that shows the
   current value.
 - Facts SETUP and the sections above already state are linked from here.
+- Hyperliquid's docs:
+  [Info endpoint](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint)
+  (the requests),
+  [Interacting with HyperCore](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/interacting-with-hypercore)
+  (the precompiles).
 
 ### Leverage and margin mode
 
@@ -661,6 +684,10 @@ the vault's guards.
   notional (`maxLeverage` 40) and tier 2 above it (`maxLeverage` 20).
   Every formula here is tier 1's; tier 2 is far above any position cap
   `provision` sets.
+- Hyperliquid's docs:
+  [Margining](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/margining),
+  [Margin tiers](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/margin-tiers).
+  Neither gives the default leverage's value; it is measured.
 
 ### The liquidation price, from precompiles
 
@@ -720,6 +747,11 @@ No precompile reports a liquidation price, but the ones
   it as BTC rises, until the tick moves more margin.
 - Core values the margin and liquidates at the mark price
   ([The perp leg](#the-perp-leg)).
+- Hyperliquid's docs:
+  [Liquidations](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/liquidations)
+  (the formula above is its formula, with the mark substituted away),
+  [Info endpoint: perpetuals](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals)
+  (`clearinghouseState`, `activeAssetData`, `meta`).
 
 ## Logging
 

@@ -121,6 +121,11 @@ Refused at startup:
   margin (Core's default). An isolated short is backed by its own margin
   only, which the alpha bot does not top up: startup and every tick stop
   with an error on one.
+- Hyperliquid's docs:
+  [Margining](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/margining)
+  (cross and isolated margin, leverage),
+  [Interacting with HyperCore](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/interacting-with-hypercore)
+  (the read precompiles and CoreWriter's actions).
 
 ### The keys
 
@@ -448,6 +453,8 @@ against the WithdrawManager the vault names. Each runs `verify` first, as
   to `LANDING_TIMEOUT_S` (10 minutes) for it to land; if it does not, it
   leaves the flag on and prints a warning. Run `big-blocks-off` once the
   clone has landed, before starting the alpha bot.
+- Hyperliquid's docs:
+  [Dual-block architecture](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/dual-block-architecture).
 
 ## Running
 
@@ -780,6 +787,9 @@ and pitfall below has been tried on HyperEVM mainnet.
   to a multiple of 100 wei. $0.05 is enough on mainnet.
 - The vault waits until the USDC lands on HyperEVM; on mainnet, in the
   next block.
+- Hyperliquid's docs:
+  [HyperCore and HyperEVM transfers](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/hypercore-less-than-greater-than-hyperevm-transfers)
+  (system addresses, the route both ways).
 
 ### 5. Remove the route again
 
