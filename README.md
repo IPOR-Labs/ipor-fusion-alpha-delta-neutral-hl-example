@@ -23,7 +23,9 @@ section lists what the code does not do and the risks no code removes.
 - **No liquidation monitoring.** The short runs at Hyper Core's default
   leverage (a vault cannot set it), with margin sized as if at
   `MARGIN_LEVERAGE` (5x); the alpha bot neither reads the short's
-  liquidation price nor warns near it.
+  liquidation price nor warns near it. The price can be computed from the
+  precompiles the alpha bot already reads
+  ([The liquidation price, from precompiles](docs/DEVELOPMENT.md#the-liquidation-price-from-precompiles)).
 - **A liquidated vault does not recover by itself.** When a liquidation
   leaves the Core account at 0 or below with the vault's capital in UBTC,
   every tick stops before the spot leg can sell, and the error asks for a
@@ -151,7 +153,10 @@ section lists what the code does not do and the risks no code removes.
 - **Negative funding.** The yield is the perp funding; when funding turns
   negative, the short pays it.
 - **Liquidation.** A sharp BTC rise can liquidate the short. Margin sized
-  as if at 5x leaves room, not a guarantee.
+  as if at 5x leaves room for a rise of about 18.5 % (at BTC's
+  `maxLeverage` when measured) while the margin is at its target, and
+  less once BTC has risen and the margin waits for a tick to top it up
+  ([distance to liquidation](docs/DEVELOPMENT.md#the-liquidation-price-from-precompiles)).
 - **The wrapped BTC.** The spot leg holds a wrapped BTC token on HyperEVM:
   its peg, its issuer and the swap's liquidity are risks the hedge does
   not cover.

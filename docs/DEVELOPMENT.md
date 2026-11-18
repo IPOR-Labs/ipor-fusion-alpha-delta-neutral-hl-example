@@ -28,6 +28,9 @@ editable). The two commands are `[project.scripts]` in `pyproject.toml`:
   `validation.py`: how the bot talks to the exchange the hedge lives on,
   from the vault's own Core account. When changing what the perp leg asks
   of it.
+- [Hyper Core facts](#hyper-core-facts) – measured on mainnet: leverage,
+  margin mode, the liquidation price and its distance. When changing the
+  perp leg, the margin step or the vault's guards.
 - [Logging](#logging) – `logging_config.py`: structured events, the
   redaction, how to log a new field. When adding a log event or a secret.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
@@ -378,9 +381,11 @@ When changing how the bot hedges.
   false): nothing tops it up, so a rally could liquidate it while the
   account holds free margin. `read_short_btc(cross_required=False)` skips
   that check, for reads that send nothing (`vault_admin.read_status`).
-  The margin mode shows only on an open position: on a flat account set to
-  isolated, the first order opens an isolated short, and the check stops
-  the next tick.
+  Core reports the margin mode while flat too, but `venue_position`
+  returns `None` then, so the check sees it only on an open position
+  ([Leverage and margin mode](#leverage-and-margin-mode)): on a flat account set
+  to isolated, the first order opens an isolated short, and the check
+  stops the next tick.
 - Orders: immediate-or-cancel, limit price = mark price shifted by
   `PerpLegConfig.perp_slippage_bps` (sell below the mark to grow the short,
   buy above it to shrink it; buys are `reduce_only`). Price and size are
@@ -505,8 +510,10 @@ of it.
       answer to the whole call, raises; nothing is re-read alone.
     - Only native perps: a coin on a HIP-3 dex is refused at construction.
     - `margin_used` is the account's, across all its venue positions, also
-      for an isolated one; `liquidation_px` is `None` (no precompile
-      reports it).
+      for an isolated one. `liquidation_px` is `None`: no precompile
+      reports it, and the code does not compute it from the ones that
+      give it ([The liquidation price, from
+      precompiles](#the-liquidation-price-from-precompiles)).
     - `order` is the vault's `execute` with one `HyperCoreOrderFuse.enter`
       action (IOC), signed by `ctx`'s signer, which needs the vault's alpha
       role. It returns a `SentOrder` whose `SentTx` holds the transaction
@@ -600,6 +607,119 @@ of it.
   `Exchange`) times out after `hl_info.HTTP_TIMEOUT_S` (10 s).
 - `alpha_bot.core_venue_from_config` builds it; the perp leg and the tick's
   first step use it.
+
+## Hyper Core facts
+
+Facts about Hyper Core that the code relies on or an extension needs,
+measured on mainnet. For anyone changing the perp leg, the margin step or
+the vault's guards.
+
+- Each fact names the info API request or the precompile that shows it,
+  so it can be checked again. Info API requests are POSTed to
+  `https://api.hyperliquid.xyz/info` as JSON, e.g.
+  `{"type": "meta"}`; the precompiles are read through the SDK's
+  `HyperCoreReader`.
+- Hyperliquid's parameters can change (`maxLeverage`, the margin tiers):
+  they are given as "when measured", next to the request that shows the
+  current value.
+- Facts SETUP and the sections above already state are linked from here.
+
+### Leverage and margin mode
+
+- Already covered: the alpha bot never sets the leverage, CoreWriter has
+  no action for leverage or margin mode, BTC stays on cross margin, and
+  the alpha bot stops on an isolated short
+  ([SETUP, Hyper Core: the vault's own account](SETUP.md#hyper-core-the-vaults-own-account)).
+- Core's default, for an account that never set one: cross margin at
+  `min(20, maxLeverage)`; isolated for an asset marked `onlyIsolated`.
+  BTC's `maxLeverage` was 40 when measured, so its default is cross 20x.
+  - Shown by `{"type": "activeAssetData", "user": <address>, "coin":
+    "BTC"}` (field `leverage`); `maxLeverage` and the margin tables by
+    `{"type": "meta"}`, or `maxLeverage` by `HyperCoreReader.perp_asset_info`
+    (precompile `0x80A`).
+  - Core does not tell a contract from a wallet: a Plasma Vault's account
+    gets the same default. A vault's short opened through the order fuse
+    runs at cross 20x.
+- `0x813` (`HyperCoreReader.position`) reports the leverage and the margin
+  mode (`leverage`, `is_isolated`) also while the account is flat on the
+  coin, and for an account Core does not know yet (the default then).
+  `CoreVenueVault.venue_position` returns `None` when flat, so the code
+  reads neither until a position is open
+  ([The perp leg](#the-perp-leg)).
+- CoreWriter action 9 (add API wallet) could approve a key that signs
+  Hyperliquid's `updateLeverage` for the vault's account. That key could
+  also trade the account around every guard of the vault's fuses, and no
+  market-55 fuse sends the action.
+- The leverage setting sets only the initial margin: what Core reserves
+  for a cross position is `notional / leverage`. The maintenance margin,
+  which decides liquidation, is `notional / (2 x maxLeverage)` whatever
+  the setting: for BTC at `maxLeverage` 40, 1/80 (1.25 %) of the
+  notional. Checked on cross accounts at 10x, 13x, 29x and 40x. So the
+  leverage Core shows (20x) does not measure the vault's risk; the
+  margin ratio below does.
+- Margin tiers: BTC's table had two when measured, tier 1 up to $150M
+  notional (`maxLeverage` 40) and tier 2 above it (`maxLeverage` 20).
+  Every formula here is tier 1's; tier 2 is far above any position cap
+  `provision` sets.
+
+### The liquidation price, from precompiles
+
+No precompile reports a liquidation price, but the ones
+`CoreVenueVault.venue_position` already reads, plus `0x80A`, give it.
+
+- The formula:
+
+  ```
+  liq_px = -raw / (szi x (1 - side x mmr))
+  mmr    = 1 / (2 x maxLeverage)
+  side   = +1 for a long, -1 for a short
+  raw    = raw_usd           (0x80F, account_margin_summary), cross
+         = isolated_raw_usd  (0x813, position), isolated
+  ```
+
+  `szi` is signed (negative for a short); `raw` and `szi` scaled to USD
+  and coins first (`usd_from_raw`, `szi_from_raw`). The mark cancels out:
+  the formula itself needs no mark price. `liq_px <= 0` means no
+  liquidation price (the info API reports `null`); a long backed by more
+  than its notional is one case.
+- Where it holds:
+  - an isolated venue position, always;
+  - a cross one only while it is the account's sole venue position
+    (`0x80F`'s `ntl_pos` equals `|szi| x mark`);
+  - in the standard account mode, which keeps Spot and Perps apart;
+  - in tier 1 of the margin table.
+
+  In a mode where Core spot USDC also backs the perps, the perp account
+  value is not the whole collateral, and the formula is wrong.
+- Checked against the info API's `liquidationPx` (`{"type":
+  "clearinghouseState", "user": <address>}`) to about 1e-15 relative: on
+  14 accounts from the precompiles alone, and on 23 from the info API's
+  own inputs.
+- The identities behind it (USD, after scaling):
+  - `account_value = raw_usd + sum(szi x mark)` over the account's venue
+    positions (`0x80F`);
+  - an isolated venue position's margin, unrealized PnL included:
+    `isolated_raw_usd + szi x mark`;
+  - a cross venue position's own margin: `|szi| x mark / leverage`;
+  - `0x80F`'s `margin_used` is the sum of those over the account, which
+    is why `VenuePerpPosition.margin_used` is account-wide
+    ([The Hyper Core venue](#the-hyper-core-venue)).
+- Distance to liquidation, for one cross short: with `m` = account value
+  / notional (the margin ratio), BTC must rise by
+  `d = (m - mmr) / (1 + mmr)` from the mark. For BTC (`mmr` 1/80):
+
+  | `m`                           | Effective leverage | `d`    |
+  |-------------------------------|--------------------|--------|
+  | 1/5 (`MARGIN_LEVERAGE`, 5)    | 5x                 | 18.5 % |
+  | 1/8                           | 8x                 | 11.1 % |
+  | 1/10                          | 10x                | 8.6 %  |
+  | 1/20 (Core's initial margin)  | 20x                | 3.7 %  |
+  | 1/40                          | 40x                | 1.2 %  |
+
+  The tick's margin target is the first row. The margin ratio falls below
+  it as BTC rises, until the tick moves more margin.
+- Core values the margin and liquidates at the mark price
+  ([The perp leg](#the-perp-leg)).
 
 ## Logging
 
