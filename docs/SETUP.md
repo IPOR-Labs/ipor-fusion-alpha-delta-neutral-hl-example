@@ -93,7 +93,9 @@ Refused at startup:
   other account and no other key: an order is the vault's `execute`,
   signed by the alpha bot signer, so both legs go through `PROVIDER_URL`.
 - The margin is the vault account's Perps balance. Hyper Core keeps Spot
-  and Perps balances apart; USDC in Spot does not count.
+  and Perps balances apart in the standard account mode, which a vault's
+  account is in; USDC in Spot does not count
+  ([Account modes](DEVELOPMENT.md#account-modes)).
 - The alpha bot moves the margin from the vault's USDC (tick step 6,
   [Running](#running)), a fresh vault's first margin included: deposit
   USDC to the vault and start the bot. The short's notional follows the
@@ -780,8 +782,8 @@ and pitfall below has been tried on HyperEVM mainnet.
   of 100, as it must convert to the EVM's 6 decimals and back: any other
   amount reverts (`HyperCoreSendFuseAmountNotRepresentable`).
 - Core charges a fee on top of the amount, and drops a send of the whole
-  balance. The contracts' documentation gives the fee as 0.002-0.0045
-  USDC; after a send, the fee is Core spot's drop minus the amount sent
+  balance. The fee measured 0.00145-0.0045 USDC per send; after a send,
+  the fee is Core spot's drop minus the amount sent
   (`vault-admin status` shows Core spot). Leave a reserve of ten times
   the fee or more: amount = free Core spot USDC - reserve, rounded down
   to a multiple of 100 wei. $0.05 is enough on mainnet.

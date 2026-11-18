@@ -29,8 +29,9 @@ editable). The two commands are `[project.scripts]` in `pyproject.toml`:
   from the vault's own Core account. When changing what the perp leg asks
   of it.
 - [Hyper Core facts](#hyper-core-facts) – measured on mainnet: leverage,
-  margin mode, the liquidation price and its distance. When changing the
-  perp leg, the margin step or the vault's guards.
+  margin mode, the liquidation price and its distance, `withdrawable`,
+  account modes, moving USDC back from Core. When changing the perp leg,
+  the margin step or the vault's guards.
 - [Logging](#logging) – `logging_config.py`: structured events, the
   redaction, how to log a new field. When adding a log event or a secret.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
@@ -713,7 +714,8 @@ No precompile reports a liquidation price, but the ones
   - an isolated venue position, always;
   - a cross one only while it is the account's sole venue position
     (`0x80F`'s `ntl_pos` equals `|szi| x mark`);
-  - in the standard account mode, which keeps Spot and Perps apart;
+  - in the standard account mode, which keeps Spot and Perps apart
+    ([Account modes](#account-modes));
   - in tier 1 of the margin table.
 
   In a mode where Core spot USDC also backs the perps, the perp account
@@ -752,6 +754,81 @@ No precompile reports a liquidation price, but the ones
   (the formula above is its formula, with the mark substituted away),
   [Info endpoint: perpetuals](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals)
   (`clearinghouseState`, `activeAssetData`, `meta`).
+
+### `withdrawable`
+
+- The perp margin Core lets the account move out: precompile `0x803`
+  (`HyperCoreReader.withdrawable`), USD with 6 decimals. `0x803` and the
+  info API's `withdrawable` (`clearinghouseState`) agree to the
+  micro-dollar.
+- `withdrawable = account value - max(margin used, 10 % x notional)`,
+  measured on two accounts with open positions: the account value minus
+  `withdrawable` was 10.0 % of the notional to the cent, with the margin
+  used at 5 %.
+- At Core's default 20x, the margin used is 5 % of the notional, so the
+  10 % term binds. The vault's margin target is 1/`MARGIN_LEVERAGE` (5) =
+  20 % of the notional, so `withdrawable` never limits a return of margin
+  above the target. It would with `MARGIN_LEVERAGE` above 10.
+- With no venue position, `withdrawable` equals the account value
+  ([SETUP, Winding down: step 2](SETUP.md#2-perp-margin-to-core-spot)).
+- `HyperCoreMarginFuse` moving margin from perp to Core spot reverts on
+  an amount above `withdrawable`.
+
+### Account modes
+
+Hyper Core accounts run in one of several modes, which decide whether
+Spot and Perps balances are kept apart. The vault's fuses and this code
+assume the mode that keeps them apart.
+
+- Read by the info API: `{"type": "userAbstraction", "user": <address>}`
+  (the `hyperliquid` SDK's `Info.query_user_abstraction_state`). No
+  precompile reports it.
+- The values and the names Hyperliquid's app gives them:
+
+  | API value         | App name           | Spot and Perps            |
+  |-------------------|--------------------|---------------------------|
+  | `default`         | (never set)        | apart                     |
+  | `disabled`        | Manual / Standard  | apart                     |
+  | `unifiedAccount`  | Unified account    | one balance per asset     |
+  | `portfolioMargin` | Portfolio margin   | one portfolio, eligible   |
+  |                   |                    | assets back the perps     |
+
+  A never-used address and a Plasma Vault both read `default` when
+  measured; the vault's Spot USDC did not count as margin, and the
+  liquidation formula held. The guides call `default` and `disabled`
+  together the standard mode.
+- In `unifiedAccount` and `portfolioMargin`, Spot USDC backs the perps:
+  - the perp account value is not the whole collateral, so the
+    liquidation formula above is wrong. When measured, it failed on a
+    `unifiedAccount` account with Spot USDC beyond its perp account value
+    (the info API reported no liquidation price), and held on two whose
+    Spot USDC equalled it;
+  - Core spot's `hold` also counts the USDC backing the perps (measured:
+    on one such account it was the whole Spot USDC). The tick's free
+    Core spot USDC (`CoreSpotUsdc.free`, [The tick loop](#the-tick-loop))
+    is wrong too.
+- Setting the mode: the exchange API's `userSetAbstraction` action (the
+  SDK's `Exchange.user_set_abstraction`), or CoreWriter action 16. No
+  market-55 fuse sends action 16, and a contract cannot sign the API
+  action, so a vault stays in the mode it has.
+- The code does not read the mode
+  ([README, known limits](../README.md#limits-of-the-current-code)).
+- Hyperliquid's docs:
+  [Account abstraction modes](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/account-abstraction-modes).
+
+### Moving USDC back from Core
+
+- The route: `HyperCoreSendFuse` sends Core spot USDC to the USDC system
+  address (CoreWriter action 13, `sendAsset`), which credits the vault's
+  USDC on HyperEVM. `provision` does not install it.
+- While the send is pending, the vault stores market 55 as its live value
+  minus the amount sent. The send settles when the USDC lands on HyperEVM
+  or at `TransferTimeoutSeconds`.
+- Core charges a fee on top of the amount and silently drops a send of
+  the whole balance.
+- Adding the route, the amount, the fee and the reserve:
+  [SETUP, Winding down a vault by hand](SETUP.md#winding-down-a-vault-by-hand),
+  steps 3 and 4.
 
 ## Logging
 

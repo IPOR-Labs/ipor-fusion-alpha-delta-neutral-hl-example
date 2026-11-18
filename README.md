@@ -48,10 +48,10 @@ section lists what the code does not do and the risks no code removes.
   re-granted by hand
   ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market)).
 - **The Core account mode is not checked.** The vault's Hyper Core fuses
-  support only the Standard mode, which keeps Spot and Perps balances
-  apart; on an account in another mode, the margin moves and the vault's
-  valuation of its Core account can be wrong
-  ([Hyper Core: the vault's own account](docs/SETUP.md#hyper-core-the-vaults-own-account)).
+  support only the standard mode (API values `default` and `disabled`),
+  which keeps Spot and Perps balances apart. On an account in another
+  mode, the margin moves and the vault's valuation of its Core account
+  can be wrong ([Account modes](docs/DEVELOPMENT.md#account-modes)).
 - **Only Hyperliquid's own HyperEVM node is accepted.** The alpha bot and
   `vault-admin` take a node whose client version does not start with
   "hyperliquid evm" for a fork, and refuse it. Some RPC providers run
