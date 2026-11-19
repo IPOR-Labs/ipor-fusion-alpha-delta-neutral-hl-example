@@ -36,9 +36,12 @@ section lists what the code does not do and the risks no code removes.
   ([Recovering a liquidated vault](docs/EXTENDING.md#recovering-a-liquidated-vault)).
 - **Nothing runs while the alpha bot is stopped.** Nothing rebalances the
   legs or tops the margin up, and only a tick refreshes the vault's stored
-  Hyper Core value: after a large BTC move, deposits and withdrawals
-  revert at the NAV-jump breaker until the alpha bot runs again
-  ([Running](docs/SETUP.md#running);
+  Hyper Core value. A BTC move large enough meanwhile trips the NAV-jump
+  breaker. Every Hyper Core action then reverts, the alpha bot's own
+  refresh included, and so does every deposit and withdrawal, until
+  FUSE_MANAGER re-grants the guards by hand. A small vault trips on a
+  move of a few percent: about 2.5 % for a $160 vault
+  ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market);
   [a refresh command](docs/EXTENDING.md#refreshing-market-55-from-vault-admin)).
 - **A second alpha bot on the same vault is not refused.** Two alpha bots
   on one vault read the same state and each send a step, so a tick can

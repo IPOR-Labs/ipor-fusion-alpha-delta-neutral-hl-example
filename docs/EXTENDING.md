@@ -450,8 +450,11 @@ important (the scale at the top) and a rough size. Most have an entry in
   action is pending. Anyone else who calls `updateMarketsBalances` does
   the same.
 - Why: while the alpha bot is stopped, the stored value of market 55
-  ages. After a BTC move of about 10 %, the NAV-jump breaker makes
-  deposits and redeems revert until something refreshes it.
+  ages. A BTC move of a few percent (about 10 % in a large vault) then
+  trips the NAV-jump breaker, and a refresh cannot undo a trip
+  ([SETUP, The Hyper Core market](SETUP.md#the-hyper-core-market)).
+  Refreshing while the alpha bot is stopped keeps the stored value close
+  to the live one.
 - Importance: should be done. Rough size: 40-80 lines.
 
 ### Refusing `vault-admin` sends into a pending vault
