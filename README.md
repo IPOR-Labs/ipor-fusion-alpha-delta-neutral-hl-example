@@ -40,6 +40,11 @@ section lists what the code does not do and the risks no code removes.
   revert at the NAV-jump breaker until the alpha bot runs again
   ([Running](docs/SETUP.md#running);
   [a refresh command](docs/EXTENDING.md#refreshing-market-55-from-vault-admin)).
+- **A second alpha bot on the same vault is not refused.** Two alpha bots
+  on one vault read the same state and each send a step, so a tick can
+  move up to twice `MAX_STEP_USD`, and their perp orders' client ids can
+  collide
+  ([One alpha bot per vault](docs/EXTENDING.md#one-alpha-bot-per-vault)).
 - **Provisional guard values.** The vault's Hyper Core market limits
   (order and position caps, the margin transfer cap, the mark-to-oracle
   deviation, the NAV-jump breaker, the transfer timeout, send caps) are
@@ -182,7 +187,8 @@ section lists what the code does not do and the risks no code removes.
   not cover.
 - **Residual delta.** Between ticks, and while one leg has traded and the
   other has not, the vault is not exactly neutral. At rest the alpha bot
-  leaves gaps under its trade floor, `PERP_MIN_TRADE_USD` ($10).
+  leaves gaps under its trade floor, `PERP_MIN_TRADE_USD` ($10)
+  ([the hedge's resting residual](docs/EXTENDING.md#the-hedges-resting-residual)).
 - **Costs.** Swap fees and slippage, perp fees and gas come out of the
   yield; a small vault may not cover them.
 - **Venues and contracts.** Hyperliquid (Hyper Core and HyperEVM), the swap

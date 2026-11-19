@@ -35,6 +35,9 @@ read [SETUP.md](SETUP.md).
   limit: order outcomes, transfer outcomes, liquidation recovery, swap
   minimums, gas, RPC errors, the guards, `vault-admin`, provisioning,
   batched reads.
+- [Further ideas](#further-ideas) – smaller changes that need a decision
+  first: type checks, one alpha bot per vault, stall reports, keys from
+  a file, the trade floors, the hedge's residual.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk)
   – a local `ipor-fusion.py` checkout, for an extension that needs SDK
   features.
@@ -504,6 +507,113 @@ important (the scale at the top) and a rough size. Most have an entry in
 - Keep `_decoded`'s rule: a failed sub-call raises, and is never re-read
   alone. Check that the pending-state read works as a sub-call.
 - Importance: nice to have. Rough size: 80-150 lines.
+
+## Further ideas
+
+Smaller changes that still need a decision before a design: each says
+what it changes, why, and what to decide first. For anyone polishing the
+example; the importance uses the scale at the top.
+
+### Checking `CoreVenue` conformance automatically
+
+- What: run `uv run pyright` in CI, or compare each `CoreVenue` method's
+  signature with the implementation's in a test (`inspect.signature`).
+- Why: pyright is the only check that `CoreVenueVault` and the test
+  stubs take the protocol's arguments. The tests' `isinstance` against
+  the `runtime_checkable` protocol checks method names only. Pyright runs
+  when someone runs it ([DEVELOPMENT, Checks](DEVELOPMENT.md#checks)).
+- Also: `_leg` in `tests/test_perp_leg.py` passes the stub under
+  `# type: ignore[arg-type]`, which hides a stub that drifted from the
+  protocol as well.
+- Importance: nice to have. Rough size: 10-30 lines for a CI job, 30-60
+  for a test.
+
+### One alpha bot per vault
+
+- What: refuse to start while another alpha bot runs on the same vault,
+  for example with a lock file.
+- Why: two alpha bots read the same state and each send a step.
+  `MAX_STEP_USD` bounds one alpha bot's tick, not their sum. Their perp
+  orders' cloids also assume one alpha bot per Hyper Core account
+  ([DEVELOPMENT, The perp leg](DEVELOPMENT.md#the-perp-leg)).
+- Open: a lock file covers one host only. Running one instance can be
+  the deployment's job instead, which the guides leave to the client.
+- Importance: should be done. Rough size: 20-50 lines.
+
+### Reporting convergence stalls
+
+- What: a stall reason per leg, kept across ticks: margin move refused,
+  order not filled, step capped by `MAX_STEP_USD`, step under the trade
+  floor. Warn when one reason repeats for several ticks.
+- Why: a leg can stop converging without an error. README's "A step cap
+  near the perp minimum stalls the spot leg" is one case; a margin move
+  refused every tick is another. The tick event shows the reason one tick
+  at a time (`spot_clamped_by`, `perp_clamped_by`, `spot_held_by`,
+  `margin_error`).
+- Open: how many ticks in a row make a stall. A step held back by
+  `usdc_available` or by the lot grid usually clears on its own.
+- Where: in `AlphaBot`, across ticks. Never in `step_towards`: raising
+  there turns a state worth reporting into a dead tick. The unfilled
+  order overlaps [Checking order outcomes](#checking-order-outcomes).
+- Importance: should be done. Rough size: 60-120 lines.
+
+### Keys from a file
+
+- What: a `KEY_FILE` setting naming a file outside the repository (mode
+  600) that holds `PRIVATE_KEY`. The environment variable overrides it,
+  for a one-off run.
+- Why: [SETUP, The keys](SETUP.md#the-keys) keeps the key out of `.env`
+  and leaves its storage to the client's secret store. A file reader
+  gives an operator without one a safe default.
+- Open: the reader is an application feature that favors one way of
+  storing secrets, a choice the guides leave to the client.
+- Where: `config.read_secret`, `main.main`.
+- Importance: nice to have. Rough size: 30-60 lines.
+
+### A relative no-trade band
+
+- What: a band in basis points of the target notional, beside the
+  absolute trade floors (`SPOT_MIN_TRADE_USD`, `PERP_MIN_TRADE_USD`).
+- Why: the short's PnL offsets the spot's, so a price move leaves the
+  deployable capital `D` in place
+  ([DEVELOPMENT, The tick loop](DEVELOPMENT.md#the-tick-loop)). A BTC
+  move by the fraction `e` then opens a gap of about `held_usd x e`,
+  where `held_usd` is the spot leg's value. The spot leg trades once that
+  gap passes `SPOT_MIN_TRADE_USD` ($5): at 5 bp for $10k of spot.
+- BTC moves about 5 bp in a typical minute: one standard deviation,
+  2.1 % a day / sqrt(1440)
+  ([HYPERCORE, volatility](HYPERCORE.md#btc-on-hyperliquid-volatility-and-funding)).
+  A large vault then trades most ticks at `DEFAULT_TICK_SECONDS` (60),
+  paying a swap and a perp fee on a book that was hedged all along.
+- Where: the dust checks in `SpotLeg.step_towards` and
+  `PerpLeg._sized_step`; the target notional from `capital_targets`.
+- Importance: should be done before the vault grows. Rough size: 40-80
+  lines.
+
+### The hedge's resting residual
+
+- What: choose how the perp leg rounds a step to the lot grid.
+  `normalize_sz` floors it, so an order leaves up to one lot of the gap.
+  Rounding to nearest halves that, and sometimes overshoots the target.
+- Why: at rest, the short sits up to `PERP_MIN_TRADE_USD` ($10) off its
+  target: under the spot after the spot grew, over it after the spot
+  shrank. A monitor of the hedge must expect this band
+  ([README: Residual delta](../README.md#risks-inherent-to-the-strategy)).
+- Open: whether the lot matters at all, as the $10 floor is larger.
+  Measure first: the tick event's `perp_target_btc` against the next
+  tick's `perp_short_btc`.
+- Importance: nice to have. Rough size: 10-30 lines.
+
+### `SPOT_MIN_TRADE_USD` as a setting
+
+- What: make `SPOT_MIN_TRADE_USD` ($5) a setting once a second
+  deployment needs another value. It trades the swap route's fees against
+  how closely the spot leg tracks its target: a cheaper route wants it
+  lower.
+- `PERP_MIN_TRADE_USD` is Hyper Core's own minimum order value, so it
+  remains a constant.
+- Where: `config.py`, `load_config`.
+- Importance: nice to have. Rough size: 10-30 lines.
 
 ## Working against an unreleased SDK
 
