@@ -27,7 +27,8 @@ section lists what the code does not do and the risks no code removes.
   `MARGIN_LEVERAGE` (5x); the alpha bot neither reads the short's
   liquidation price nor warns near it. The price can be computed from the
   precompiles the alpha bot already reads
-  ([The liquidation price, from precompiles](docs/DEVELOPMENT.md#the-liquidation-price-from-precompiles)).
+  ([The liquidation price, from precompiles](docs/DEVELOPMENT.md#the-liquidation-price-from-precompiles);
+  [extending it](docs/DEVELOPMENT.md#liquidation-monitoring)).
 - **A liquidated vault does not recover by itself.** When a liquidation
   leaves the Core account at 0 or below with the vault's capital in UBTC,
   every tick stops before the spot leg can sell, and the error asks for a
@@ -53,7 +54,8 @@ section lists what the code does not do and the risks no code removes.
   support only the standard mode (API values `default` and `disabled`),
   which keeps Spot and Perps balances apart. On an account in another
   mode, the margin moves and the vault's valuation of its Core account
-  can be wrong ([Account modes](docs/DEVELOPMENT.md#account-modes)).
+  can be wrong ([Account modes](docs/DEVELOPMENT.md#account-modes);
+  [a startup check](docs/DEVELOPMENT.md#liquidation-monitoring)).
 - **Only Hyperliquid's own HyperEVM node is accepted.** The alpha bot and
   `vault-admin` take a node whose client version does not start with
   "hyperliquid evm" for a fork, and refuse it. Some RPC providers run

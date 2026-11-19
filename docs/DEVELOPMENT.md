@@ -36,8 +36,8 @@ editable). The two commands are `[project.scripts]` in `pyproject.toml`:
   redaction, how to log a new field. When adding a log event or a secret.
 - [Extending: what the code leaves out](#extending-what-the-code-leaves-out)
   – designs for what README's limits leave out: returning excess margin,
-  withdrawals beyond idle USDC. When taking the example towards
-  production.
+  withdrawals beyond idle USDC, liquidation monitoring. When taking the
+  example towards production.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
   a local `ipor-fusion.py` checkout. When the bot needs SDK features not on
   PyPI yet.
@@ -1159,6 +1159,61 @@ Required before production. Needs
   [SETUP, Winding down a vault by hand](SETUP.md#winding-down-a-vault-by-hand).
 - Pointers: `alpha_bot.capital_targets`, `tick_reads`;
   `vault_admin.cmd_release`, `releases_other_shares`.
+
+### Liquidation monitoring
+
+The alpha bot neither reads the short's liquidation price nor warns near
+it, and it does not check the Core account's mode
+([README: No liquidation monitoring](../README.md#limits-of-the-current-code)).
+Required before production: a liquidation closes the hedge and can leave
+the vault stuck until a manual deposit. Rough size: 390-640 lines.
+
+- The read, in `CoreVenueVault.venue_position`, from the batch it already
+  makes:
+  - keep `max_leverage`. `_resolve` reads it from `0x80A` at
+    construction, and `_Market` gains the field;
+  - compute `liquidation_px` by the formula of
+    [The liquidation price, from precompiles](#the-liquidation-price-from-precompiles),
+    for an isolated venue position or a cross one the account holds
+    alone. Otherwise, or at `liq_px <= 0`, it stays None, which
+    `VenuePerpPosition.liquidation_px` already allows;
+  - make `margin_used` the venue position's own margin, by the same
+    section's identities. It is account-wide in the code, and no consumer
+    outside the venue reads it.
+- The rule, pure and tested offline: the maintenance margin rate from
+  `max_leverage`, the liquidation price, and the distance to it
+  (`liq_px / mark - 1`, positive for a short).
+- The tick: read the venue position through the perp leg, so the tick
+  still makes one `venue_position` call, and `read_short_btc` derives from
+  it. The tick event gains three fields, null while flat:
+  - the liquidation price;
+  - the distance to it, in percent;
+  - the margin ratio, account value / notional, in percent.
+- A warning: a separate event on every tick while the distance is below a
+  threshold. 10 % is a starting point. For BTC at `maxLeverage` 40, the
+  margin ratio there is about 1/8.8: the margin has lost about 40 % of
+  its target, and the top-ups are not keeping up. `check_signer_gas` is the pattern.
+- The warning changes nothing the tick does. A rule that holds spot
+  increases back near liquidation, as `spot_held_by` does for a refused
+  margin move, is a possible next step.
+- `vault-admin status` shows the same three values. `read_status` reads
+  the short through `read_short_btc` (isolated allowed), so it gets them
+  from the same perp-leg read.
+- Startup: refuse a Core account whose mode pools Spot and Perps
+  ([Account modes](#account-modes)). In those modes `D`, the margin step's
+  free Core spot USDC and the liquidation price are all wrong.
+  - The read: the info API's `userAbstraction`, through the `hyperliquid`
+    SDK's `Info.query_user_abstraction_state`. It goes into `hl_info.py`.
+  - No market-55 fuse sends action 16, so a vault keeps its mode. The
+    refusal guards against a change by another route, such as
+    Hyperliquid's.
+- Pointers:
+  - the read: `core_venue_vault.py` (`_Market`, `_resolve`,
+    `venue_position`), `core_venue.VenuePerpPosition`;
+  - the tick: `perp_leg.PerpLeg.read_short_btc`, `alpha_bot.tick_fields`,
+    `check_signer_gas`;
+  - startup: `AlphaBot.start`, `hl_info.py`;
+  - `vault-admin`: `vault_admin.read_status`.
 
 ## Working against an unreleased SDK
 
