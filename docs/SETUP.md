@@ -14,8 +14,8 @@ Hyper Core, the venue the hedge lives on, are in
 - [Creating and funding the vault](#creating-and-funding-the-vault) –
   `vault-admin`: create the Plasma Vault on HyperEVM mainnet, check it,
   deposit, withdraw, show both legs; the Hyper Core market and its guards;
-  small vs big blocks. Once per vault, before the first run; `verify`,
-  `status` and the rest at any time.
+  small vs big blocks; the gas each action uses. Once per vault, before
+  the first run; `verify`, `status` and the rest at any time.
 - [Running](#running) – start the alpha bot; what startup checks; what a
   tick does and logs; the log format and what is masked in it.
 - [Winding down a vault by hand](#winding-down-a-vault-by-hand) – unwind
@@ -299,8 +299,8 @@ and the rest at any time.
   `provision` grants: one key creates the vault and runs the alpha bot. The
   vault itself also holds one of them, `UPDATE_MARKETS_BALANCES_ROLE` (see
   [The Hyper Core market](#the-hyper-core-market)).
-- The signer needs HYPE for gas (the clone alone uses about 9M gas) and,
-  for `deposit`, the USDC.
+- The signer needs HYPE for gas (the clone alone uses about 9M gas; see
+  [Gas per action](#gas-per-action)) and, for `deposit`, the USDC.
 - `provision`, `deposit` and the withdrawal commands ask you to type `yes`
   before sending.
 - Addresses (`--vault`, `--price-manager`): with or without `0x`, any case.
@@ -460,6 +460,38 @@ against the WithdrawManager the vault names. Each runs `verify` first, as
   clone has landed, before starting the alpha bot.
 - Hyperliquid's docs:
   [Dual-block architecture](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/dual-block-architecture).
+
+### Gas per action
+
+The gas each transaction used on mainnet, and the HYPE the signer needs
+for it. For anyone funding the alpha bot signer.
+
+- Measured on one mainnet vault; a range spans every transaction of that
+  kind sent there. Every transaction but the clone fits a small block
+  ([Small and big blocks](#small-and-big-blocks)).
+
+  | Action                                   | Gas used                                   | Block |
+  |------------------------------------------|--------------------------------------------|-------|
+  | `provision`: the clone                   | 9,182,983                                  | big   |
+  | `provision`: the wiring, 18 transactions | about 2.69M in all; the largest tx 506,513 | small |
+  | margin move (`to_core`, `to_perp`)       | 460,335-610,664                            | small |
+  | swap (spot leg)                          | 480,918-529,670                            | small |
+  | perp order                               | 420,885-451,200                            | small |
+  | market-55 refresh                        | 279,142-304,025                            | small |
+
+- `provision` prints the gas of each wiring transaction (`gas <step>:`)
+  once the wiring is done; the clone's gas is on the explorer.
+- HYPE for `provision`: the clone's gas x the big-block gas price
+  (`eth_bigBlockGasPrice`) + the wiring's gas x the gas price
+  (`eth_gasPrice`). Both prices come from RPC methods of HyperEVM nodes.
+  Big and small blocks have separate gas prices, which can differ
+  several-fold.
+- HYPE for running: the formula is in [Running](#running), startup step
+  3; the alpha bot's own logs give each transaction's gas. The steady part
+  is a refresh on each tick that sends no perp order; [Refreshing the
+  market value only when the mark
+  moved](EXTENDING.md#refreshing-the-market-value-only-when-the-mark-moved)
+  is the extension that cuts it.
 
 ## Running
 
