@@ -16,50 +16,50 @@ section lists what the code does not do and the risks no code removes.
 
 - **Margin only goes up.** Margin above its target stays on Hyper Core,
   where it earns nothing and cannot pay withdrawals
-  ([Returning excess margin](docs/DEVELOPMENT.md#returning-excess-margin)).
+  ([Returning excess margin](docs/EXTENDING.md#returning-excess-margin)).
 - **Withdrawals are paid from idle USDC only.** Nothing unwinds the legs,
   and the alpha bot deploys idle USDC to about zero, so a vault whose legs
   have converged cannot pay a withdrawal until the legs are unwound by
   hand ([Winding down a vault by hand](docs/SETUP.md#winding-down-a-vault-by-hand);
-  [extending it](docs/DEVELOPMENT.md#withdrawals-beyond-idle-usdc)).
+  [extending it](docs/EXTENDING.md#withdrawals-beyond-idle-usdc)).
 - **No liquidation monitoring.** The short runs at Hyper Core's default
   leverage (a vault cannot set it), with margin sized as if at
   `MARGIN_LEVERAGE` (5x); the alpha bot neither reads the short's
   liquidation price nor warns near it. The price can be computed from the
   precompiles the alpha bot already reads
   ([The liquidation price, from precompiles](docs/DEVELOPMENT.md#the-liquidation-price-from-precompiles);
-  [extending it](docs/DEVELOPMENT.md#liquidation-monitoring)).
+  [extending it](docs/EXTENDING.md#liquidation-monitoring)).
 - **A liquidated vault does not recover by itself.** When a liquidation
   leaves the Core account at 0 or below with the vault's capital in UBTC,
   every tick stops before the spot leg can sell, and the error asks for a
   USDC deposit; with negative equity, that deposit may need repeating
-  ([Recovering a liquidated vault](docs/DEVELOPMENT.md#recovering-a-liquidated-vault)).
+  ([Recovering a liquidated vault](docs/EXTENDING.md#recovering-a-liquidated-vault)).
 - **Nothing runs while the alpha bot is stopped.** Nothing rebalances the
   legs or tops the margin up, and only a tick refreshes the vault's stored
   Hyper Core value: after a large BTC move, deposits and withdrawals
   revert at the NAV-jump breaker until the alpha bot runs again
   ([Running](docs/SETUP.md#running);
-  [a refresh command](docs/DEVELOPMENT.md#refreshing-market-55-from-vault-admin)).
+  [a refresh command](docs/EXTENDING.md#refreshing-market-55-from-vault-admin)).
 - **Provisional guard values.** The vault's Hyper Core market limits
   (order and position caps, the margin transfer cap, the mark-to-oracle
   deviation, the NAV-jump breaker, the transfer timeout, send caps) are
   proof-of-concept defaults. A margin move over the transfer cap is
   refused every tick, and spot increases wait meanwhile
   ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market);
-  [choosing them](docs/DEVELOPMENT.md#guard-values-for-a-production-vault)).
+  [choosing them](docs/EXTENDING.md#guard-values-for-a-production-vault)).
 - **The guards do not grow with the vault.** `provision` sizes the position
   cap, the margin transfer cap and the NAV-jump floor from
   `--expected-tvl-usd`. A vault that grows past it has its hedge orders
   refused at the position cap. No command resizes the guards: they are
   re-granted by hand
   ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market);
-  [a resize command](docs/DEVELOPMENT.md#resizing-the-guards)).
+  [a resize command](docs/EXTENDING.md#resizing-the-guards)).
 - **The Core account mode is not checked.** The vault's Hyper Core fuses
   support only the standard mode (API values `default` and `disabled`),
   which keeps Spot and Perps balances apart. On an account in another
   mode, the margin moves and the vault's valuation of its Core account
   can be wrong ([Account modes](docs/DEVELOPMENT.md#account-modes);
-  [a startup check](docs/DEVELOPMENT.md#liquidation-monitoring)).
+  [a startup check](docs/EXTENDING.md#liquidation-monitoring)).
 - **Only Hyperliquid's own HyperEVM node is accepted.** The alpha bot and
   `vault-admin` take a node whose client version does not start with
   "hyperliquid evm" for a fork, and refuse it. Some RPC providers run
@@ -70,16 +70,16 @@ section lists what the code does not do and the risks no code removes.
   now and then) ends the process; a failed Hyper Core write is logged and
   the tick goes on. The alpha bot does not restart itself; a restarted one
   re-reads everything and carries on
-  ([Surviving RPC errors](docs/DEVELOPMENT.md#surviving-rpc-errors-and-failed-steps)).
+  ([Surviving RPC errors](docs/EXTENDING.md#surviving-rpc-errors-and-failed-steps)).
 - **A crash after a swap hides the swap.** The `tick` event is logged only
   when a tick completes. If a read or the perp leg raises after a swap has
   landed, the traceback carries no swap transaction and no sign that the
   vault moved. The next start re-reads the legs and hedges the swap
-  ([Surviving RPC errors](docs/DEVELOPMENT.md#surviving-rpc-errors-and-failed-steps)).
+  ([Surviving RPC errors](docs/EXTENDING.md#surviving-rpc-errors-and-failed-steps)).
 - **Provisioning cannot resume.** A `vault-admin provision` that fails
   after the vault is cloned leaves a partly configured vault; `verify`
   lists what is missing, but no command finishes it
-  ([Resuming provisioning](docs/DEVELOPMENT.md#resuming-provisioning)).
+  ([Resuming provisioning](docs/EXTENDING.md#resuming-provisioning)).
 - **The big-block flag is not checked at startup.** A `provision` whose
   clone times out can leave the alpha bot signer's big-block flag on. The
   alpha bot does not read the flag, and every transaction it sends then
@@ -90,29 +90,29 @@ section lists what the code does not do and the risks no code removes.
   Core's live mark; NAV can be off by up to 0.5 % of the spot leg, and a
   deposit or redeem can be timed against it. `vault-admin` shows the
   feed's age but refuses nothing
-  ([Pricing UBTC from Hyper Core](docs/DEVELOPMENT.md#pricing-ubtc-from-hyper-core)).
+  ([Pricing UBTC from Hyper Core](docs/EXTENDING.md#pricing-ubtc-from-hyper-core)).
 - **Swaps set no minimum output.** A spot swap is bounded only by the
   swapper's slippage cap
-  ([a real minimum](docs/DEVELOPMENT.md#a-real-minimum-output-on-swaps)).
+  ([a real minimum](docs/EXTENDING.md#a-real-minimum-output-on-swaps)).
 - **Every tick refreshes the market value.** A tick that sends no perp
   order refreshes the vault's Hyper Core market value: a steady gas (HYPE)
   cost
-  ([refreshing on a moved mark](docs/DEVELOPMENT.md#refreshing-the-market-value-only-when-the-mark-moved)).
+  ([refreshing on a moved mark](docs/EXTENDING.md#refreshing-the-market-value-only-when-the-mark-moved)).
 - **Gas is checked at startup only, and its price is not capped.** The
   alpha bot signer's HYPE is checked when the alpha bot starts; the per-tick
   refresh can drain it unnoticed while it runs. A tick sends at whatever
   gas price the node quotes, short spikes included
-  ([Watching the signer's gas](docs/DEVELOPMENT.md#watching-the-signers-gas)).
+  ([Watching the signer's gas](docs/EXTENDING.md#watching-the-signers-gas)).
 - **Order outcomes are not checked.** A perp order is immediate-or-cancel,
   and its fill is not confirmed; the next tick re-reads the position and
   corrects it. A dropped order shows only as an unchanged position. In a
   fast market, a limit priced off the mark may not cross the book for
   several ticks in a row, and the hedge stalls quietly until it does
-  ([Checking order outcomes](docs/DEVELOPMENT.md#checking-order-outcomes)).
+  ([Checking order outcomes](docs/EXTENDING.md#checking-order-outcomes)).
 - **A Core transfer that settles without effect goes unnoticed.** The tick
   waits while a transfer is pending, but does not tell a transfer that
   timed out without its credit from one that landed
-  ([telling them apart](docs/DEVELOPMENT.md#a-core-transfer-that-settles-without-its-credit)).
+  ([telling them apart](docs/EXTENDING.md#a-core-transfer-that-settles-without-its-credit)).
 - **A step cap near the perp minimum stalls the spot leg.** A
   `MAX_STEP_USD` within about one lot of `PERP_MIN_TRADE_USD` ($10) passes
   the startup check, but every perp step rounds down under the minimum, so
@@ -127,7 +127,7 @@ section lists what the code does not do and the risks no code removes.
 - **One depositor at a time.** `vault-admin release` cannot tell its own
   earlier release from another depositor's request of the same size, and
   may drop the other request
-  ([Withdrawals beyond idle USDC](docs/DEVELOPMENT.md#withdrawals-beyond-idle-usdc)).
+  ([Withdrawals beyond idle USDC](docs/EXTENDING.md#withdrawals-beyond-idle-usdc)).
 - **`vault-admin` prints no transaction hashes.** Its commands report
   what changed (shares, USDC received, gas per provisioning step), but no
   transaction hash or block. They are on a HyperEVM explorer, under the
@@ -136,7 +136,7 @@ section lists what the code does not do and the risks no code removes.
   of the alpha bot is pending, the vault reverts deposits and redeems.
   `deposit` and `redeem` do not check for a pending action first: they
   send, revert and spend the gas
-  ([refusing them](docs/DEVELOPMENT.md#refusing-vault-admin-sends-into-a-pending-vault)).
+  ([refusing them](docs/EXTENDING.md#refusing-vault-admin-sends-into-a-pending-vault)).
 - **A redeem can be sent too late.** `redeem` checks that the request is
   redeemable but ignores how much of its window is left. A window ending
   in the next block makes the redeem revert.
@@ -192,7 +192,9 @@ section lists what the code does not do and the risks no code removes.
 ## Guides
 
 - [Setup and operation](docs/SETUP.md) – set up and run the alpha bot.
-- [Development](docs/DEVELOPMENT.md) – change and extend it.
+- [Development](docs/DEVELOPMENT.md) – change it.
+- [Extending](docs/EXTENDING.md) – designs for what the code leaves out,
+  towards production.
 
 ## License
 

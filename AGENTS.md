@@ -100,10 +100,15 @@ than needing a test that cannot be written.
 
 ## Client guides (`docs/`)
 
-Two guides for clients who write or run their own delta-neutral alpha bot:
-`docs/SETUP.md` (set up and run it) and `docs/DEVELOPMENT.md` (change and
-extend it). The README links both; each links the other. Any change to the
-code they describe updates them in the same commit.
+Guides for clients who write or run their own delta-neutral alpha bot:
+
+- `docs/SETUP.md`: set up and run it;
+- `docs/DEVELOPMENT.md`: change it;
+- `docs/EXTENDING.md`: designs for what the code leaves out, towards
+  production.
+
+The README links all of them; each links the others its readers need. Any
+change to the code they describe updates them in the same commit.
 
 ### Audience
 
@@ -122,8 +127,9 @@ code they describe updates them in the same commit.
   section, with a short description): GitHub's outline is part of its
   viewer, not of the file, so an agent reading the raw Markdown never sees
   it. Keep it in sync with the headings.
-- One file per guide while it stays under ~1500 lines; split only past
-  that, or when a part gets its own audience.
+- One topic per guide. Agents read a whole file, so a part with its own
+  audience or topic gets its own guide; past ~1500 lines, a guide is
+  split anyway.
 
 ### Style
 
