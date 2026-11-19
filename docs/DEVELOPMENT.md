@@ -36,8 +36,9 @@ editable). The two commands are `[project.scripts]` in `pyproject.toml`:
   redaction, how to log a new field. When adding a log event or a secret.
 - [Extending: what the code leaves out](#extending-what-the-code-leaves-out)
   – designs for what README's limits leave out: returning excess margin,
-  withdrawals beyond idle USDC, liquidation monitoring. When taking the
-  example towards production.
+  withdrawals beyond idle USDC, liquidation monitoring, pricing UBTC from
+  Hyper Core, refreshing the market value only when the mark moved. When
+  taking the example towards production.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
   a local `ipor-fusion.py` checkout. When the bot needs SDK features not on
   PyPI yet.
@@ -1214,6 +1215,88 @@ the vault stuck until a manual deposit. Rough size: 390-640 lines.
     `check_signer_gas`;
   - startup: `AlphaBot.start`, `hl_info.py`;
   - `vault-admin`: `vault_admin.read_status`.
+
+### Pricing UBTC from Hyper Core
+
+The vault values its UBTC by a RedStone push feed (0.5 % deviation, 6 h
+heartbeat), and the short at Hyper Core's live mark
+([README: UBTC is priced by a push oracle](../README.md#limits-of-the-current-code)).
+Required before production with outside depositors' money. Rough size: a
+contract of 50-80 lines, its tests 120-250, deployment and docs 40-80.
+
+- What the gap costs:
+  - the NAV can be off by up to 0.5 % of the spot leg: about 0.42 % of
+    the NAV at `MARGIN_LEVERAGE` (5), where the spot leg is 5/6 of it;
+  - a depositor can trade against it: deposit while the feed is low,
+    redeem while it is high. A withdrawal delay only partly helps;
+  - the swapper fuse's USD slippage check values both sides at the feed.
+    With the feed high, sells look lossy and can revert, and buys pass
+    too easily; the other way round when it is low;
+  - if the feed stops pushing, the vault runs on its last price without
+    any error.
+- The fix: a contract price feed (`IPriceFeed`) for UBTC that reads Hyper
+  Core's spot price, precompile `0x808` (UBTC/USDC, spot index 142).
+  - `hyper-evm-lib`'s `PrecompileLib.normalizedSpotPx` is a building
+    block.
+  - It reads Core's state at each read, with no feed's push lag. It
+    prices the spot leg on the short's venue, and reverts when the
+    precompile fails.
+  - Not yet checked: what exactly `0x808` returns (the last trade, a mid,
+    or a spot mark).
+- Manipulation: one order book is easier to push than RedStone's median.
+  The feed reverts when its price leaves a band around the BTC perp
+  oracle (`0x807`, a validators' median), 1-2 % for example, well above
+  the usual UBTC/BTC basis (about 0.1 %). In a depeg beyond the band the
+  vault stops, which suits a vault hedged in BTC.
+- Why UBTC's own price and not BTC's: UBTC's price is what the vault can
+  sell for. The hedge is in BTC, so the UBTC/BTC basis is the unhedged
+  part, and an honest NAV shows it. A BTC price would overstate the NAV
+  in a depeg and reward redeeming first.
+- Where it goes: a contract, outside this repository, set as UBTC's price
+  source on the vault's price oracle. The alpha bot cannot fix the
+  pricing, since the vault prices on-chain. It can only measure the gap.
+- With the feed in place, `vault-admin`'s price-age warning
+  (`vault_admin.read_ubtc_price_age`, `confirm_with_price_age`) can go.
+  If it becomes a refusal instead, it also needs the node's own lag: the
+  age comes from the block's timestamp, so a node hours behind reads an
+  old price as fresh.
+
+### Refreshing the market value only when the mark moved
+
+Every tick that sends no perp order refreshes market 55, a steady gas
+cost ([README: Every tick refreshes the market value](../README.md#limits-of-the-current-code)).
+Importance: should be done. Rough size: 80-150 lines.
+
+- The gas a day, at most: `refresh_gas_used` (the tick event) x ticks a
+  day x the gas price, with ticks a day = 86 400 /
+  `SCHEDULE_INTERVAL_SECONDS`.
+- The rule: refresh when the mark has moved by more than a threshold
+  since the last refresh, or when the last refresh is older than a
+  maximum age. A restart counts as stale.
+- The threshold stays well below the NAV-jump breaker
+  ([SETUP, The Hyper Core market](SETUP.md#the-hyper-core-market)).
+  The breaker compares the live value of market 55 with the stored one.
+  At the margin target it trips at a BTC move of about `MaxNavJumpBps`
+  (50 %) / `MARGIN_LEVERAGE` (5) = 10 % between refreshes.
+- Refreshes a day by threshold, counted on BTC closes (the data of
+  [BTC on Hyperliquid](#btc-on-hyperliquid-volatility-and-funding)):
+
+  | Threshold | 1 min closes, 3.5 days | 15 min closes, 52 days | 1 h closes, 208 days |
+  |-----------|------------------------|------------------------|----------------------|
+  | 0.5 %     | 13.0                   | 6.5                    | 4.4                  |
+  | 1 %       | 3.6                    | 2.3                    | 1.7                  |
+  | 2 %       | 1.1                    | 0.6                    | 0.7                  |
+
+  At the default `SCHEDULE_INTERVAL_SECONDS` (60), the code refreshes up
+  to 1440 times a day.
+- What the stored value misses between refreshes: the PnL of a BTC move
+  under the threshold, about `MARGIN_LEVERAGE` times the move as a share
+  of market 55, and the funding since the last refresh.
+- A tick that sends a perp order needs no refresh: the order's `execute`
+  refreshes the market.
+- Pointers: `AlphaBot.tick`'s step 10 (the refresh),
+  `CoreVenueVault.refresh_core_market`; the mark comes from the perp
+  leg's reads.
 
 ## Working against an unreleased SDK
 

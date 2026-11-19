@@ -82,12 +82,14 @@ section lists what the code does not do and the risks no code removes.
   RedStone feed (0.5 % deviation, 6 h heartbeat) and the short at Hyper
   Core's live mark; NAV can be off by up to 0.5 % of the spot leg, and a
   deposit or redeem can be timed against it. `vault-admin` shows the
-  feed's age but refuses nothing.
+  feed's age but refuses nothing
+  ([Pricing UBTC from Hyper Core](docs/DEVELOPMENT.md#pricing-ubtc-from-hyper-core)).
 - **Swaps set no minimum output.** A spot swap is bounded only by the
   swapper's slippage cap.
 - **Every tick refreshes the market value.** A tick that sends no perp
   order refreshes the vault's Hyper Core market value: a steady gas (HYPE)
-  cost.
+  cost
+  ([refreshing on a moved mark](docs/DEVELOPMENT.md#refreshing-the-market-value-only-when-the-mark-moved)).
 - **Gas is checked at startup only, and its price is not capped.** The
   alpha bot signer's HYPE is checked when the alpha bot starts; the per-tick
   refresh can drain it unnoticed while it runs. A tick sends at whatever
