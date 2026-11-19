@@ -347,7 +347,7 @@ class CoreVenueVault:
 
         No precompile reports a liquidation price. These reads, with
         `perpAssetInfo`'s `max_leverage`, are enough to compute it
-        (docs/DEVELOPMENT.md, "The liquidation price, from precompiles"). The
+        (docs/HYPERCORE.md, "The liquidation price, from precompiles"). The
         code leaves it None.
 
         `margin_used` is the account's, across all its venue positions, also

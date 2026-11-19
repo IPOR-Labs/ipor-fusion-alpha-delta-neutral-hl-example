@@ -104,6 +104,8 @@ Guides for clients who write or run their own delta-neutral alpha bot:
 
 - `docs/SETUP.md`: set up and run it;
 - `docs/DEVELOPMENT.md`: change it;
+- `docs/HYPERCORE.md`: measured facts about Hyper Core that the code
+  relies on or an extension needs;
 - `docs/EXTENDING.md`: designs for what the code leaves out, towards
   production.
 

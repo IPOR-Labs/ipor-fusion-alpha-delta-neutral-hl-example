@@ -27,7 +27,7 @@ section lists what the code does not do and the risks no code removes.
   `MARGIN_LEVERAGE` (5x); the alpha bot neither reads the short's
   liquidation price nor warns near it. The price can be computed from the
   precompiles the alpha bot already reads
-  ([The liquidation price, from precompiles](docs/DEVELOPMENT.md#the-liquidation-price-from-precompiles);
+  ([The liquidation price, from precompiles](docs/HYPERCORE.md#the-liquidation-price-from-precompiles);
   [extending it](docs/EXTENDING.md#liquidation-monitoring)).
 - **A liquidated vault does not recover by itself.** When a liquidation
   leaves the Core account at 0 or below with the vault's capital in UBTC,
@@ -58,7 +58,7 @@ section lists what the code does not do and the risks no code removes.
   support only the standard mode (API values `default` and `disabled`),
   which keeps Spot and Perps balances apart. On an account in another
   mode, the margin moves and the vault's valuation of its Core account
-  can be wrong ([Account modes](docs/DEVELOPMENT.md#account-modes);
+  can be wrong ([Account modes](docs/HYPERCORE.md#account-modes);
   [a startup check](docs/EXTENDING.md#liquidation-monitoring)).
 - **Only Hyperliquid's own HyperEVM node is accepted.** The alpha bot and
   `vault-admin` take a node whose client version does not start with
@@ -171,12 +171,12 @@ section lists what the code does not do and the risks no code removes.
 
 - **Negative funding.** The yield is the perp funding; when funding turns
   negative, the short pays it
-  ([measured funding](docs/DEVELOPMENT.md#btc-on-hyperliquid-volatility-and-funding)).
+  ([measured funding](docs/HYPERCORE.md#btc-on-hyperliquid-volatility-and-funding)).
 - **Liquidation.** A sharp BTC rise can liquidate the short. Margin sized
   as if at 5x leaves room for a rise of about 18.5 % (at BTC's
   `maxLeverage` when measured) while the margin is at its target, and
   less once BTC has risen and the margin waits for a tick to top it up
-  ([distance to liquidation](docs/DEVELOPMENT.md#the-liquidation-price-from-precompiles)).
+  ([distance to liquidation](docs/HYPERCORE.md#the-liquidation-price-from-precompiles)).
 - **The wrapped BTC.** The spot leg holds a wrapped BTC token on HyperEVM:
   its peg, its issuer and the swap's liquidity are risks the hedge does
   not cover.
@@ -193,6 +193,9 @@ section lists what the code does not do and the risks no code removes.
 
 - [Setup and operation](docs/SETUP.md) – set up and run the alpha bot.
 - [Development](docs/DEVELOPMENT.md) – change it.
+- [Hyper Core facts](docs/HYPERCORE.md) – measured facts about the venue
+  the hedge lives on: leverage, liquidation, account modes, BTC's
+  volatility and funding.
 - [Extending](docs/EXTENDING.md) – designs for what the code leaves out,
   towards production.
 

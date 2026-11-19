@@ -2,7 +2,9 @@
 
 How to set up and run the alpha bot. To change it, read
 [DEVELOPMENT.md](DEVELOPMENT.md) after this guide; for designs that take
-it towards production, [EXTENDING.md](EXTENDING.md).
+it towards production, [EXTENDING.md](EXTENDING.md). Measured facts about
+Hyper Core, the venue the hedge lives on, are in
+[HYPERCORE.md](HYPERCORE.md).
 
 ## Contents
 
@@ -96,7 +98,7 @@ Refused at startup:
 - The margin is the vault account's Perps balance. Hyper Core keeps Spot
   and Perps balances apart in the standard account mode, which a vault's
   account is in; USDC in Spot does not count
-  ([Account modes](DEVELOPMENT.md#account-modes)).
+  ([Account modes](HYPERCORE.md#account-modes)).
 - The alpha bot moves the margin from the vault's USDC (tick step 6,
   [Running](#running)), a fresh vault's first margin included: deposit
   USDC to the vault and start the bot. The short's notional follows the

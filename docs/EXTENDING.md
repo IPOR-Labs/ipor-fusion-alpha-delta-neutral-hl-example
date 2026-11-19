@@ -2,9 +2,10 @@
 
 Designs for extending the code past the limits README lists: what each
 extension needs, and where it goes in the code. For anyone taking the
-example towards production. The designs build on how the code works and
-on the measured Hyper Core facts, both in [DEVELOPMENT.md](DEVELOPMENT.md);
-to set the alpha bot up and run it, read [SETUP.md](SETUP.md).
+example towards production. The designs build on how the code works
+([DEVELOPMENT.md](DEVELOPMENT.md)) and on measured facts about Hyper
+Core ([HYPERCORE.md](HYPERCORE.md)); to set the alpha bot up and run it,
+read [SETUP.md](SETUP.md).
 
 - Each extension says how important it is, on one scale:
   - required before production with outside depositors' money;
@@ -70,7 +71,7 @@ size: 550-850 lines.
 
   `MarginDirection` has the first two, `to_core` and `to_perp`. The
   fourth is the route of
-  [Moving USDC back from Core](DEVELOPMENT.md#moving-usdc-back-from-core).
+  [Moving USDC back from Core](HYPERCORE.md#moving-usdc-back-from-core).
 - Two bands around `M`, each at least the floor (`min_trade_usd`):
   - top up when the margin falls below `M - U`, with
     `U = max(floor, tau x M)`;
@@ -97,12 +98,12 @@ size: 550-850 lines.
 
   Hourly closes miss crossings within the hour; the 3.5 days are too
   short for the wide bands. The data is
-  [BTC on Hyperliquid](DEVELOPMENT.md#btc-on-hyperliquid-volatility-and-funding)'s.
+  [BTC on Hyperliquid](HYPERCORE.md#btc-on-hyperliquid-volatility-and-funding)'s.
 - Why the bands differ:
   - the lower band costs safety, so it stays narrow. At `M - U` the
     margin is 18 % of the notional, and liquidation is a further 16.5 %
     BTC rise away
-    ([The liquidation price, from precompiles](DEVELOPMENT.md#the-liquidation-price-from-precompiles));
+    ([The liquidation price, from precompiles](HYPERCORE.md#the-liquidation-price-from-precompiles));
   - the upper band costs only yield: the excess is at most `rho x M` =
     `D` / 30, 3.3 % of `D`, which the spot leg cannot use.
 - On a small vault the floor decides: at `D` = $90 (`M` = $15),
@@ -117,7 +118,7 @@ size: 550-850 lines.
 - The step makes one move per tick, in this order:
   1. the top-up, below the band: `margin_step` as it is;
   2. the return, above the band: `from_perp`, at most `withdrawable`
-     ([`withdrawable`](DEVELOPMENT.md#withdrawable): it never binds at
+     ([`withdrawable`](HYPERCORE.md#withdrawable): it never binds at
      `L` 5, but the fuse reverts above it);
   3. the drain: what perp lacks from Core spot (`to_perp`), then the rest
      less the reserve (`from_core`).
@@ -213,7 +214,7 @@ the vault stuck until a manual deposit. Rough size: 390-640 lines.
   - keep `max_leverage`. `_resolve` reads it from `0x80A` at
     construction, and `_Market` gains the field;
   - compute `liquidation_px` by the formula of
-    [The liquidation price, from precompiles](DEVELOPMENT.md#the-liquidation-price-from-precompiles),
+    [The liquidation price, from precompiles](HYPERCORE.md#the-liquidation-price-from-precompiles),
     for an isolated venue position or a cross one the account holds
     alone. Otherwise, or at `liq_px <= 0`, it stays None, which
     `VenuePerpPosition.liquidation_px` already allows;
@@ -241,7 +242,7 @@ the vault stuck until a manual deposit. Rough size: 390-640 lines.
   the short through `read_short_btc` (isolated allowed), so it gets them
   from the same perp-leg read.
 - Startup: refuse a Core account whose mode pools Spot and Perps
-  ([Account modes](DEVELOPMENT.md#account-modes)). In those modes `D`,
+  ([Account modes](HYPERCORE.md#account-modes)). In those modes `D`,
   the margin step's free Core spot USDC and the liquidation price are all
   wrong.
   - The read: the info API's `userAbstraction`, through the `hyperliquid`
@@ -320,7 +321,7 @@ Importance: should be done. Rough size: 80-150 lines.
   At the margin target it trips at a BTC move of about `MaxNavJumpBps`
   (50 %) / `MARGIN_LEVERAGE` (5) = 10 % between refreshes.
 - Refreshes a day by threshold, counted on BTC closes (the data of
-  [BTC on Hyperliquid](DEVELOPMENT.md#btc-on-hyperliquid-volatility-and-funding)):
+  [BTC on Hyperliquid](HYPERCORE.md#btc-on-hyperliquid-volatility-and-funding)):
 
   | Threshold | 1 min closes, 3.5 days | 15 min closes, 52 days | 1 h closes, 208 days |
   |-----------|------------------------|------------------------|----------------------|
