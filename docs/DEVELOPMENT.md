@@ -30,8 +30,8 @@ editable). The two commands are `[project.scripts]` in `pyproject.toml`:
   of it.
 - [Hyper Core facts](#hyper-core-facts) – measured on mainnet: leverage,
   margin mode, the liquidation price and its distance, `withdrawable`,
-  account modes, moving USDC back from Core. When changing the perp leg,
-  the margin step or the vault's guards.
+  account modes, moving USDC back from Core, BTC's volatility and funding.
+  When changing the perp leg, the margin step or the vault's guards.
 - [Logging](#logging) – `logging_config.py`: structured events, the
   redaction, how to log a new field. When adding a log event or a secret.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
@@ -829,6 +829,109 @@ assume the mode that keeps them apart.
 - Adding the route, the amount, the fee and the reserve:
   [SETUP, Winding down a vault by hand](SETUP.md#winding-down-a-vault-by-hand),
   steps 3 and 4.
+
+### BTC on Hyperliquid: volatility and funding
+
+How far BTC moves on Hyperliquid's BTC perp and what the short earns,
+over windows ending 2026-11-05. For sizing the margin and the guards, and
+for the expected yield.
+
+- The requests, to redo any number for another window:
+  - `{"type": "candleSnapshot", "req": {"coin": "BTC", "interval": "1h",
+    "startTime": <ms>, "endTime": <ms>}}`, intervals `1m`, `15m`, `1h`,
+    `1d`;
+  - `{"type": "fundingHistory", "coin": "BTC", "startTime": <ms>,
+    "endTime": <ms>}`, one page per request: continue after the last
+    record's `time`.
+- `candleSnapshot` keeps only the last 5000 candles per interval. The
+  1-minute data covers 3.5 days and misses every past crash.
+- The daily candles start in 2020, but carry no trades (`n` 0) before
+  2023-02-26. The daily figures below start there: 1349 days.
+
+Price moves, between closes:
+
+| Closes             | sd per day | Move over 1 h, p50 / p90 / p99 | Move over 1 day, p50 / p90 / p99 |
+|--------------------|------------|--------------------------------|----------------------------------|
+| 1 min, 3.5 days    | 2.1 %      | 0.20 / 0.56 / 1.45 %           | –                                |
+| 1 h, 208 days      | 2.0 %      | 0.17 / 0.58 / 1.53 %           | 0.99 / 2.98 / 6.55 %             |
+
+The largest move over one day in the 208 days: 11.7 %.
+
+The range within one candle, `(high - low) / open`:
+
+| Candle | Data       | p99.9  | Max    |
+|--------|------------|--------|--------|
+| 1 min  | 3.5 days   | 0.41 % | 0.80 % |
+| 15 min | 52 days    | 1.95 % | 2.60 % |
+| 1 h    | 208 days   | 3.83 % | 6.64 % |
+| 1 day  | 1349 days  | 17.8 % | 22.0 % |
+
+- A short loses on a rise. The rise within a day, from the day's open to
+  its high, over the 1349 days: p99 9.3 %; above 8.6 % on 17 days, above
+  11.1 % on 7, above 18.5 % on 1 (2023-10-23: 21.7 %). A rise from a low
+  later in the day counts only from the open, so rises can be larger than
+  these.
+- 8.6 %, 11.1 % and 18.5 % are the liquidation distances at margin ratios
+  1/10, 1/8 and 1/5
+  ([The liquidation price, from precompiles](#the-liquidation-price-from-precompiles)).
+  A rise that large liquidates the short only if the margin is not topped
+  up during it. The tick tops it up towards its target
+  ([The tick loop](#the-tick-loop)).
+- The hourly funding premium (below) also shows how far the perp's
+  trading prices stray from the oracle: p99 0.11 %, max 0.32 %, above
+  0.25 % in 2 of 17 520 hours. Hourly averages understate instant gaps.
+
+Funding is the strategy's yield: a positive rate makes longs pay shorts,
+on the venue position's notional, every hour.
+
+- Hyperliquid's rule, which matched every hourly record exactly:
+  hourly rate = (`premium` + clamp(0.01 % - `premium`, -0.05 %, +0.05 %))
+  / 8. While the premium sits inside the clamp, the rate is the interest
+  baseline: 0.00125 % an hour, 10.95 % a year.
+- Measured over 2 years, 17 520 hourly records from 2024-11-05 to
+  2026-11-04 UTC, no gaps:
+  - mean 0.00115 % an hour, 10.1 % a year; median the baseline, which
+    55 % of hours hit exactly;
+  - p1 / p5 / p95 / p99: -0.0021 / -0.0009 / 0.0037 / 0.0076 % an hour;
+    min -0.0091 %, max 0.0339 %;
+  - negative in 13.1 % of hours; the longest negative run 45 hours;
+  - the worst sums: -0.076 % over 1 day, -0.13 % over 7 days, -0.085 %
+    over 30 days;
+  - negative sums in 10.5 % of 1-day windows, 6.8 % of 7-day ones and
+    3.0 % of 30-day ones.
+- By half-year, annualized (share of negative hours):
+
+  | Half-year         | Annualized | Negative hours |
+  |-------------------|------------|----------------|
+  | 2024 H2, from Nov | 31.4 %     | 0.4 %          |
+  | 2025 H1           | 10.1 %     | 11.8 %         |
+  | 2025 H2           | 11.1 %     | 6.2 %          |
+  | 2026 H1           | 3.1 %      | 30.1 %         |
+  | 2026 H2, to Nov   | 8.9 %      | 6.8 %          |
+
+- What the vault earns: the rate on the short's notional, `S`. `S` is
+  5/6 of the vault's capital `D` at `MARGIN_LEVERAGE` (5); both come from
+  `capital_targets` ([The tick loop](#the-tick-loop)). At the mean, the
+  vault earns about 8.4 % of `D` a year, before costs.
+- Costs, per amount moved into or out of the legs:
+  - the swap, about 0.3-0.4 %
+    ([SETUP, Winding down: step 1](SETUP.md#1-unwind-both-legs-in-rounds));
+  - the perp order's fee on its notional: 0.045 % taker, 0.015 % maker at
+    the base tier when measured. The account's own rates:
+    `{"type": "userFees", "user": <address>}`.
+
+  Together about 0.4 %: about two weeks of baseline funding on the same
+  amount.
+- What it implies: the yield is mostly the baseline, and losses from
+  negative funding have been small and short next to the trading costs.
+  Regimes differ a lot (2026 H1).
+- Hyperliquid's docs:
+  [Funding](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding),
+  [Fees](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees),
+  [Info endpoint](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint)
+  (`candleSnapshot`),
+  [Info endpoint: perpetuals](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals)
+  (`fundingHistory`).
 
 ## Logging
 

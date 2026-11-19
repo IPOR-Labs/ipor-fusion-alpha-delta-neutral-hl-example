@@ -151,7 +151,8 @@ section lists what the code does not do and the risks no code removes.
 ### Risks inherent to the strategy
 
 - **Negative funding.** The yield is the perp funding; when funding turns
-  negative, the short pays it.
+  negative, the short pays it
+  ([measured funding](docs/DEVELOPMENT.md#btc-on-hyperliquid-volatility-and-funding)).
 - **Liquidation.** A sharp BTC rise can liquidate the short. Margin sized
   as if at 5x leaves room for a rise of about 18.5 % (at BTC's
   `maxLeverage` when measured) while the margin is at its target, and
