@@ -576,6 +576,39 @@ of it.
       perp margin has no Core credit to wait for: it stays pending until
       the market's transfer window (`WindowTransferSeconds`, 2 s unless
       configured) has passed and Core's L1 block has advanced.
+- Why Core state comes from the precompiles: the info API could serve
+  `account_value`, `core_usdc`, `venue_position` and `mark_px` as well,
+  but every read that feeds a write uses the precompiles.
+  - Correctness: precompile values match Core's state at the time the EVM
+    block is built (Hyperliquid's guarantee). The vault's contracts decide
+    on that view: `HyperCoreMarginFuse` caps a move to perp at the free
+    spot USDC the precompile reports, and the market-55 balance fuse
+    values the NAV from precompiles. The info API serves Core's latest
+    state, which can be ahead of that view or behind it. A credit the API
+    already shows and the precompile does not yet makes
+    `transfer_to_perp` revert: the bot acts on a plausible but wrong
+    value, and the revert is the first error it sees.
+  - One snapshot: `venue_position` reads size, margin and mark in one
+    `aggregate3` call. The info API needs two requests for them
+    (`clearinghouseState` and `metaAndAssetCtxs`), and neither is pinned
+    to an EVM block.
+  - No gain in speed or cost: an `eth_call` costs no gas, and a precompile
+    read and an info request take one round trip each. Only the four
+    reads above are Core state: the pending state, the vault's USDC and
+    UBTC balances, the oracle prices and the DEX stay on the RPC either
+    way.
+  - Rate limits leave headroom either way
+    ([Rate limits and user limits](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)).
+    The public HyperEVM RPC allows 100 requests per minute per IP; a tick
+    sends a few dozen at most, transactions included, every
+    `DEFAULT_TICK_SECONDS` (60 s). The info API allows a request weight
+    of 1200 per minute per IP: `clearinghouseState` weighs 2,
+    `userFunding` 20 plus more per 20 entries returned.
+  - The info API keeps what the precompiles do not carry: the coin's
+    asset index at construction and the funding ledger.
+  - To cut read time, batch the tick's reads
+    ([EXTENDING, One batch for the tick's reads](EXTENDING.md#one-batch-for-the-ticks-reads))
+    or use a closer RPC.
 - Errors: a venue failure raises `CoreVenueError`; a write whose outcome is
   unknown (no receipt, transport) raises its subclass
   `CoreVenueUncertainError`. Caller bugs (non-positive size, off-grid
@@ -615,6 +648,8 @@ of it.
     moving tokens between the two;
   - [Tick and lot size](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size):
     the order grid;
+  - [Rate limits and user limits](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits):
+    the info API's request weights and the public HyperEVM RPC's limit;
   - [Funding](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding),
     and the `userFunding` request in
     [Info endpoint: perpetuals](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals);
