@@ -362,8 +362,9 @@ is its own Hyper Core account. For anyone choosing `V` or changing
   - `verify` checks the hook on each of the eight functions, and the
     vault's role and its delay.
 - Substrates: Core USDC (token 0, priced as `hyperevm.USDC`), the BTC perp
-  (`hyperevm.BTC_PERP_ASSET`, 0), and the guards below, sized from `V`.
-  Every other setting of the market keeps its contract default.
+  (`hyperevm.BTC_PERP_ASSET`, 0), and the guards below, sized from `V` and
+  `MAX_STEP_USD`. Those marked "(default)" are not granted and keep their
+  contract defaults, as does every other setting of the market.
 
 | Guard | Value | What it stops |
 |---|---|---|
@@ -371,12 +372,62 @@ is its own Hyper Core account. For anyone choosing `V` or changing
 | BTC position cap | `V` | a short that keeps growing past the vault's size |
 | margin transfer cap (`MaxUsdClassTransferUsd6`) | `V` | one oversized move between Core spot and perp; required by the margin fuse |
 | NAV-jump floor (`NavJumpFloorUsd6`) | `V` / `NAV_JUMP_FLOOR_DIVISOR` (100) | see below |
+| NAV-jump threshold (`MaxNavJumpBps`) | 50 % (default) | see below |
+| mark-to-oracle deviation (`MaxMarkOracleDeviationBps`) | 5 % (default) | deposits and exits priced at a mark far off Core's oracle (the capital-flow hook, above) |
+| transfer timeout (`TransferTimeoutSeconds`) | 600 s (default) | a lost Core transfer blocking the vault for good: past the timeout, the transfer stops counting as pending |
 
 - The NAV-jump breaker: every valuation of market 55 compares the live
   Core value with the value stored at the last refresh, and reverts when
-  the difference exceeds both 50 % of the stored value (`MaxNavJumpBps`,
-  default) and the floor. Without a floor, a small vault trips it on a few
+  the difference exceeds both the threshold (a share of the stored
+  value) and the floor. Without a floor, a small vault trips it on a few
   dollars of noise; the contracts' guidance is 0.5-1 % of the expected TVL.
+  A tripped breaker reverts every market-55 action (orders, margin moves,
+  refreshes) and every deposit and exit. To recover, FUSE_MANAGER
+  re-grants a higher threshold, so that a refresh passes and stores the
+  live value, and then grants the old threshold back.
+- Why each value. The letters are the margin rule's (tick step 5,
+  [Running](#running)): `D` the deployable capital, `S` the spot target
+  and the short's size, `M` the margin target, `L` = `MARGIN_LEVERAGE`
+  (5). The market data is in [HYPERCORE, BTC on Hyperliquid: volatility and
+  funding](HYPERCORE.md#btc-on-hyperliquid-volatility-and-funding).
+  - Per-order cap: one step, plus the mark's drift between sizing an
+    order and the fuse admitting it. A reducing buy is admitted at its
+    limit price, the mark × (1 + `PERP_SLIPPAGE_BPS`). BTC's largest
+    1-minute range in 3.5 days of data was 0.80 %: a small part of the
+    second step.
+  - Position cap: the short is `S` = 5/6 of `D`, so a cap of `V` binds at
+    `D` = 1.2 `V`, 20 % above the size the vault is provisioned for. It
+    never blocks a reducing order.
+  - Margin transfer cap: one margin move is at most the shortfall, at
+    most `M` = `D` / 6, so `V` covers every move up to `D` = 6 `V`. A move
+    out of perp is bounded by `withdrawable` anyway.
+  - NAV-jump threshold: market 55 holds about `M` and moves by `S` × `r`
+    for a BTC move `r`, so the breaker trips at `r` = 50 % / `L` = 10 %
+    between two refreshes. Each tick refreshes market 55
+    (`SCHEDULE_INTERVAL_SECONDS`, 60 s by default). BTC's largest 1-hour
+    range in 208 days was 6.64 %.
+  - NAV-jump floor, and a small vault: the margin step leaves up to two
+    `PERP_MIN_TRADE_USD` ($10) of the margin unfilled (`margin_step`), so
+    the stored value can sit $20 under `M`. The trip move is then
+    `max(V / 100, 50 % × (M - $20)) / S`: 2.5 % for `V` = `D` = $160,
+    8.8 % at $1 000, 9.9 % at $10 000. A $160 vault trips on BTC's largest
+    15-minute range (2.60 %) if no refresh lands meanwhile, e.g. while
+    the alpha bot is down. A larger `V` raises the floor, and loosens the
+    caps with it.
+  - Mark-to-oracle deviation: the hourly funding premium, a proxy for
+    the gap between the mark and Core's oracle, peaked at 0.32 % in two
+    years, so 5 % does not refuse deposits or exits. The cost: a user
+    flow can be priced up to `S` × 5 % off, about 4.2 % of the vault's
+    value.
+  - Transfer timeout: Core transfers settled within about 3 s on
+    mainnet, so 600 s leaves a wide margin. During a freeze that long the
+    margin cannot be topped up, but at `M` = `S` / 5 the short is
+    liquidated only by a rise of about 18.5 %
+    ([HYPERCORE](HYPERCORE.md#the-liquidation-price-from-precompiles)),
+    far beyond BTC's largest 15-minute range.
+- What each guard trades off, and how to choose them for a production
+  vault: [EXTENDING, Guard values for a production
+  vault](EXTENDING.md#guard-values-for-a-production-vault).
 - Choose `V` as the TVL you expect; `provision` refuses less than $1, or
   less than the per-order cap (one order may not exceed the position). A
   vault that grows well past `V` hits the position cap first: re-grant
