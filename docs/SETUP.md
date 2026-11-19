@@ -480,7 +480,9 @@ Start the alpha bot; what startup checks; what a tick does and logs.
   3. check the alpha bot signer's HYPE: a warning below
      `MIN_BATCHES_OF_GAS` (20) batches, where batches = balance /
      (`GAS_PER_BATCH` (1.6M) x gas price, at least `MIN_GAS_PRICE_WEI`,
-     0.1 gwei). It logs `signer gas`, or `signer gas low, top it up` below
+     0.1 gwei). `GAS_PER_BATCH` is a high budget per transaction: the
+     alpha bot's transactions use 0.3-0.6M gas on mainnet, so the warning
+     comes early. It logs `signer gas`, or `signer gas low, top it up` below
      the threshold, with `balance_hype` and `batches_left`. Checked at
      startup only, while the HYPE drains every tick: each tick without an
      order sends a market-55 refresh (step 10 below). HYPE per day is about
@@ -641,7 +643,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `deployable_usd` | `D` of step 5: the capital the targets split. Jumps: a deposit or a withdrawal, or a change in the hold of a Core spot order (none with this bot); drifts: the BTC price, the hedge's PnL and funding. Negative only with the Core account below zero, which the tick funds or stops at (step 6). |
 | `margin_target_usd` | `M` of step 5. `margin_usd` stays below it by less than 2 floors of `min_trade_usd` (2 floors plus `SPOT_MIN_TRADE_USD` when idle USDC is short too; step 6). Further below, tick after tick: the margin step is not moving (see `margin_error`). |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |
-| `spot_gas_used` | gas used by that transaction; `null` with no swap. A swap batch costs about `GAS_PER_BATCH` (1.6M), near the small-block limit ([Small and big blocks](#small-and-big-blocks)). |
+| `spot_gas_used` | gas used by that transaction; `null` with no swap. Must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
 | `margin_direction` | the margin step's move (step 6): `to_core`, `to_perp`, or `none` (no move needed, or each part under the floor). |
 | `margin_step_usd` | the move, exact to 6 decimals; `null` for `none`. |
 | `margin_sent_usd` | what left the source, exact; `null` when nothing was sent. Below `margin_step_usd`: a `to_core` that found less USDC in the vault than the tick read (a redeem in between). |

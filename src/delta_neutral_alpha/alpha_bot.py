@@ -76,8 +76,9 @@ from delta_neutral_alpha.spot_leg import OnChainCapOnlyGuard, SpotLeg, StepRepor
 # sits well clear of liquidation whatever leverage Core holds it at.
 MARGIN_LEVERAGE = 5
 
-# Gas headroom warning. One swapper batch costs ~1.6M gas, measured on the
-# fork; warn while there is still time to top up rather than at zero, because
+# Gas headroom warning. GAS_PER_BATCH is a high budget per transaction: the
+# alpha bot's transactions use 0.3-0.6M gas on mainnet, so the warning comes
+# early. Warn while there is still time to top up rather than at zero, because
 # a signer that runs dry mid-batch fails as a transaction error and reads as a
 # broken rebalance rather than as an empty wallet.
 GAS_PER_BATCH = 1_600_000
