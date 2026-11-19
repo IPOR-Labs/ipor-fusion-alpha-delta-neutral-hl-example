@@ -34,6 +34,10 @@ editable). The two commands are `[project.scripts]` in `pyproject.toml`:
   When changing the perp leg, the margin step or the vault's guards.
 - [Logging](#logging) – `logging_config.py`: structured events, the
   redaction, how to log a new field. When adding a log event or a secret.
+- [Extending: what the code leaves out](#extending-what-the-code-leaves-out)
+  – designs for what README's limits leave out: returning excess margin,
+  withdrawals beyond idle USDC. When taking the example towards
+  production.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
   a local `ipor-fusion.py` checkout. When the bot needs SDK features not on
   PyPI yet.
@@ -880,6 +884,8 @@ The range within one candle, `(high - low) / open`:
 - The hourly funding premium (below) also shows how far the perp's
   trading prices stray from the oracle: p99 0.11 %, max 0.32 %, above
   0.25 % in 2 of 17 520 hours. Hourly averages understate instant gaps.
+- How often bands around the margin target would fire on these moves:
+  [Returning excess margin](#returning-excess-margin).
 
 Funding is the strategy's yield: a positive rate makes longs pay shorts,
 on the venue position's notional, every hour.
@@ -977,6 +983,182 @@ it is in [SETUP.md](SETUP.md#logs).
 - `tests/test_logging_config.py`: the pipeline end to end (what reaches
   stderr, JSON and console), the redaction layers, idempotence, and that
   redaction never raises.
+
+## Extending: what the code leaves out
+
+Designs for extending the code past the limits README lists: what each
+extension needs, and where it goes in the code. For anyone taking the
+example towards production.
+
+- Each extension says how important it is, on one scale:
+  - required before production with outside depositors' money;
+  - should be done;
+  - nice to have.
+- Sizes are rough: lines changed, tests included.
+- Names an extension introduces (constants, directions) are suggestions;
+  the code has none of them.
+
+### Returning excess margin
+
+The margin step moves USDC one way only: HyperEVM to Core spot to perp
+([README: Margin only goes up](../README.md#limits-of-the-current-code)).
+Required before production: withdrawals beyond idle USDC need it. Rough
+size: 550-850 lines.
+
+- What excess margin costs:
+  - it earns nothing;
+  - the spot leg cannot reach it. The spot leg aims at `S = D - M`, so an
+    excess `e` on perp leaves the spot leg `e` under `S` once idle USDC
+    is spent. The strategy shrinks after every BTC fall;
+  - USDC left on Core spot stays there too.
+- Why a mirror of the top-up does not work: the margin moves `L` times
+  the BTC move (`L` = `MARGIN_LEVERAGE`, 5). A BTC move `r` changes the
+  perp account value by `-r x S` = `-r x L x M`. A return whenever the
+  excess passes the floor would move USDC back and forth: at `M` = $1000,
+  a $10 floor is crossed by a 0.2 % BTC move, several times an hour.
+- Four directions, with Core spot as the hub:
+
+  | Direction   | From -> to            | Fuse                    | Pending until                      |
+  |-------------|-----------------------|-------------------------|------------------------------------|
+  | `to_core`   | HyperEVM -> Core spot | deposit                 | Core spot credited, or timeout     |
+  | `to_perp`   | Core spot -> perp     | margin, `to_perp=True`  | transfer window, then a Core block |
+  | `from_perp` | perp -> Core spot     | margin, `to_perp=False` | transfer window, then a Core block |
+  | `from_core` | Core spot -> HyperEVM | send, `send_asset`      | HyperEVM USDC credited, or timeout |
+
+  The fuses: `HyperCoreDepositFuse`, `HyperCoreMarginFuse`,
+  `HyperCoreSendFuse`; the timeout is `TransferTimeoutSeconds`.
+
+  `MarginDirection` has the first two, `to_core` and `to_perp`. The
+  fourth is the route
+  of [Moving USDC back from Core](#moving-usdc-back-from-core).
+- Two bands around `M`, each at least the floor (`min_trade_usd`):
+  - top up when the margin falls below `M - U`, with
+    `U = max(floor, tau x M)`;
+  - return when it rises above `M + R`, with `R = max(floor, rho x M)`;
+  - a crossing moves the margin back to `M`, not to the band's edge.
+- Starting values: `tau` 1/10, `rho` 1/5. In BTC terms:
+  - after a top-up, a return needs BTC down by `rho / L` = 4 %;
+  - after a return, a top-up needs BTC up by `tau / L` = 2 %;
+  - inside the bands, the effective leverage stays between 4.17x and
+    5.56x.
+- How often bands fire, simulated on BTC closes: each close moves the
+  margin ratio (margin / `M`) by `-L` times BTC's change, and a crossing
+  resets it to 1. No floor (a large vault, the worst case), no tick
+  latency. Events per day, top-ups / returns:
+
+  | `tau` / `rho` | 1 min closes, 3.5 days | 1 h closes, 208 days |
+  |---------------|------------------------|----------------------|
+  | 0 / 0         | 695 / 709              | 12.0 / 11.9          |
+  | 2 % / 2 %     | 10.7 / 10.1            | 2.85 / 2.92          |
+  | 5 % / 5 %     | 2.02 / 1.44            | 0.87 / 0.86          |
+  | 10 % / 10 %   | 0.58 / 0.29            | 0.33 / 0.32          |
+  | 10 % / 20 %   | 0.29 / 0               | 0.21 / 0.10          |
+  | 20 % / 50 %   | 0 / 0                  | 0.06 / 0.02          |
+
+  Hourly closes miss crossings within the hour; the 3.5 days are too
+  short for the wide bands. The data is
+  [BTC on Hyperliquid](#btc-on-hyperliquid-volatility-and-funding)'s.
+- Why the bands differ:
+  - the lower band costs safety, so it stays narrow. At `M - U` the
+    margin is 18 % of the notional, and liquidation is a further 16.5 %
+    BTC rise away
+    ([The liquidation price, from precompiles](#the-liquidation-price-from-precompiles));
+  - the upper band costs only yield: the excess is at most `rho x M` =
+    `D` / 30, 3.3 % of `D`, which the spot leg cannot use.
+- On a small vault the floor decides: at `D` = $90 (`M` = $15),
+  `U` = `R` = $10, so BTC must move about 13 % either way before a move.
+- Core spot is transit: its target is 0. Each tick with nothing more
+  urgent drains its free USDC, to perp while perp is short of `M`, to
+  HyperEVM otherwise.
+- `from_core` leaves a fee reserve on Core spot ($1 is about 200 times the
+  largest fee measured). Core charges its fee on top of the amount, and
+  drops a send of the whole balance without a trace. A dropped send blocks
+  the vault until `TransferTimeoutSeconds`.
+- The step makes one move per tick, in this order:
+  1. the top-up, below the band: `margin_step` as it is;
+  2. the return, above the band: `from_perp`, at most `withdrawable`
+     ([`withdrawable`](#withdrawable): it never binds at `L` 5, but the
+     fuse reverts above it);
+  3. the drain: what perp lacks from Core spot (`to_perp`), then the rest
+     less the reserve (`from_core`).
+- Each amount is floored to 6 decimals, and a move under the floor is
+  never sent, as in `margin_step`.
+- What the order guarantees, each a test to write:
+  - no cycle without a price move: `to_core` happens only below the band,
+    `from_perp` only above it, and the drain only empties Core spot;
+  - a return takes two moves: `from_perp`, then one `from_core` of all
+    Core spot holds;
+  - with `tau x M` at most the floor and Core spot empty, the step reduces
+    to `margin_step` as it is.
+- In the tick:
+  - read `withdrawable` (`HyperCoreReader.withdrawable`, precompile
+    `0x803`) through `tick_reads`, so `vault-admin status` reads it too;
+  - a sent or uncertain return move ends the tick, as a top-up does
+    (`MarginMoveTick`);
+  - a refused return holds no spot back: the margin is still above `M`,
+    so spot increases are safe. The tick's `margin_refused` hold stays
+    for refused top-ups (`to_core`, `to_perp`).
+- Costs per move:
+  - gas: about 400-510k (`margin_gas_used` in the tick event); a crossing
+    is two moves;
+  - Core's fee on `from_core`
+    ([SETUP, Winding down: step 4](SETUP.md#4-core-spot-to-hyperevm));
+  - a tick that trades neither leg: a move ends the tick;
+  - the vault blocked while the move is pending: deposits and redeems
+    revert for a few seconds, until the timeout if Core drops a send.
+- Provisioning: the send route.
+  - `provisioning.HYPERCORE_FUSES` gains `HyperCoreSendFuse`;
+  - `HyperCoreGuards.substrates` gains the destination
+    `USDC_SYSTEM_ADDRESS` and a send cap on USDC of `V` in Core's 8
+    decimals; `verify` checks both;
+  - a vault provisioned without the route needs the fuse added and
+    market 55 granted again
+    ([SETUP, Winding down: step 3](SETUP.md#3-add-the-route-from-core-back-to-hyperevm)).
+- Pointers:
+  - the rule: `alpha_bot.margin_step`, `MarginStep`, `MarginDirection`;
+    the bands as an argument, as `capital_targets` takes the leverage;
+  - the moves: `AlphaBot._move_margin`, `CoreAccountProtocol`, and
+    `CoreVenueVault.transfer_to_perp` as the pattern;
+  - the SDK: `HyperCoreMarginFuse.enter`, `HyperCoreSendFuse.send_asset`;
+  - the tests: the `0x803` stub, `install_withdrawable` in
+    `tests/core_precompiles.py`.
+
+### Withdrawals beyond idle USDC
+
+Nothing unwinds the legs to pay a withdrawal
+([README: Withdrawals are paid from idle USDC only](../README.md#limits-of-the-current-code)).
+Required before production. Needs
+[Returning excess margin](#returning-excess-margin) first. Rough size:
+150-300 lines, depending on the open points below.
+
+- The rule: value the requested withdrawals `W` out of `D`, so
+  `capital_targets` works on `D - W`.
+  - `S` and `M` drop, the spot leg sells, and the perp leg follows.
+  - The margin is then in excess and returns; Core spot drains to
+    HyperEVM.
+  - The return band would leave up to `rho x M` on perp. While idle USDC
+    is short of `W`, pass a return band of 0 (the floor alone).
+- Open points:
+  - what `W` is: the withdraw manager's pending requests
+    (`WithdrawManager.read_pending_requests_info` in the SDK sums their
+    shares), valued at the share price;
+  - who releases the requests, the alpha bot or `vault-admin`, and when;
+  - latency: an unwind takes about 3 ticks (the legs, `from_perp`,
+    `from_core`) plus the HyperEVM credit, against the withdraw window;
+  - redeems revert while a Core move is pending;
+  - a full exit: closing the short, the last `withdrawable`, and sending
+    the last reserve from Core spot once (the amount less the fee).
+- Several depositors: `releaseFunds` sets the released shares rather than
+  adding to them. `vault-admin release` releases the signer's own request
+  and refuses to replace another request's released shares, but cannot
+  tell them from its own when they are the same size
+  ([README: One depositor at a time](../README.md#limits-of-the-current-code)).
+  For several depositors, release the sum of the pending requests
+  (`read_pending_requests_info`).
+- The manual version of the same unwind:
+  [SETUP, Winding down a vault by hand](SETUP.md#winding-down-a-vault-by-hand).
+- Pointers: `alpha_bot.capital_targets`, `tick_reads`;
+  `vault_admin.cmd_release`, `releases_other_shares`.
 
 ## Working against an unreleased SDK
 
