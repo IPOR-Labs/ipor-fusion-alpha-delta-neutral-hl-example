@@ -37,8 +37,8 @@ editable). The two commands are `[project.scripts]` in `pyproject.toml`:
 - [Extending: what the code leaves out](#extending-what-the-code-leaves-out)
   – designs for what README's limits leave out: returning excess margin,
   withdrawals beyond idle USDC, liquidation monitoring, pricing UBTC from
-  Hyper Core, refreshing the market value only when the mark moved. When
-  taking the example towards production.
+  Hyper Core, refreshing the market value only when the mark moved, and
+  smaller extensions. When taking the example towards production.
 - [Working against an unreleased SDK](#working-against-an-unreleased-sdk) –
   a local `ipor-fusion.py` checkout. When the bot needs SDK features not on
   PyPI yet.
@@ -1297,6 +1297,169 @@ Importance: should be done. Rough size: 80-150 lines.
 - Pointers: `AlphaBot.tick`'s step 10 (the refresh),
   `CoreVenueVault.refresh_core_market`; the mark comes from the perp
   leg's reads.
+
+### Smaller extensions
+
+One entry per smaller limit: what it needs, why, where in the code, how
+important (the scale above) and a rough size. Most have an entry in
+[README's limits](../README.md#limits-of-the-current-code).
+
+#### Checking order outcomes
+
+- What: after a perp order, tell a fill from a partial fill and a
+  dropped order. Warn after N ticks in a row that sent an order and found
+  the short unchanged (`perp_short_btc` in the tick event). A tick that a
+  margin move ended sends no order, so it does not break the streak.
+- Why: an IOC limit priced off the mark crosses nothing while the book
+  sits further off, and the hedge then stalls without a sign.
+- Where: an order-outcome reader belongs in the SDK, which has one for
+  transfers only; the streak goes into `AlphaBot` and `tick_fields`.
+- Importance: should be done. Rough size: 80-150 lines, plus the SDK's part.
+
+#### A Core transfer that settles without its credit
+
+- What: tell a transfer that settled at `TransferTimeoutSeconds` without
+  its effect from one that landed, and raise an error on it: the USDC is
+  unaccounted for.
+- Where: `CoreVenueVault.transfer_to_core` returns what left the vault
+  (`SentTransfer.usdc`), the amount to reconcile the credit against. The
+  SDK's `ipor_fusion.readers.hypercore_outcome` (`HyperCoreTransferStatus`)
+  classifies outcomes; check its statuses against settlements observed
+  on Core before relying on them.
+- Importance: required before production. Rough size: 60-120 lines.
+
+#### Recovering a liquidated vault
+
+- What: while the Core account is unfunded, let the spot leg sell, and
+  skip the perp leg and the refresh, so the sale funds the margin.
+- Why: a liquidation can leave the account at 0 or below with the
+  vault's capital in UBTC. `AlphaBot.tick` then raises at its funded
+  check, every tick, before the spot leg can sell.
+- Also: the advice in `unfunded_message` and
+  `vault_admin.unfunded_warning` falls short with negative equity. Advise
+  the deficit plus one move, and at least what `smallest_fundable_usd`
+  needs.
+- Importance: should be done. Rough size: 80-150 lines.
+
+#### A real minimum output on swaps
+
+- What: a swap guard with a real floor, from the oracle price less a
+  tolerance. `OnChainCapOnlyGuard.min_out` returns 0, so only the
+  swapper's cap (`SLIPPAGE_WAD`, 1 %) bounds a swap.
+- Tests: the floor reaches the batch (`min_amount_out` in the spot leg's
+  report), and an unreachable floor reverts the batch.
+- Where: `spot_leg.py`, next to `OnChainCapOnlyGuard`.
+- Importance: required before production. Rough size: 60-120 lines.
+
+#### Watching the signer's gas
+
+- What, two parts:
+  - re-check the alpha bot signer's HYPE every N ticks (`check_signer_gas`
+    runs at startup only). Log an error below about a day of runway:
+    the HYPE balance / (`refresh_gas_used` x ticks a day x the gas price),
+    plus the trades' batches;
+  - cap the gas price (a setting with a default). Above the cap, the tick
+    reads and logs but sends nothing, and the next tick retries. Check
+    first how the SDK prices a send.
+- Why: the refresh drains HYPE steadily, and a short spike in the
+  small-block gas price makes a tick's batches cost many times the usual.
+  Big blocks are no way out: every send there waits for one.
+- Importance: should be done. Rough size: 60-120 lines.
+
+#### Surviving RPC errors and failed steps
+
+- In the SDK: make `Web3Context.send` retry an RPC error raised while it
+  builds the transaction (the nonce, the base fee, the gas estimate).
+  Nothing is signed yet, so a retry is safe. A revert from the gas
+  estimate is not to be retried. The public HyperEVM RPC's "invalid block
+  height" is one such error.
+- In the alpha bot: decide what a tick does when a read or a swap
+  raises. The Hyper Core writes (the order, the margin move, the refresh)
+  catch `CoreVenueError` and report it. Anything else escapes
+  `schedule.run_pending` (`scheduler.py`) and ends the process.
+  The choice: crash and rely on a restart, or catch, log and wait for the
+  next tick.
+- Either way, log what was sent before the raise: the `tick` event is
+  logged only when a tick completes, so a crash after a swap hides it.
+- Importance: should be done. Rough size: 30-60 lines in the SDK, 60-120 here.
+
+#### Resizing the guards
+
+- What: `vault-admin resize-guards --expected-tvl-usd`. It prompts, sends
+  one `grantMarketSubstrates` with `HyperCoreGuards.substrates()` for the
+  new `V`, then runs `verify`.
+- Why: the guards are sized once, from `V` and `MAX_STEP_USD`
+  ([SETUP, The Hyper Core market](SETUP.md#the-hyper-core-market)). A
+  vault that outgrows `V` has its hedge orders refused at the position
+  cap.
+- Adding the send route ([Returning excess margin](#returning-excess-margin))
+  needs the same re-grant.
+- Importance: should be done. Rough size: 60-100 lines.
+
+#### Refreshing market 55 from `vault-admin`
+
+- What: `vault-admin refresh`, which calls `updateMarketsBalances([55])`
+  as `CoreVenueVault.refresh_core_market` does, and refuses while a Core
+  action is pending. Anyone else who calls `updateMarketsBalances` does
+  the same.
+- Why: while the alpha bot is stopped, the stored value of market 55
+  ages. After a BTC move of about 10 %, the NAV-jump breaker makes
+  deposits and redeems revert until something refreshes it.
+- Importance: should be done. Rough size: 40-80 lines.
+
+#### Refusing `vault-admin` sends into a pending vault
+
+- What: `vault-admin deposit` and `redeem` read the pending state first,
+  and refuse while a Core action is pending. The message names the
+  action, `pending_until` and `timeout_at`.
+- Why: the vault reverts deposits and redeems while a transfer is
+  pending, and the commands send, revert and spend the gas.
+- Where: `vault_admin.cmd_deposit`, `cmd_redeem`;
+  `CoreVenueVault.pending_state`.
+- Importance: should be done. Rough size: 20-40 lines.
+
+#### Guard values for a production vault
+
+- What: choose each Hyper Core market guard for the vault's size and
+  risk, with the reason. The current values and what each stops:
+  [SETUP, The Hyper Core market](SETUP.md#the-hyper-core-market).
+- What each trades off:
+  - the per-order cap: too tight, and a full step reverts; too loose,
+    and one bad order goes through up to the cap;
+  - the position cap: the real bound on a runaway short. Too tight, and
+    the hedge stops growing while the alpha bot resends a refused order
+    every tick;
+  - the margin transfer cap: it protects little, as `withdrawable` bounds
+    moves out of perp. Too tight, and a margin move is refused every
+    tick;
+  - the NAV-jump threshold and floor: too tight, and the vault freezes in
+    a fast market, when the margin most needs a top-up; too loose, and a
+    gross valuation error reaches the share price;
+  - the mark-to-oracle deviation and `TransferTimeoutSeconds`.
+- Also decide: whether the alpha bot clamps an order to the position cap,
+  and a margin move to the transfer cap, instead of sending what the
+  guard refuses.
+- Importance: required before production. Rough size: the choice, then 20-60
+  lines in `provisioning.py`.
+
+#### Resuming provisioning
+
+- What: a `provision` mode that takes the clone's addresses, runs
+  `configure_vault` again, then `verify`.
+- Repeated grants are no-ops (simulated on mainnet). Check whether
+  adding fuses, balance fuses, substrates and pre-hooks a second time
+  reverts; if a step does, skip the steps `verify` finds done.
+- Importance: nice to have. Rough size: 60-120 lines.
+
+#### One batch for the tick's reads
+
+- What: fold the tick's reads (steps 1-4: about 8 round trips) into one
+  Multicall3 `aggregate3` call, as `CoreVenueVault._read_batch` does per
+  method. One round trip, and one block for all reads, so no fill or
+  transfer lands between them.
+- Keep `_decoded`'s rule: a failed sub-call raises, and is never re-read
+  alone. Check that the pending-state read works as a sub-call.
+- Importance: nice to have. Rough size: 80-150 lines.
 
 ## Working against an unreleased SDK
 

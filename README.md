@@ -32,24 +32,28 @@ section lists what the code does not do and the risks no code removes.
 - **A liquidated vault does not recover by itself.** When a liquidation
   leaves the Core account at 0 or below with the vault's capital in UBTC,
   every tick stops before the spot leg can sell, and the error asks for a
-  USDC deposit; with negative equity, that deposit may need repeating.
+  USDC deposit; with negative equity, that deposit may need repeating
+  ([Recovering a liquidated vault](docs/DEVELOPMENT.md#recovering-a-liquidated-vault)).
 - **Nothing runs while the alpha bot is stopped.** Nothing rebalances the
   legs or tops the margin up, and only a tick refreshes the vault's stored
   Hyper Core value: after a large BTC move, deposits and withdrawals
   revert at the NAV-jump breaker until the alpha bot runs again
-  ([Running](docs/SETUP.md#running)).
+  ([Running](docs/SETUP.md#running);
+  [a refresh command](docs/DEVELOPMENT.md#refreshing-market-55-from-vault-admin)).
 - **Provisional guard values.** The vault's Hyper Core market limits
   (order and position caps, the margin transfer cap, the mark-to-oracle
   deviation, the NAV-jump breaker, the transfer timeout, send caps) are
   proof-of-concept defaults. A margin move over the transfer cap is
   refused every tick, and spot increases wait meanwhile
-  ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market)).
+  ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market);
+  [choosing them](docs/DEVELOPMENT.md#guard-values-for-a-production-vault)).
 - **The guards do not grow with the vault.** `provision` sizes the position
   cap, the margin transfer cap and the NAV-jump floor from
   `--expected-tvl-usd`. A vault that grows past it has its hedge orders
   refused at the position cap. No command resizes the guards: they are
   re-granted by hand
-  ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market)).
+  ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market);
+  [a resize command](docs/DEVELOPMENT.md#resizing-the-guards)).
 - **The Core account mode is not checked.** The vault's Hyper Core fuses
   support only the standard mode (API values `default` and `disabled`),
   which keeps Spot and Perps balances apart. On an account in another
@@ -65,14 +69,17 @@ section lists what the code does not do and the risks no code removes.
   an RPC error (the public HyperEVM endpoint reports "invalid block height"
   now and then) ends the process; a failed Hyper Core write is logged and
   the tick goes on. The alpha bot does not restart itself; a restarted one
-  re-reads everything and carries on.
+  re-reads everything and carries on
+  ([Surviving RPC errors](docs/DEVELOPMENT.md#surviving-rpc-errors-and-failed-steps)).
 - **A crash after a swap hides the swap.** The `tick` event is logged only
   when a tick completes. If a read or the perp leg raises after a swap has
   landed, the traceback carries no swap transaction and no sign that the
-  vault moved. The next start re-reads the legs and hedges the swap.
+  vault moved. The next start re-reads the legs and hedges the swap
+  ([Surviving RPC errors](docs/DEVELOPMENT.md#surviving-rpc-errors-and-failed-steps)).
 - **Provisioning cannot resume.** A `vault-admin provision` that fails
   after the vault is cloned leaves a partly configured vault; `verify`
-  lists what is missing, but no command finishes it.
+  lists what is missing, but no command finishes it
+  ([Resuming provisioning](docs/DEVELOPMENT.md#resuming-provisioning)).
 - **The big-block flag is not checked at startup.** A `provision` whose
   clone times out can leave the alpha bot signer's big-block flag on. The
   alpha bot does not read the flag, and every transaction it sends then
@@ -85,7 +92,8 @@ section lists what the code does not do and the risks no code removes.
   feed's age but refuses nothing
   ([Pricing UBTC from Hyper Core](docs/DEVELOPMENT.md#pricing-ubtc-from-hyper-core)).
 - **Swaps set no minimum output.** A spot swap is bounded only by the
-  swapper's slippage cap.
+  swapper's slippage cap
+  ([a real minimum](docs/DEVELOPMENT.md#a-real-minimum-output-on-swaps)).
 - **Every tick refreshes the market value.** A tick that sends no perp
   order refreshes the vault's Hyper Core market value: a steady gas (HYPE)
   cost
@@ -93,15 +101,18 @@ section lists what the code does not do and the risks no code removes.
 - **Gas is checked at startup only, and its price is not capped.** The
   alpha bot signer's HYPE is checked when the alpha bot starts; the per-tick
   refresh can drain it unnoticed while it runs. A tick sends at whatever
-  gas price the node quotes, short spikes included.
+  gas price the node quotes, short spikes included
+  ([Watching the signer's gas](docs/DEVELOPMENT.md#watching-the-signers-gas)).
 - **Order outcomes are not checked.** A perp order is immediate-or-cancel,
   and its fill is not confirmed; the next tick re-reads the position and
   corrects it. A dropped order shows only as an unchanged position. In a
   fast market, a limit priced off the mark may not cross the book for
-  several ticks in a row, and the hedge stalls quietly until it does.
+  several ticks in a row, and the hedge stalls quietly until it does
+  ([Checking order outcomes](docs/DEVELOPMENT.md#checking-order-outcomes)).
 - **A Core transfer that settles without effect goes unnoticed.** The tick
   waits while a transfer is pending, but does not tell a transfer that
-  timed out without its credit from one that landed.
+  timed out without its credit from one that landed
+  ([telling them apart](docs/DEVELOPMENT.md#a-core-transfer-that-settles-without-its-credit)).
 - **A step cap near the perp minimum stalls the spot leg.** A
   `MAX_STEP_USD` within about one lot of `PERP_MIN_TRADE_USD` ($10) passes
   the startup check, but every perp step rounds down under the minimum, so
@@ -124,7 +135,8 @@ section lists what the code does not do and the risks no code removes.
 - **`vault-admin` sends into a pending vault.** While a Hyper Core transfer
   of the alpha bot is pending, the vault reverts deposits and redeems.
   `deposit` and `redeem` do not check for a pending action first: they
-  send, revert and spend the gas.
+  send, revert and spend the gas
+  ([refusing them](docs/DEVELOPMENT.md#refusing-vault-admin-sends-into-a-pending-vault)).
 - **A redeem can be sent too late.** `redeem` checks that the request is
   redeemable but ignores how much of its window is left. A window ending
   in the next block makes the redeem revert.
