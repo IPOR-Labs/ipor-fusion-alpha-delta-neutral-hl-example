@@ -18,6 +18,10 @@ Hyper Core, the venue the hedge lives on, are in
   the first run; `verify`, `status` and the rest at any time.
 - [Running](#running) – start the alpha bot; what startup checks; what a
   tick does and logs; the log format and what is masked in it.
+- [A first run, tick by tick](#a-first-run-tick-by-tick) – a real run on
+  mainnet, from an $85 deposit to a hedge in five ticks, then two steady
+  ones, each with its reason; then an order in doubt, corrected by the next tick. Before or
+  while watching your own first run.
 - [Winding down a vault by hand](#winding-down-a-vault-by-hand) – unwind
   both legs, bring the USDC back from Hyper Core and redeem, step by step,
   with the pitfalls met on mainnet. To end a run, or to pay out more than
@@ -754,6 +758,233 @@ which is still pending, so the tick did nothing.
 | `pending_until` | the earliest the action can settle (RFC 3339, UTC); `null` when unused. |
 | `timeout_at` | a transfer settles by then at the latest, whether Core shows its effect or not (`TransferTimeoutSeconds`); `null` for an action that waits for no effect. |
 | `core_l1_block` | Core's L1 block at the read. |
+
+## A first run, tick by tick
+
+A real first run on HyperEVM mainnet, from an $85 deposit to a hedge in
+five ticks, then two steady ones, each with the reason for what it did. For anyone
+about to watch their own first run, or reading a `tick` event for the
+first time. The rules are in [Running](#running) and the fields in
+[Logs](#logs); this section only applies them.
+
+### The run
+
+- When: 2026-11-10, 06:48-06:56 UTC, HyperEVM blocks 50870445-50870867.
+- The vault: `0x96e9eb78762719b517bcA95361320fe67C707316`, freshly
+  created with `vault-admin`, its Hyper Core account never funded. The
+  vault has been wound down since
+  ([Winding down a vault by hand](#winding-down-a-vault-by-hand)), so its
+  live state no longer shows this run; the transactions below do.
+- Deposit: $85 USDC, all of it idle at the start.
+- Configuration: `SCHEDULE_INTERVAL_SECONDS` 60, `MAX_STEP_USD` $25, the
+  rest at the defaults: `MARGIN_LEVERAGE` (5), `PERP_MIN_TRADE_USD` ($10),
+  `SPOT_MIN_TRADE_USD` ($5).
+- The vault's oracle priced BTC at $74,536.25 (`btc_usd`) at every tick.
+- Every transaction succeeded; no tick logged an error.
+
+### The rule, in short
+
+The tick ([Running](#running)) in numbers for this run:
+
+- `D` (`deployable_usd`): everything the vault holds on both venues;
+- spot target `S = D x 5/6`; the short follows the UBTC actually held;
+- margin target `M = S / 5 = D / 6` (`margin_target_usd`);
+- no move or trade under its floor, and no step above `MAX_STEP_USD`
+  ($25). The floors: `SPOT_MIN_TRADE_USD` ($5) for a swap,
+  `PERP_MIN_TRADE_USD` ($10) for an order, and `min_trade_usd`, the
+  larger of the two ($10), for a margin move;
+- inside a tick: the margin first (at most one move; a sent one ends the
+  tick), then the spot leg, then the perp leg, then a market-55 refresh if no order
+  went out.
+
+### The run at a glance
+
+| Time | Tick does | `D` | Margin / `M` | UBTC / short (BTC) | Transactions |
+|---|---|---|---|---|---|
+| 06:48 | startup | – | $0 / – | 0 / 0 | – |
+| 06:49 | margin: vault -> Core spot | $85.00 | $0 / $14.17 | 0 / 0 | [move][t1] |
+| 06:50 | margin: Core spot -> perp | $84.00 | $0 / $14.00 | 0 / 0 | [move][t2] |
+| 06:51 | buy $25, short 0.00033 | $84.00 | $13.17 / $14.00 | 0 / 0 | [swap][t3s], [order][t3o] |
+| 06:52 | buy $25, short 0.00033 | $83.88 | $13.16 / $13.98 | 0.00033392 / 0.00033 | [swap][t4s], [order][t4o] |
+| 06:53 | buy $20.03, short 0.00027 | $83.77 | $13.16 / $13.96 | 0.00066784 / 0.00066 | [swap][t5s], [order][t5o] |
+| 06:54 | dust on both legs: refresh | $83.70 | $13.18 / $13.95 | 0.00093541 / 0.00093 | [refresh][t6] |
+| 06:56 | the same | $83.72 | $13.19 / $13.95 | 0.00093541 / 0.00093 | [refresh][t7] |
+
+Every amount is the tick's read, before the tick's own actions (as in
+the log).
+
+### Startup (06:48:58)
+
+- Log: `signer gas` (0.1548 HYPE, `batches_left` 967 at 0.1 gwei), then
+  `bot started` with `short_btc` 0, `margin_usd` 0 and no `leverage`.
+- Why: the vault's Core account does not exist yet, so there is no
+  leverage to read. An unfunded account is logged, not refused: the ticks
+  fund it. $85 is above the smallest vault the bot can fund, $66
+  ([Hyper Core: the vault's own account](#hyper-core-the-vaults-own-account)).
+
+### Tick 1 (06:49:04): the first margin move
+
+- Start: idle USDC $85.00, Core spot $0, margin $0; UBTC 0, short 0
+  (`idle_usdc`, `core_usdc`, `margin_usd`, `spot_ubtc`,
+  `perp_short_btc`: the tick's reads, before it acts). Dollar values in
+  parentheses are at the run's BTC price, $74,536.25.
+- Log: `margin_direction` `to_core`, `margin_step_usd` 14.166666,
+  `margin_gas_used` 610,664; every leg field `null`.
+- Why: all $85 is idle, so `M` = 85 / 6 = $14.17 and all of it is
+  missing. The margin moves first, one hop per tick: HyperEVM -> Core
+  spot here. A move leaves a Core action pending, so the tick ends; the
+  legs wait for the margin.
+
+### Tick 2 (06:50:11): Core spot to perp, minus the activation fee
+
+- Start: idle USDC $70.83, Core spot $13.17, margin $0; UBTC 0, short 0.
+- Log: `core_usdc` 13.166666, `deployable_usd` 84.00, `margin_target_usd`
+  14.00, `margin_direction` `to_perp`, `margin_step_usd` 13.166666,
+  `margin_gas_used` 460,335.
+- Why: $14.17 left the vault, but Core spot shows $13.17. Core takes a
+  one-time fee of `CORE_ACTIVATION_FEE_USD` ($1) from an account's first
+  credit (the Core ledger names it `accountActivationGas`). `D` drops to
+  $84, so `M` = $14.00. The move is the smaller of the free Core spot USDC
+  and the shortfall: $13.17.
+- No `tick skipped: Core action pending` between ticks 1 and 2: the move
+  had settled within the 60-second interval.
+
+### Tick 3 (06:51:21): the first pair
+
+- Start: idle USDC $70.83, Core spot $0, margin $13.17; UBTC 0, short 0.
+- Log: `margin_direction` `none`; `spot_target_ubtc` 0.00093914,
+  `spot_step_usd` 25.00 (`spot_clamped_by` `max_step`); `perp_target_btc`
+  0.00033392, `perp_step_btc` 0.00033.
+- Why, margin: `margin_usd` $13.17 is $0.83 short of `M`, under the $10
+  floor, so nothing moves. The remainder stays until a deposit or a price
+  move grows it.
+- Why, spot: `S` = 84 x 5/6 = $70, or 0.00093914 UBTC at $74,536.25.
+  The step is clamped to `MAX_STEP_USD`. The swap returned 0.00033392
+  UBTC, 0.44 % under the planned 0.00033540 (the pool's fee and price).
+- Why, perp: the tick re-reads the UBTC held and sizes the short to it,
+  not to the plan. Core takes BTC orders in lots of 0.00001 BTC, so the
+  order rounds down to 0.00033. It goes out as an IOC order through the
+  vault's CoreWriter fuse and fills within Core's block.
+
+### Tick 4 (06:52:32): the second pair
+
+- Start: idle USDC $45.83, Core spot $0, margin $13.16; UBTC 0.00033392
+  ($24.89), short 0.00033 BTC ($24.60).
+- Log: `spot_ahead_usd` 0.29; `spot_step_usd` 25.00 (`max_step`);
+  `perp_target_btc` 0.00066784, `perp_step_btc` 0.00033
+  (`perp_clamped_by` `max_step`).
+- Why: the short is $0.29 behind the spot, the rounding of tick 3. Spot
+  is still $45 under target, so another clamped $25. The perp gap is now
+  0.00033784 BTC ($25.18), over `MAX_STEP_USD`, so the order is clamped
+  too and rounds down to 0.00033.
+- `D` fell by $0.12 since tick 3, mostly the swap's cost: $25 bought
+  UBTC worth $24.89.
+
+### Tick 5 (06:53:44): the last pair
+
+- Start: idle USDC $20.83, Core spot $0, margin $13.16; UBTC 0.00066784
+  ($49.78), short 0.00066 BTC ($49.19).
+- Log: `spot_step_usd` 20.03 (`spot_clamped_by` `null`);
+  `perp_target_btc` 0.00093541, `perp_step_btc` 0.00027.
+- Why: what is left to the spot target is under the $25 step, so the
+  swap buys exactly that. The short follows the UBTC now held, 0.00093541,
+  rounded down to 0.00093.
+
+### Tick 6 (06:54:52): dust on both legs, a refresh
+
+- Start: idle USDC $0.80, Core spot $0, margin $13.18; UBTC 0.00093541
+  ($69.72), short 0.00093 BTC ($69.32).
+- Log: `spot_direction` and `perp_direction` `none`, both
+  `*_clamped_by` `dust`; `refresh_gas_used` 301,225.
+- Why: the spot gap is $0.03, under the $5 floor. The perp gap is
+  0.00000541 BTC ($0.40): under the $10 floor, and below one lot anyway.
+- With no order this tick, the bot refreshes market 55: the vault stores
+  its Core account's value on chain, so its NAV, deposits and withdrawals
+  price the hedge at Core's current value (the tick's last item in
+  [Running](#running)).
+
+### Tick 7 (06:56:00): the steady state
+
+- Start: as tick 6, the margin at $13.19 (`margin_target_usd` 13.95).
+- Log: the same as tick 6.
+- Why: nothing moved, so the tick repeats the last one. The bot was
+  stopped after this tick.
+
+### After the run
+
+Read after the bot stopped, with `vault-admin status` and the info API;
+the margin had moved by a cent since tick 7's read.
+
+- Net delta (`spot_ahead_usd`): +$0.40, UBTC worth $69.72 against a
+  short of $69.32. The hedge is within one lot.
+- Vault value: $83.72, $1.28 (1.5 %) under the $85 deposit. The $1
+  activation fee, plus about $0.30 of swap cost ($70.03 paid for UBTC
+  worth $69.72).
+- Leftovers under the floors: $0.80 of idle USDC, and the margin $0.75
+  short of `M`. Both stay until a deposit or a price move makes a step
+  worth sending.
+- Margin: $13.20, held cross at Core's default 20x. The info API's
+  `liquidationPx` read $87,714, about 17.5 % above the mark of $74,637
+  ([The liquidation price, from precompiles](HYPERCORE.md#the-liquidation-price-from-precompiles)
+  has the formula and the distance table).
+- Largest transaction: the first margin move, 610,664 gas. Every
+  transaction fit a small block
+  ([Small and big blocks](#small-and-big-blocks)).
+
+### Later the same day: an order in doubt
+
+The bot was started again at 09:10 on the same vault. A $75 deposit
+during that run shows a failed order corrected by the next tick.
+
+- 09:14 and 09:15: `D` jumped from $83.74 to $158.71, so `M` became
+  $26.45. Two margin moves took the $12.97 shortfall to perp
+  ([to Core][s1], [to perp][s2]). No activation fee this time: the
+  account already existed.
+- 09:16 ([swap][s3]): a clamped $25 swap went through. Sending the order
+  raised an RPC error, `invalid block height`. Expect errors like it now
+  and then: the likely cause is a load-balanced RPC endpoint answering
+  from a node that has not seen the latest block yet. The order's
+  outcome was unknown, so the tick logged `perp_error` ("outcome
+  unknown") with `perp_uncertain` `true`. It sent no refresh: an order
+  in doubt may still be waiting to be mined, and the refresh would take
+  its nonce.
+- 09:17 ([order][s4]): the re-read short was still 0.00093 BTC, so the
+  order had not applied. `spot_ahead_usd` was $25.23, over
+  `PERP_MIN_TRADE_USD` ($10): the spot leg held back (`spot_held_by`
+  `hedge_lag`), and the perp leg sent the order again.
+- 09:18-09:19: two more pairs, `spot_ahead_usd` back under $1.10.
+- 09:21 ([refresh][s5]): dust on both legs again, at 0.00177547 UBTC
+  against a short of 0.00177 BTC.
+
+Nothing in the bot remembered the failed order: the tick that followed
+saw the gap in its own reads and closed it. This is the design, and it
+is what makes the bot robust against such errors:
+
+- the bot keeps no state between ticks; every tick re-reads both venues
+  and works towards the same targets (a convergent controller);
+- a failed, lost or duplicated action therefore costs one tick, not a
+  stuck bot: each leg trades towards its target from either side, so an
+  order applied twice is undone on the next tick, at the cost of its
+  fees. Here the RPC error cost a minute of $25 unhedged UBTC, and no
+  one had to step in;
+- the same holds for an RPC timeout, a dropped transaction or a
+  restart: the next tick starts from what the venues hold.
+
+[t1]: https://hyperevmscan.io/tx/0x9896ecd14c272580b0fe315c0d52d6019987ca76a116b06998d3406106eb2070
+[t2]: https://hyperevmscan.io/tx/0xe49e566ffdecf233dd10934345a27b1566fa3088ebb476349dfd55c441787a82
+[t3s]: https://hyperevmscan.io/tx/0x3b8aadb7a0adc3375d6603f8eb18a18a8ed65f46baf76ef5de9f38fc60694c23
+[t3o]: https://hyperevmscan.io/tx/0x9e20e268d3c2e386a71b17fea098463592b8ec0e69cf1dfb7438f74ff91c0893
+[t4s]: https://hyperevmscan.io/tx/0x79973298e64b3d77295a62de7b865b0cf6eb3961adf65ed1c4cbdbe07258b59f
+[t4o]: https://hyperevmscan.io/tx/0x3cd8b1396db73b8d0666ef4f8f9752e82a381026710c7262d971f42eb06cd73e
+[t5s]: https://hyperevmscan.io/tx/0xe0a793e79053e0db8a5927c7bdfea32f8eae7172cfe8d2562217514145371a2d
+[t5o]: https://hyperevmscan.io/tx/0x51e7fffef58b6610e08810f3dbe9910d479e90563e281f6d05d0a17f226f572c
+[t6]: https://hyperevmscan.io/tx/0xd6c79f277bf6e177cd35451fb530b0bfc08733696f2fe764a2a2d067ad3f1d2b
+[t7]: https://hyperevmscan.io/tx/0x0faa5546b1fd8a52585108c8304584b0efc8ca42b3abdb50dd72ea9a6ddd5ada
+[s1]: https://hyperevmscan.io/tx/0x11e3a84c1cfbc2e67e0611ea3e27a1dc8d5d899a663fe6c408da12edda5a3f85
+[s2]: https://hyperevmscan.io/tx/0x0f4648350676ed014f6fb0723229901d3894dff392f0592f67251db3b810a9c9
+[s3]: https://hyperevmscan.io/tx/0x55a152ad4bf9d4eda03de2bdffa5bb60214aaafe0891dba974a9b5abecd3a337
+[s4]: https://hyperevmscan.io/tx/0xdf3c714051866b501b4e6660ebefb0c4fd5de2747e38c374cd6b818ed6675819
+[s5]: https://hyperevmscan.io/tx/0x0475ba3bb886ff97dc78642f4924ecc8ec83b20e8d8c9264a66e896c3b535e8a
 
 ## Winding down a vault by hand
 
