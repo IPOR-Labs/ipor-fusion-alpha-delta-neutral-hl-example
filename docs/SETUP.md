@@ -363,6 +363,9 @@ is its own Hyper Core account. For anyone choosing `V` or changing
     execution delay. Without it, every deposit and exit reverts.
   - Without the capital-flow hook on all six functions, the deposit and
     order fuses refuse to open Core exposure (`HyperCorePreHooksNotWired`).
+    A vault cloned by FusionFactory version 11 or later also refuses
+    `setPreHookImplementations` that would put another hook, or none, on
+    any of the six, with the same error. An older vault accepts it.
   - `verify` checks the hook on each of the eight functions, and the
     vault's role and its delay.
 - Substrates: Core USDC (token 0, priced as `hyperevm.USDC`), the BTC perp

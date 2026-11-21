@@ -203,13 +203,21 @@ OTHER_HOOK = {
     CAPITAL_FLOW: PENDING_ACTION,
     PENDING_ACTION: CAPITAL_FLOW,
 }
+PENDING_ACTION_HOOKS = [
+    hook for hook in EXPECTED_PRE_HOOKS if hook[1] == PENDING_ACTION
+]
+CAPITAL_FLOW_HOOKS = [hook for hook in EXPECTED_PRE_HOOKS if hook[1] == CAPITAL_FLOW]
+# An empty list would skip its parametrized test rather than fail it.
+assert (len(PENDING_ACTION_HOOKS), len(CAPITAL_FLOW_HOOKS)) == (2, 6)
+
+
+def hook_ids(hooks: list[tuple[str, ChecksumAddress]]) -> list[str]:
+    return [signature.split("(")[0] for signature, _ in hooks]
 
 
 @pytest.mark.parametrize("unwired", [True, False], ids=["no hook", "other hook"])
 @pytest.mark.parametrize(
-    ("signature", "expected"),
-    EXPECTED_PRE_HOOKS,
-    ids=[signature.split("(")[0] for signature, _ in EXPECTED_PRE_HOOKS],
+    ("signature", "expected"), PENDING_ACTION_HOOKS, ids=hook_ids(PENDING_ACTION_HOOKS)
 )
 def test_verify_names_a_wrong_pre_hook(
     alpha_ctx: Web3Context,
@@ -219,6 +227,10 @@ def test_verify_names_a_wrong_pre_hook(
     expected: ChecksumAddress,
     unwired: bool,
 ):
+    """Only the pending-action hooks: a vault cloned by FusionFactory version
+    11 or later refuses to rewire a capital-flow one
+    (`test_vault_refuses_to_rewire_a_capital_flow_hook`). `verify` checks all
+    eight hooks in one loop, so these cases cover the capital-flow ones too."""
     selector = function_signature_to_4byte_selector(signature)
     wired = ZERO_ADDRESS if unwired else OTHER_HOOK[expected]
     sandbox.vault.set_pre_hook_implementations([selector], [wired], [[]]).send(
@@ -227,6 +239,30 @@ def test_verify_names_a_wrong_pre_hook(
     assert sandbox_problems(alpha_ctx, sandbox) == [
         f"pre-hook of 0x{selector.hex()} is {wired}, expected {expected}"
     ]
+
+
+@pytest.mark.parametrize("unwired", [True, False], ids=["no hook", "other hook"])
+@pytest.mark.parametrize(
+    ("signature", "expected"), CAPITAL_FLOW_HOOKS, ids=hook_ids(CAPITAL_FLOW_HOOKS)
+)
+def test_vault_refuses_to_rewire_a_capital_flow_hook(
+    alpha_ctx: Web3Context,
+    sandbox: Sandbox,
+    restore_chain: None,
+    signature: str,
+    expected: ChecksumAddress,
+    unwired: bool,
+):
+    selector = function_signature_to_4byte_selector(signature)
+    wired = ZERO_ADDRESS if unwired else OTHER_HOOK[expected]
+    with pytest.raises(ContractCustomError) as raised:
+        sandbox.vault.set_pre_hook_implementations([selector], [wired], [[]]).send(
+            alpha_ctx
+        )
+    assert (
+        decoded_revert(raised.value)
+        == f"HyperCorePreHooksNotWired(0x{selector.hex()}, {wired})"
+    )
 
 
 def decoded_revert(error: ContractCustomError) -> str | None:
