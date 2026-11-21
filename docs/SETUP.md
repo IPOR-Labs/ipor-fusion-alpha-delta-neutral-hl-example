@@ -83,7 +83,7 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 | `LOG_FORMAT` | `json` (one object per line) or `console` (for a person) | no (default: `console` when stderr is a terminal, else `json`) |
 | `LOG_LEVEL` | `debug`, `info`, `warning`, `error` or `critical` | no (default `info`) |
 | `SERVICE_NAME` | tag on every log line | no (default `ipor-fusion-alpha-delta-neutral`) |
-| `ENV` | tag on every log line, e.g. the environment the bot runs in | no (default `dev`) |
+| `DEPLOY_ENV` | tag on every log line, e.g. the environment the bot runs in | no (default `dev`) |
 | `GIT_SHA` | tag on every log line, e.g. the commit being run | no (left out when unset) |
 
 Refused at startup:

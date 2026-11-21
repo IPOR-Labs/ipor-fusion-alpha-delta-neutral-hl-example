@@ -352,11 +352,14 @@ class LogSettings:
 
 
 def load_log_settings(env: Mapping[str, str]) -> LogSettings:
-    """`LOG_FORMAT`, `LOG_LEVEL`, `SERVICE_NAME`, `ENV` and `GIT_SHA`, or raise
-    `ConfigError`. Each is optional, and set empty means unset.
+    """`LOG_FORMAT`, `LOG_LEVEL`, `SERVICE_NAME`, `DEPLOY_ENV` and `GIT_SHA`, or
+    raise `ConfigError`. Each is optional, and set empty means unset.
 
     The first two are validated rather than falling back to a default: a typo
-    in either would otherwise change what gets logged without a word."""
+    in either would otherwise change what gets logged without a word.
+
+    The environment tag avoids the name `ENV`: an interactive POSIX shell
+    sources the file that `ENV` names, and some images set it."""
     log_format = env.get("LOG_FORMAT", "").lower()
     if log_format not in ("", "json", "console"):
         raise ConfigError(
@@ -372,7 +375,7 @@ def load_log_settings(env: Mapping[str, str]) -> LogSettings:
         json_logs=None if log_format == "" else log_format == "json",
         level=level,
         service=env.get("SERVICE_NAME") or LOG_SERVICE_NAME,
-        env=env.get("ENV") or "dev",
+        env=env.get("DEPLOY_ENV") or "dev",
         git_sha=env.get("GIT_SHA") or None,
     )
 

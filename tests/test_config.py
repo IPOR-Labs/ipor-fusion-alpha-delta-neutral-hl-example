@@ -221,7 +221,7 @@ def test_an_empty_log_setting_means_its_default() -> None:
 
 def test_the_service_tags_are_read() -> None:
     settings = load_log_settings(
-        {"SERVICE_NAME": "dn-alpha", "ENV": "prod", "GIT_SHA": "30b341c"}
+        {"SERVICE_NAME": "dn-alpha", "DEPLOY_ENV": "prod", "GIT_SHA": "30b341c"}
     )
     assert (settings.service, settings.env, settings.git_sha) == (
         "dn-alpha",
@@ -231,7 +231,7 @@ def test_the_service_tags_are_read() -> None:
 
 
 def test_empty_service_tags_mean_their_defaults() -> None:
-    settings = load_log_settings({"SERVICE_NAME": "", "ENV": "", "GIT_SHA": ""})
+    settings = load_log_settings({"SERVICE_NAME": "", "DEPLOY_ENV": "", "GIT_SHA": ""})
     assert settings == load_log_settings({})
     assert (settings.env, settings.git_sha) == ("dev", None)
 

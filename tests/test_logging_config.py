@@ -71,7 +71,7 @@ def secrets_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """A secret of each kind in the environment, and known service tags."""
     monkeypatch.setenv("PRIVATE_KEY", SIGNER_KEY)
     monkeypatch.setenv("PROVIDER_URL", PROVIDER_URL)
-    monkeypatch.setenv("ENV", "test")
+    monkeypatch.setenv("DEPLOY_ENV", "test")
     monkeypatch.delenv("SERVICE_NAME", raising=False)
     monkeypatch.delenv("GIT_SHA", raising=False)
 
