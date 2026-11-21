@@ -41,7 +41,8 @@ section lists what the code does not do and the risks no code removes.
   refresh included, and so does every deposit and withdrawal, until
   FUSE_MANAGER re-grants the guards by hand. A small vault trips on a
   move of a few percent: about 2.5 % for a $160 vault
-  ([The Hyper Core market](docs/SETUP.md#the-hyper-core-market);
+  ([Stopping the alpha bot](docs/SETUP.md#stopping-the-alpha-bot);
+  [The Hyper Core market](docs/SETUP.md#the-hyper-core-market);
   [a refresh command](docs/EXTENDING.md#refreshing-market-55-from-vault-admin)).
 - **A second alpha bot on the same vault is not refused.** Two alpha bots
   on one vault read the same state and each send a step, so a tick can

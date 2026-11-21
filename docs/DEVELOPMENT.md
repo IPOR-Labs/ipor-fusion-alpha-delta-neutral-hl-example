@@ -59,6 +59,9 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
 
 - Each test session deploys its own sandbox vault on the fork, funded from
   a large holder by impersonation. No mainnet funds or keys involved.
+- The suites are the only rehearsal on a fork. `alpha-bot` and
+  `vault-admin` refuse a fork at startup (a fork has no Hyper Core), so
+  nothing runs the binaries before mainnet.
 - The sandbox vault is set up by `provisioning.provision` (`clone_vault`,
   then `configure_vault`: roles, fuses, substrates, dependency graph,
   Hyper Core pre-hooks, price sources), the same code `vault-admin

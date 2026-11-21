@@ -17,7 +17,8 @@ Hyper Core, the venue the hedge lives on, are in
   small vs big blocks; the gas each action uses. Once per vault, before
   the first run; `verify`, `status` and the rest at any time.
 - [Running](#running) – start the alpha bot; what startup checks; what a
-  tick does and logs; the log format and what is masked in it.
+  tick does and logs; how to stop it and what stays open; the log format
+  and what is masked in it.
 - [A first run, tick by tick](#a-first-run-tick-by-tick) – a real run on
   mainnet, from an $85 deposit to a hedge in five ticks, then two steady
   ones, each with its reason; then an order in doubt, corrected by the next tick. Before or
@@ -74,7 +75,7 @@ The `.env` file and every variable the alpha bot reads. Before the first run.
 
 | Variable | Meaning | Required |
 |---|---|---|
-| `PROVIDER_URL` | HyperEVM mainnet RPC endpoint; a local fork has no Hyper Core, so startup stops there. Use `https://rpc.hyperliquid.xyz/evm`: a node whose client version does not start with "hyperliquid evm" (reth-based provider nodes included) is refused as a fork | yes |
+| `PROVIDER_URL` | HyperEVM mainnet RPC endpoint; a local fork has no Hyper Core, so startup stops there. Use `https://rpc.hyperliquid.xyz/evm`: a node whose client version does not start with "hyperliquid evm" (reth-based provider nodes included) is refused as a fork. This endpoint is rate-limited: a read that gets HTTP 429 raises and stops the process ([Running](#running)); restart it, and keep `SCHEDULE_INTERVAL_SECONDS` at its default or above | yes |
 | `PRIVATE_KEY` | key of the alpha bot signer: pays gas in HYPE, holds the vault's ALPHA role | yes |
 | `PLASMA_VAULT_ADDRESS` | the Plasma Vault; also its own Hyper Core account, which holds the margin and the short | yes |
 | `SCHEDULE_INTERVAL_SECONDS` | seconds between ticks, at least `MIN_TICK_SECONDS` (30): Core runs a perp order a few seconds after the tick sends it, and a sooner tick would order the same step again | no (default 60) |
@@ -553,7 +554,8 @@ for it. For anyone funding the alpha bot signer.
 
 ## Running
 
-Start the alpha bot; what startup checks; what a tick does and logs.
+Start the alpha bot; what startup checks; what a tick does and logs; how
+to stop it.
 
 - `uv run alpha-bot`
 - Startup, in order:
@@ -681,6 +683,31 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 - The alpha bot assumes it is the only account acting on the vault's Hyper
   Core account: a Core action another account sends between a tick's stage
   1 and its swap makes the swap revert, which stops the process.
+
+### Stopping the alpha bot
+
+How to stop the process, and what it leaves open.
+
+- Stop it with Ctrl-C (SIGINT) between ticks: after a `tick` event, while
+  the scheduler waits. A tick that skips logs `tick skipped: Core action
+  pending` in its place. There is no shutdown handler. Python prints the
+  `KeyboardInterrupt` traceback and the process exits.
+- Ctrl-C during a tick interrupts it where it is. A transaction already
+  sent still lands. The next start re-reads both venues: it hedges a swap
+  that landed without its order, and skips while a margin move is pending.
+- Stopping closes nothing. The short, its margin on Hyper Core and the UBTC
+  stay open, with no tick to rebalance them or top the margin up.
+- While it is stopped, watch:
+  - the margin against the short and BTC's price: the `margin`, `short`
+    and `BTC` lines of `vault-admin status` (`margin_usd`,
+    `perp_short_usd` and `btc_usd` in its `--json` output and in the
+    `tick` event). The command shows no liquidation price
+    ([The liquidation price, from precompiles](HYPERCORE.md#the-liquidation-price-from-precompiles));
+  - BTC's move since the last tick: only a tick refreshes market 55, and a
+    large enough move trips the NAV-jump breaker
+    ([The Hyper Core market](#the-hyper-core-market)).
+- To end the strategy, close both legs:
+  [Winding down a vault by hand](#winding-down-a-vault-by-hand).
 
 ### Logs
 
