@@ -103,7 +103,7 @@ Refused at startup:
   and Perps balances apart in the standard account mode, which a vault's
   account is in; USDC in Spot does not count
   ([Account modes](HYPERCORE.md#account-modes)).
-- The alpha bot moves the margin from the vault's USDC (tick step 6,
+- The alpha bot moves the margin from the vault's USDC (tick stage 6,
   [Running](#running)), a fresh vault's first margin included: deposit
   USDC to the vault and start the bot. The short's notional follows the
   vault's spot position (see [Running](#running)); it needs at least
@@ -217,14 +217,14 @@ and the rest at any time.
     the delta: "spot ahead" = net long, "hedge ahead" = net short; the
     Core margin and its target; the Core spot USDC; the deployable
     capital; the funding), `withdrawal` (below). The targets follow the
-    margin rule (tick step 5, [Running](#running)).
+    margin rule (tick stage 5, [Running](#running)).
     Every USD value is at the vault's feed price, the price the tick
     measures the delta at. A field with nothing to show reads `none`, so
     the layout stays the same.
     Sends nothing: safe beside a running alpha bot.
     - `margin`: the vault's Core account value; unfunded at `$0.00` or
       below (negative equity, shown as `-$1.00`). The tick funds an
-      unfunded account from the vault's USDC, or stops at it (tick step
+      unfunded account from the vault's USDC, or stops at it (tick stage
       6); `status` shows it, and prints a `WARNING:` on stderr when no
       Core action is pending either (a pending one may be the transfer
       that funds it): the account was never funded, or
@@ -389,7 +389,7 @@ is its own Hyper Core account. For anyone choosing `V` or changing
   refreshes) and every deposit and exit. To recover, FUSE_MANAGER
   re-grants a higher threshold, so that a refresh passes and stores the
   live value, and then grants the old threshold back.
-- Why each value. The letters are the margin rule's (tick step 5,
+- Why each value. The letters are the margin rule's (tick stage 5,
   [Running](#running)): `D` the deployable capital, `S` the spot target
   and the short's size, `M` the margin target, `L` = `MARGIN_LEVERAGE`
   (5). The market data is in [HYPERCORE, BTC on Hyperliquid: volatility and
@@ -489,11 +489,11 @@ against the WithdrawManager the vault names. Each runs `verify` first, as
   more than `QUOTE_TOLERANCE_BPS` (10 bps, 0.1 %) meanwhile.
 - Run `redeem` right after `release`: nothing reserves the released USDC,
   and the alpha bot may deploy it in the meantime. While one of the alpha
-  bot's margin moves is pending (tick step 6), `redeem` reverts (the
+  bot's margin moves is pending (tick stage 6), `redeem` reverts (the
   capital-flow pre-hook), usually for seconds; run it again.
 - Limit of the current code: a withdrawal is paid from idle USDC only,
   and no code in this repository unwinds the legs. The margin rule (tick
-  step 5) deploys idle USDC down to about zero, so once the legs have
+  stage 5) deploys idle USDC down to about zero, so once the legs have
   converged, a withdrawal can pay out only after the legs are unwound by
   hand ([Winding down a vault by hand](#winding-down-a-vault-by-hand)).
 
@@ -572,8 +572,8 @@ Start the alpha bot; what startup checks; what a tick does and logs.
      comes early. It logs `signer gas`, or `signer gas low, top it up` below
      the threshold, with `balance_hype` and `batches_left`. Checked at
      startup only, while the HYPE drains every tick: each tick without an
-     order sends a market-55 refresh (step 10 below). HYPE per day is about
-     `refresh_gas_used` x gas price x ticks per day (86400 /
+     order sends a market-55 refresh (tick stage 10 below). HYPE per day
+     is about `refresh_gas_used` x gas price x ticks per day (86400 /
      `SCHEDULE_INTERVAL_SECONDS`), plus each trade's `spot_gas_used` and
      `perp_gas_used` and each margin move's `margin_gas_used`; watch
      `balance_hype` across restarts, or the signer's balance directly;
@@ -584,7 +584,8 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 - One tick at start, then each next one `SCHEDULE_INTERVAL_SECONDS` after
   the previous one ends (plus up to a second: the scheduler polls once a
   second).
-- A tick, in `src/delta_neutral_alpha/alpha_bot.py` (`AlphaBot.tick`):
+- A tick (`AlphaBot.tick`, in `src/delta_neutral_alpha/alpha_bot.py`) runs
+  in ten stages:
   1. if the vault has a Core action pending, stop here and log `tick
      skipped: Core action pending` (fields below): until it settles, the
      vault's `execute` reverts for every caller (the pending-action
@@ -620,7 +621,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
      - Excess margin moves nothing.
      - A sent move ends the tick, and so does one whose outcome is unknown
        (`margin_uncertain`). The move makes a Core action pending, and the
-       next ticks skip at step 1 until it settles. A move to Core settles
+       next ticks skip at stage 1 until it settles. A move to Core settles
        when Core shows the credit (usually seconds, at most
        `TransferTimeoutSeconds`). A move to perp settles one Core L1 block
        after its `pending_until` (the skipped tick's fields below).
@@ -628,7 +629,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
        deposit takes two moves and their pending time before the legs
        trade.
      - A refused move shows as `margin_error`, and the tick goes on to the
-       legs. Spot increases wait meanwhile (step 7).
+       legs. Spot increases wait meanwhile (stage 7).
      - While a move is pending, users' deposits and redeems revert too
        (the capital-flow pre-hook,
        [The Hyper Core market](#the-hyper-core-market)).
@@ -646,14 +647,14 @@ Start the alpha bot; what startup checks; what a tick does and logs.
        move's worth of USDC (`PERP_MIN_TRADE_USD` +
        `CORE_ACTIVATION_FEE_USD`, $11; the error names it): the bot moves
        it to the margin, and the legs rebalance from there;
-  7. the spot leg may not grow this tick (it may shrink) if step 6's move
+  7. the spot leg may not grow this tick (it may shrink) if stage 6's move
      was refused, or if the spot leg is ahead of the short by more than
      `PERP_MIN_TRADE_USD` ($10);
   8. spot leg: at most one swap towards the target, at most
      `MAX_STEP_USD`;
   9. re-read the UBTC held; perp leg: at most one order towards a short of
      the same BTC size, at most `MAX_STEP_USD`;
-  10. if step 9 mined no order and none is in doubt (`perp_uncertain`):
+  10. if stage 9 mined no order and none is in doubt (`perp_uncertain`):
       refresh market 55 (the vault's
       `updateMarketsBalances([55])`, sent by the alpha bot signer, which
       holds `UPDATE_MARKETS_BALANCES_ROLE`). The vault stores market 55's
@@ -675,7 +676,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 - A tick that raises stops the process (exit with a traceback); restarting
   it is up to you.
 - The alpha bot assumes it is the only account acting on the vault's Hyper
-  Core account: a Core action another account sends between a tick's step
+  Core account: a Core action another account sends between a tick's stage
   1 and its swap makes the swap revert, which stops the process.
 
 ### Logs
@@ -711,7 +712,7 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | Field | Meaning; watch for |
 |---|---|
 | `spot_ahead_usd` | the unhedged delta at the top of the tick. Positive: spot ahead (net long); negative: hedge ahead (net short). Should stay within about `PERP_MIN_TRADE_USD` ($10). |
-| `spot_held_by` | why step 7 held a spot increase back, or `null`. `hedge_lag`: the spot leg is ahead of the short; once is normal, tick after tick the perp is not filling. `margin_refused`: the margin move was refused (see `margin_error`). |
+| `spot_held_by` | why stage 7 held a spot increase back, or `null`. `hedge_lag`: the spot leg is ahead of the short; once is normal, tick after tick the perp is not filling. `margin_refused`: the margin move was refused (see `margin_error`). |
 | `spot_direction`, `perp_direction` | what each leg did; `none`: no trade. |
 | `spot_clamped_by`, `perp_clamped_by` | why a step was smaller or skipped: `max_step`, `dust`, or (spot only) `usdc_available`; `null` with no trade: at target. |
 | `perp_error` | set: the exchange refused the order; the tick goes on. Repeated: a real problem. |
@@ -720,18 +721,18 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `perp_cloid` | the order's client order id: `0x` and 32 hex digits, as Hyper Core shows it. Set on every order the bot attempts, a failed one too: with `perp_uncertain` `true`, it finds the order on Hyper Core. |
 | `perp_tx_hash` | the transaction that sent the order (the vault's `execute`), `0x`-prefixed; `null` with no order, or when sending it raised (see `perp_error`). |
 | `perp_gas_used` | gas used by that transaction; `null` with no transaction. A batch must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
-| `refresh_error` | set: the market-55 refresh of step 10 failed; the next tick retries. Repeated: a real problem, such as the alpha bot signer lacking `UPDATE_MARKETS_BALANCES_ROLE` or the NAV-jump breaker tripping (then deposits and exits revert too). |
+| `refresh_error` | set: the market-55 refresh of stage 10 failed; the next tick retries. Repeated: a real problem, such as the alpha bot signer lacking `UPDATE_MARKETS_BALANCES_ROLE` or the NAV-jump breaker tripping (then deposits and exits revert too). |
 | `refresh_uncertain` | `true`: the outcome of the failed refresh is unknown; it may have applied. `null` without `refresh_error`. |
-| `refresh_tx_hash` | the transaction that sent the market-55 refresh of step 10, `0x`-prefixed; `null` when the tick sent none (the order's transaction refreshed it, or the order is in doubt), or when the refresh failed. |
+| `refresh_tx_hash` | the transaction that sent the market-55 refresh of stage 10, `0x`-prefixed; `null` when the tick sent none (the order's transaction refreshed it, or the order is in doubt), or when the refresh failed. |
 | `refresh_gas_used` | gas used by that transaction; `null` with no refresh. Must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
 | `margin_usd` | the Hyper Core account's value. Falling: losses, or margin running low. |
 | `core_usdc` | the vault's USDC on Core spot, exact to Core's wei decimals for USDC (`weiDecimals`, 8): deposited, not yet margin. |
 | `core_usdc_free` | the part of `core_usdc` a move to perp margin can take, exact as `core_usdc`: Core holds the rest (`hold`) for open spot orders. Below `core_usdc` only while the vault has such orders. |
-| `deployable_usd` | `D` of step 5: the capital the targets split. Jumps: a deposit or a withdrawal, or a change in the hold of a Core spot order (none with this bot); drifts: the BTC price, the hedge's PnL and funding. Negative only with the Core account below zero, which the tick funds or stops at (step 6). |
-| `margin_target_usd` | `M` of step 5. `margin_usd` stays below it by less than 2 floors of `min_trade_usd` (2 floors plus `SPOT_MIN_TRADE_USD` when idle USDC is short too; step 6). Further below, tick after tick: the margin step is not moving (see `margin_error`). |
+| `deployable_usd` | `D` of stage 5: the capital the targets split. Jumps: a deposit or a withdrawal, or a change in the hold of a Core spot order (none with this bot); drifts: the BTC price, the hedge's PnL and funding. Negative only with the Core account below zero, which the tick funds or stops at (stage 6). |
+| `margin_target_usd` | `M` of stage 5. `margin_usd` stays below it by less than 2 floors of `min_trade_usd` (2 floors plus `SPOT_MIN_TRADE_USD` when idle USDC is short too; stage 6). Further below, tick after tick: the margin step is not moving (see `margin_error`). |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |
 | `spot_gas_used` | gas used by that transaction; `null` with no swap. Must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
-| `margin_direction` | the margin step's move (step 6): `to_core`, `to_perp`, or `none` (no move needed, or each part under the floor). |
+| `margin_direction` | the margin step's move (stage 6): `to_core`, `to_perp`, or `none` (no move needed, or each part under the floor). |
 | `margin_step_usd` | the move, exact to 6 decimals; `null` for `none`. |
 | `margin_sent_usd` | what left the source, exact; `null` when nothing was sent. Below `margin_step_usd`: a `to_core` that found less USDC in the vault than the tick read (a redeem in between). |
 | `margin_error` | set: the move failed; the legs ran with spot increases held back (`spot_held_by`), and the next tick tries again. Repeated: a real problem. A `to_core` refused every tick also keeps Core spot USDC off the margin: the margin step tries the refill first and moves nothing to perp meanwhile; check the deposit path to Core. A `to_perp` above the market's margin transfer cap (`MaxUsdClassTransferUsd6`, `V`) is refused every tick, and spot increases stay held back meanwhile: the margin step does not split a move, and it needs one above `V` only when `D` exceeds 6 x `V`. |
@@ -1026,7 +1027,7 @@ and pitfall below has been tried on HyperEVM mainnet.
 - Each round sells part of the UBTC (`SpotLeg.step_towards` at a target
   of 0, capped in USD), then buys the short back to the UBTC left
   (`PerpLeg.step_towards`, target: the UBTC in BTC, `alpha_bot.ubtc_to_btc`).
-  These are the tick's two leg steps at a target of zero.
+  These are the tick's stages 8 and 9 at a target of zero.
 - Size a round below the BTC per-order cap (`ORDER_CAP_STEPS` ×
   `MAX_STEP_USD` at `provision`; `vault-admin verify` prints it as "BTC
   order cap"), with room for the order's price offset

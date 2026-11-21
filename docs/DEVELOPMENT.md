@@ -192,7 +192,7 @@ setting.
 ## The tick loop
 
 `alpha_bot.py`, `main.py`: how the two legs are driven, tick by tick. When
-changing the strategy. What a tick does, step by step, is in
+changing the strategy. What a tick does, stage by stage, is in
 [SETUP.md](SETUP.md#running).
 
 - `main.py` builds everything: the configuration, both signers, the Hyper
@@ -203,15 +203,15 @@ changing the strategy. What a tick does, step by step, is in
   bot itself, as its `CoreAccountProtocol`: the vault-wide state no leg
   owns. It extends `CoreAccountReads`, the first two reads below, with
   the refresh and the two transfers. Five methods:
-  - `pending_state()`, the tick's first step: while the vault has a Core
+  - `pending_state()`, the tick's first stage: while the vault has a Core
     action pending, its `execute` reverts for every caller, spot swaps
     included, so the tick stops there;
-  - `core_usdc()`, read in step 2: the vault's USDC on Core spot, deposited
+  - `core_usdc()`, read in stage 2: the vault's USDC on Core spot, deposited
     but not yet perp margin, logged as `core_usdc` (the total, which the
     NAV counts) and `core_usdc_free` (what a move to perp can take, and
     what `D` counts). A failed read raises, like every Core read before
     the legs: nothing has been sent yet;
-  - `refresh_core_market()`, the tick's last step, sent only when the
+  - `refresh_core_market()`, the tick's last stage, sent only when the
     perp leg mined no order (an order's `execute` refreshes market 55
     itself) and none is uncertain: an uncertain order may be unmined,
     and the SDK reads the nonce at `"latest"`, so the refresh would
@@ -223,12 +223,12 @@ changing the strategy. What a tick does, step by step, is in
     refuse again after every restart;
   - `transfer_to_core(usdc)` and `transfer_to_perp(usd)`: the margin
     step's moves, EVM USDC to Core spot and Core spot to perp margin
-    (`CoreVenueVault` below), called by the tick's step 6 through
+    (`CoreVenueVault` below), called by the tick's stage 6 through
     `AlphaBot._move_margin`.
 - `AlphaBot.tick` returns a `FullTick`, a `MarginMoveTick` when its
   margin step sent a move or cannot tell whether it did, or a
   `SkippedTick` when it stopped at a pending action. A `FullTick` holds
-  what steps 2-5 read and computed in `FullTick.reads` (a `TickReads`),
+  what stages 2-5 read and computed in `FullTick.reads` (a `TickReads`),
   the margin step's outcome (`margin`, a `MarginStepReport`: no move, or
   a refused one), and what each leg did; a `MarginMoveTick` holds the
   reads and the move. The tick event's `spot_ubtc` and `perp_short_btc`
@@ -246,7 +246,7 @@ changing the strategy. What a tick does, step by step, is in
   that is both the perp leg's and the Core account. `read_status` makes
   the tick's reads in the tick's order, the pending state first, but
   neither stops at a pending action nor at an unfunded account it cannot
-  fund (step 6): it shows them.
+  fund (stage 6): it shows them.
   It takes the venue as `CoreAccountReads`, so pyright refuses a send
   through `core` there. Both turn the reads into a `TickReads` through
   `tick_reads` (targets and delta included), and `status --json` takes
@@ -295,7 +295,7 @@ changing the strategy. What a tick does, step by step, is in
   floor stays: up to two floors, whatever idle holds; up to two floors plus
   the spot leg's floor when idle is short too. It clears on a deposit or a
   price move. Amounts are floored to 6 decimals, the resolution of both
-  transfers. The tick runs it as step 6, before the spot leg, with
+  transfers. The tick runs it as stage 6, before the spot leg, with
   `AppConfig.min_trade_usd` as the floor, and sends the move through
   `AlphaBot._move_margin`. A sent or uncertain move ends the tick (a
   `MarginMoveTick`): it makes a Core action pending, so the legs would
@@ -370,7 +370,7 @@ When changing how the bot hedges.
   would send an order for a gap of either sign: the gap floored to the lot
   grid, valued at the mark, is at least `min_trade_usd`. It reads the mark
   and `sz_decimals`, and raises `CoreVenueError` on a non-positive mark.
-  Step 7 of the tick asks it before holding the spot leg back.
+  Stage 7 of the tick asks it before holding the spot leg back.
 - Position: the short held on the hedge account (`PerpLeg.read_short_btc`,
   a positive size, 0 when flat). A long position raises: this leg only ever
   holds a short. So does one on isolated margin (`VenuePerpPosition.is_cross`
@@ -638,7 +638,7 @@ of it.
 - Every `hyperliquid-python-sdk` call (the info API, `vault-admin`'s
   `Exchange`) times out after `hl_info.HTTP_TIMEOUT_S` (10 s).
 - `alpha_bot.core_venue_from_config` builds it; the perp leg and the tick's
-  first step use it.
+  first stage use it.
 - Hyperliquid's docs:
   - [HyperEVM](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm)
     and

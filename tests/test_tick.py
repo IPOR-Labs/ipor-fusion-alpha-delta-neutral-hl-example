@@ -552,7 +552,7 @@ def test_a_move_tick_refuses_a_move_that_cannot_be_pending(
 
 # --- the margin step in the tick ----------------------------------------------
 
-# What `StubSpotLeg` records for steps 2-5's reads: a tick its margin step
+# What `StubSpotLeg` records for stages 2-5's reads: a tick its margin step
 # ended calls nothing else.
 SPOT_READS = ["read_idle_usdc", "read_position_ubtc", "usdc_per_ubtc"]
 

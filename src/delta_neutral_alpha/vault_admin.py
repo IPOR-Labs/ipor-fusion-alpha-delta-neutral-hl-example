@@ -1201,12 +1201,12 @@ def read_status(
     withdrawal: WithdrawReads | None,
     depositor: ChecksumAddress,
 ) -> Status:
-    """The reads of `AlphaBot.tick`'s steps 1-4, in its order, then the
+    """The reads of `AlphaBot.tick`'s stages 1-4, in its order, then the
     vault's totals, the funding paid to the hedge from `since_ms` on, then
     `depositor`'s withdrawal unless `withdrawal` is `None`; nothing is sent.
 
-    The tick stops at a pending Core action (step 1) and at an unfunded Core
-    account it cannot fund (step 6); this shows both. While the vault's
+    The tick stops at a pending Core action (stage 1) and at an unfunded Core
+    account it cannot fund (stage 6); this shows both. While the vault's
     first transfer to Core is pending, both hold at once.
 
     The reads are not pinned to one block: a tick trading between the spot

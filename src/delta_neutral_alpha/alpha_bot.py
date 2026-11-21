@@ -148,7 +148,7 @@ class CoreAccountProtocol(CoreAccountReads, Protocol):
 
 @dataclass(frozen=True)
 class SkippedTick:
-    """A tick that stopped at its first step: a Core action was pending."""
+    """A tick that stopped at its first stage: a Core action was pending."""
 
     pending: CorePendingState
 
@@ -318,8 +318,8 @@ class CapitalTargets:
 
 @dataclass(frozen=True)
 class TickReads:
-    """What steps 2-5 of a tick read and computed, before anything is sent.
-    Both kinds of tick that get past step 1 hold it: a `FullTick` and a
+    """What stages 2-5 of a tick read and computed, before anything is sent.
+    Both kinds of tick that get past stage 1 hold it: a `FullTick` and a
     `MarginMoveTick`; a `SkippedTick` stops before them."""
 
     idle_usdc: Amount
@@ -343,15 +343,15 @@ class TickReads:
         return Fraction(self.spot_ahead_btc) * self.usdc_per_ubtc
 
 
-# Why step 7 held a spot increase back this tick: `hedge_lag`, the spot leg
+# Why stage 7 held a spot increase back this tick: `hedge_lag`, the spot leg
 # is ahead of the hedge by a gap the perp leg would trade; `margin_refused`,
-# step 6's margin move was refused. None when it did not.
+# stage 6's margin move was refused. None when it did not.
 SpotHeldBy = Literal["hedge_lag", "margin_refused"] | None
 
 
 @dataclass(frozen=True)
 class FullTick:
-    """A tick that ran every step: what it saw (`reads`) and what each leg
+    """A tick that ran every stage: what it saw (`reads`) and what each leg
     did with it.
 
     Built so `tick_fields` is a pure function of it: the tick's event is what
@@ -462,7 +462,7 @@ def tick_reads(
     usdc_decimals: int,
     ubtc_decimals: int,
 ) -> TickReads:
-    """Steps 2-4's reads with what step 5 computes from them: the targets by
+    """Stages 2-4's reads with what stage 5 computes from them: the targets by
     the margin rule and the unhedged delta. The one place the alpha bot and
     `vault-admin status` turn reads into `TickReads`."""
     targets = capital_targets(
@@ -698,7 +698,7 @@ def tick_fields(
     the margin step (the legs, the refresh). A `FullTick` ran to the end
     and fills all three; a `MarginMoveTick` stopped at its margin step and
     logs the third group's keys as None, so every tick event that ran past
-    step 1 has the same keys."""
+    stage 1 has the same keys."""
     after_margin = (
         None
         if isinstance(report, MarginMoveTick)
@@ -760,7 +760,7 @@ def read_fields(
         # there. Positive is spot ahead (net long), negative hedge ahead (net
         # short); "-0.00" is negative by at most half a cent, sign kept.
         "spot_ahead_usd": usd_to_str(reads.spot_ahead_usd),
-        # Both legs at the top of the tick (steps 3-4), before either moved.
+        # Both legs at the top of the tick (stages 3-4), before either moved.
         "spot_ubtc": units_to_str(int(reads.held_ubtc), spot_decimals),
         "perp_short_btc": format_btc(reads.short_btc),
     }
@@ -835,7 +835,7 @@ def check_signer_gas(ctx: Web3Context, logger: FilteringBoundLogger) -> None:
     Once, at startup, not per tick: the failure this catches is a wallet that
     was never topped up -- which would otherwise arrive as a transaction error
     mid-batch and read as a broken rebalance. The drain after startup is
-    steady (a market-55 refresh every tick without an order, see `tick` step
+    steady (a market-55 refresh every tick without an order, see `tick` stage
     10), so a pass here says nothing about how long the HYPE lasts. The Core
     side gets the equivalent check every tick instead, because margin can be
     drained by the market and not only by us.
@@ -929,7 +929,7 @@ class AlphaBot:
         Checks the hedge is one the perp leg trades (a short on cross margin,
         or flat), then logs the short, the leverage the venue holds it at
         (None while flat) and the margin: 0 or below while the account is
-        unfunded, which the ticks fund (step 6)."""
+        unfunded, which the ticks fund (stage 6)."""
         short_btc = self._perp.read_short_btc()
         margin_usd = self._perp.account_value()
         self.logger.info(
@@ -944,31 +944,31 @@ class AlphaBot:
         )
 
     def tick(self) -> FullTick | MarginMoveTick | SkippedTick:
-        """One convergent pass over the margin and both legs.
+        """One convergent pass over the margin and both legs, in ten stages:
 
         1. stop here if the vault has a Core action pending;
         2. read the Core account: its margin and its spot USDC;
         3. read the hedge;
         4. read the vault -- idle USDC, spot position, price;
         5. compute the targets by the margin rule (`capital_targets`) and the
-           unhedged delta; steps 2-5 make the tick's `TickReads`;
+           unhedged delta; stages 2-5 make the tick's `TickReads`;
         6. move USDC towards the margin target (`margin_step`), at most one
            move; stop here if a move was sent or its outcome is unknown
            (`MarginMoveTick`); raise if no move is under way and the margin
            account is still unfunded;
-        7. hold a spot increase back if step 6's move was refused or the
+        7. hold a spot increase back if stage 6's move was refused or the
            hedge is too far behind;
         8. step the spot leg toward it;
         9. re-read the spot position and step the perp leg at it;
-        10. refresh market 55, unless step 9 sent an order or cannot tell
+        10. refresh market 55, unless stage 9 sent an order or cannot tell
             whether it did (an uncertain send).
 
-        Steps 6, 8 and 9 each get a *target*, and decide whether it warrants
+        Stages 6, 8 and 9 each get a *target*, and decide whether it warrants
         a move or a trade and act, in one call -- there is no separate
         "should we?" anywhere, which is what keeps the loop convergent.
-        Nothing is remembered between ticks: step 9 reads the position back
-        rather than assuming step 8's estimate is what landed."""
-        # Step 1. Stop here if the vault has a Core action pending: until it
+        Nothing is remembered between ticks: stage 9 reads the position back
+        rather than assuming stage 8's estimate is what landed."""
+        # Stage 1. Stop here if the vault has a Core action pending: until it
         # settles, the vault's `execute` reverts for every caller. The order
         # rate limit (one order per Core L1 block) is not checked: a tick
         # sends at most one order, and the next tick's lands in a later L1
@@ -978,25 +978,25 @@ class AlphaBot:
         if pending.is_action_pending:
             return SkippedTick(pending=pending)
 
-        # Step 2. Read the Core account: its margin, signed, and its USDC on
+        # Stage 2. Read the Core account: its margin, signed, and its USDC on
         # Core spot, deposited to Core but not yet margin. A margin of 0 or
-        # below is an unfunded account, which step 6 funds or stops at.
-        # Either read failing raises, as step 1's does: nothing has been sent
+        # below is an unfunded account, which stage 6 funds or stops at.
+        # Either read failing raises, as stage 1's does: nothing has been sent
         # yet, and a failed read here is almost always the RPC or Core
-        # failing, which step 3's reads go through too.
+        # failing, which stage 3's reads go through too.
         margin_usd = self._perp.account_value()
         core_usdc = self._core.core_usdc()
 
-        # Step 3. Read the hedge.
+        # Stage 3. Read the hedge.
         short_btc = self._perp.read_short_btc()
 
-        # Step 4. Read the vault -- idle USDC, spot position, price.
+        # Stage 4. Read the vault -- idle USDC, spot position, price.
         idle_usdc = self._spot.read_idle_usdc()
         held_ubtc = self._spot.read_position_ubtc()
         usdc_per_ubtc = self._spot.usdc_per_ubtc()
 
-        # Step 5. Compute the targets by the margin rule, from step 2's and
-        # step 4's reads, and the unhedged delta, from step 3's and step 4's.
+        # Stage 5. Compute the targets by the margin rule, from the reads of
+        # stages 2 and 4, and the unhedged delta, from those of stages 3 and 4.
         reads = tick_reads(
             idle_usdc=idle_usdc,
             held_ubtc=held_ubtc,
@@ -1009,15 +1009,15 @@ class AlphaBot:
         )
         target = reads.targets.spot_target_ubtc
 
-        # Step 6. Move USDC towards the margin target, before the spot leg:
+        # Stage 6. Move USDC towards the margin target, before the spot leg:
         # an order that grows the short needs the margin first. One move per
         # tick. A sent move makes a Core action pending, and until it
         # settles the vault's `execute` reverts for every caller, so the
         # tick ends here; so does a move whose outcome is unknown, which may
-        # still land. The next ticks skip at step 1 until it settles, the
+        # still land. The next ticks skip at stage 1 until it settles, the
         # hedge included. On a funded account a refused move is reported,
         # and the tick goes on: a move refused every tick must not freeze the
-        # legs. Step 7 holds spot increases back meanwhile.
+        # legs. Stage 7 holds spot increases back meanwhile.
         idle_usd = Fraction(int(idle_usdc), 10**self._config.spot.usdc_decimals)
         margin = self._move_margin(
             margin_step(
@@ -1056,7 +1056,7 @@ class AlphaBot:
                 )
             )
 
-        # Step 7. Hold a spot increase back if step 6's move was refused or
+        # Stage 7. Hold a spot increase back if stage 6's move was refused or
         # the hedge is too far behind.
         #
         # The delta is signed, and the sign matters: positive means the spot
@@ -1071,7 +1071,7 @@ class AlphaBot:
         # never widen the gap this guard is about. It can carry the delta
         # past zero into net short -- a withdrawal shrinks the target while
         # the hedge is still whole -- which the perp leg closes on the same
-        # tick at step 9. The second: a refused margin move holds the spot
+        # tick at stage 9. The second: a refused margin move holds the spot
         # leg back. The move had a shortfall of at least the floor to close,
         # and while it stays, a spot increase would grow the short against a
         # margin that cannot grow. The third: a hedge that trails by a gap
@@ -1100,10 +1100,10 @@ class AlphaBot:
             spot_held_by = None
         spot_target = target if spot_held_by is None else held_ubtc
 
-        # Step 8. Step the spot leg toward it.
+        # Stage 8. Step the spot leg toward it.
         spot = self._spot.step_towards(spot_target, self._config.max_step_usd)
 
-        # Step 9. Re-read the spot position and step the perp leg at it.
+        # Stage 9. Re-read the spot position and step the perp leg at it.
         # Hedge the spot the vault actually holds, not the one asked for.
         # The swap either lands whole or reverts, so this is not about partial
         # execution: the step size is a price *estimate*, and fees and impact
@@ -1117,13 +1117,14 @@ class AlphaBot:
             self._config.max_step_usd,
         )
 
-        # Step 10. Refresh market 55 unless step 9's order already did, so its
-        # stored value keeps up with the hedge's uPnL (the NAV-jump breaker
-        # compares against it). A swap's `execute` does not refresh it. Runs
-        # with no order and after a refused one; not after an uncertain one,
-        # which may still be unmined: the SDK takes the nonce at "latest", so
-        # the refresh would replace the order or be rejected. The next tick
-        # refreshes then. A failed refresh is reported (`RefreshReport`).
+        # Stage 10. Refresh market 55 unless stage 9's order already did, so
+        # its stored value keeps up with the hedge's uPnL (the NAV-jump
+        # breaker compares against it). A swap's `execute` does not refresh
+        # it. Runs with no order and after a refused one; not after an
+        # uncertain one, which may still be unmined: the SDK takes the nonce
+        # at "latest", so the refresh would replace the order or be rejected.
+        # The next tick refreshes then. A failed refresh is reported
+        # (`RefreshReport`).
         refresh = self._refresh() if perp.sent is None and not perp.uncertain else None
 
         return FullTick(

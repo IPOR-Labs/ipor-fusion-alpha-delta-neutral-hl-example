@@ -1491,7 +1491,7 @@ def test_a_tick_with_no_perp_order_refreshes_market_55(
     spot_leg: SpotLeg,
     trading_stubs: AnvilForkContainer,
 ):
-    """The tick's last step, the market-55 refresh, which a sent order makes
+    """The tick's last stage, the market-55 refresh, which a sent order makes
     unnecessary: here the short already matches what the spot step buys."""
     # One spot step's worth of BTC at the UBTC feed price, floored to the lot
     # (the mark is that price to Core's one decimal). The swap buys a little
@@ -1588,7 +1588,7 @@ def _assert_move_logged(alpha_ctx: Web3Context, report: MarginMoveTick) -> SentT
 def _assert_next_tick_skips(
     alpha_ctx: Web3Context, bot: AlphaBot, venue: CoreVenueVault, *, times_out: bool
 ) -> None:
-    """The move is still pending, so the next tick stops at step 1. A
+    """The move is still pending, so the next tick stops at stage 1. A
     transfer settles only once the Core L1 block has moved past the one it
     was enqueued in, and the stubbed block has not. A move that waits for
     its effect (`times_out`: a move to Core, waiting for the Core credit)

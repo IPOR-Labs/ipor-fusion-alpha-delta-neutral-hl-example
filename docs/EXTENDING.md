@@ -339,7 +339,7 @@ Importance: should be done. Rough size: 80-150 lines.
   of market 55, and the funding since the last refresh.
 - A tick that sends a perp order needs no refresh: the order's `execute`
   refreshes the market.
-- Pointers: `AlphaBot.tick`'s step 10 (the refresh),
+- Pointers: `AlphaBot.tick`'s stage 10 (the refresh),
   `CoreVenueVault.refresh_core_market`; the mark comes from the perp
   leg's reads.
 
@@ -503,7 +503,7 @@ important (the scale at the top) and a rough size. Most have an entry in
 
 ### One batch for the tick's reads
 
-- What: fold the tick's reads (steps 1-4: about 8 round trips) into one
+- What: fold the tick's reads (stages 1-4: about 8 round trips) into one
   Multicall3 `aggregate3` call, as `CoreVenueVault._read_batch` does per
   method. One round trip, and one block for all reads, so no fill or
   transfer lands between them.
