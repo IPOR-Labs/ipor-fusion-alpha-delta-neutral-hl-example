@@ -43,7 +43,14 @@ from tests.forked_context import ForkedWeb3Context
 FORK_URL_ENV = "FORK_PROVIDER_URL"
 FORK_CACHE_DIR_ENV = "FORK_CACHE_DIR"
 
-DEPOSIT_USDC = Amount(100_000 * 10**hyperevm.USDC_DECIMALS)
+# Small enough that swapping all of it stays well under the swapper's slippage
+# cap (hyperevm.SLIPPAGE_WAD) on the route's thinnest pool.
+DEPOSIT_USDC = Amount(20_000 * 10**hyperevm.USDC_DECIMALS)
+# The sandbox's `HyperCoreGuards.expected_tvl_usd6` (V): above the deposit, so
+# that the stubbed Core positions fit under the perp position cap. The transfer
+# cap and NAV-jump floor it also sets are looser than the deposit alone would
+# make them.
+SANDBOX_EXPECTED_TVL_USD6 = 100_000 * 10**hyperevm.USDC_DECIMALS
 
 INCREASE_PATH = encode_path(
     [hyperevm.USDC, hyperevm.WHYPE, hyperevm.UBTC],
@@ -65,10 +72,11 @@ SANDBOX_PRICE_SOURCES = PriceSources(
     usdc=price_feed.USDC_FEED, ubtc=price_feed.UBTC_FEED
 )
 # The bot's default step, so that `verify` passes with an empty environment,
-# as vault-admin's fork tests run it. V is the deposit (USDC at $1).
+# as vault-admin's fork tests run it.
 SANDBOX_MAX_STEP_USD = DEFAULT_MAX_STEP_USD
 SANDBOX_GUARDS = HyperCoreGuards(
-    expected_tvl_usd6=DEPOSIT_USDC, max_order_usd6=order_cap_usd6(SANDBOX_MAX_STEP_USD)
+    expected_tvl_usd6=SANDBOX_EXPECTED_TVL_USD6,
+    max_order_usd6=order_cap_usd6(SANDBOX_MAX_STEP_USD),
 )
 
 # HyperEVM block gas limits; a big block goes only to a sender with the

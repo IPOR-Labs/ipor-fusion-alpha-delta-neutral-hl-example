@@ -1444,7 +1444,9 @@ def test_the_spot_market_caches_the_ubtc_alone(
     # Right after the swap refreshed it; the fuse rounds down, at most a unit.
     assert 0 <= spot_units - totals.spot_market < 1
     idle = int(spot_leg.read_idle_usdc())
-    assert idle > 90 * totals.spot_market
+    # Idle is ~19x the $1k swap; a cache that also counted the USDC would
+    # exceed idle, so any factor well above 1 tells the two apart.
+    assert idle > 10 * totals.spot_market
     # Idle and the spot market, less the management fee accrued since the
     # last realization.
     assert (

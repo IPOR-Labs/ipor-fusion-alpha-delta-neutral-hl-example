@@ -87,7 +87,7 @@ def test_step_increase_from_zero(
 
     total_after = funded_sandbox.vault.total_assets().call(alpha_ctx)
     # Bound relative to the swap (not totalAssets), same reasoning as
-    # test_swap.py: ~0.2% of the 100k deposit, ~5x the observed drift.
+    # test_swap.py: 2% of the swap, ~5x the observed drift.
     tolerance = report.amount_in * 2 // 100
     assert abs(total_after - total_before) <= tolerance, (
         f"totalAssets moved from {total_before} to {total_after}, "
@@ -265,8 +265,8 @@ def test_usdc_available_clamps(
     # the recomputed step_ubtc below is exact, not just approximately right).
     feed_usdc_per_ubtc = Fraction(funded_sandbox.ubtc_feed_answer, price_feed.USD_ONE)
 
-    # Target requires far more USDC than the vault holds (deposit is 100k
-    # USDC): converted through the same feed price, so the USDC this target
+    # Target requires far more USDC than the vault holds (`DEPOSIT_USDC`):
+    # converted through the same feed price, so the USDC this target
     # needs is ~target_usd regardless of the actual UBTC price.
     target_usd = 150_000
     target = Amount(
