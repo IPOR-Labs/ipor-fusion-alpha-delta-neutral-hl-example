@@ -44,7 +44,7 @@ read [SETUP.md](SETUP.md).
 
 ## Returning excess margin
 
-The margin step moves USDC one way only: HyperEVM to Core spot to perp
+The margin stage moves USDC one way only: HyperEVM to Core spot to perp
 ([README: Margin only goes up](../README.md#limits-of-the-current-code)).
 Required before production: withdrawals beyond idle USDC need it. Rough
 size: 550-850 lines.
@@ -118,7 +118,7 @@ size: 550-850 lines.
   largest fee measured). Core charges its fee on top of the amount, and
   drops a send of the whole balance without a trace. A dropped send blocks
   the vault until `TransferTimeoutSeconds`.
-- The step makes one move per tick, in this order:
+- The margin stage makes one move per tick, in this order:
   1. the top-up, below the band: `margin_step` as it is;
   2. the return, above the band: `from_perp`, at most `withdrawable`
      ([`withdrawable`](HYPERCORE.md#withdrawable): it never binds at
@@ -132,8 +132,8 @@ size: 550-850 lines.
     `from_perp` only above it, and the drain only empties Core spot;
   - a return takes two moves: `from_perp`, then one `from_core` of all
     Core spot holds;
-  - with `tau x M` at most the floor and Core spot empty, the step reduces
-    to `margin_step` as it is.
+  - with `tau x M` at most the floor and Core spot empty, the margin stage
+    reduces to `margin_step` as it is.
 - In the tick:
   - read `withdrawable` (`HyperCoreReader.withdrawable`, precompile
     `0x803`) through `tick_reads`, so `vault-admin status` reads it too;
@@ -246,7 +246,7 @@ the vault stuck until a manual deposit. Rough size: 390-640 lines.
   from the same perp-leg read.
 - Startup: refuse a Core account whose mode pools Spot and Perps
   ([Account modes](HYPERCORE.md#account-modes)). In those modes `D`,
-  the margin step's free Core spot USDC and the liquidation price are all
+  the margin stage's free Core spot USDC and the liquidation price are all
   wrong.
   - The read: the info API's `userAbstraction`, through the `hyperliquid`
     SDK's `Info.query_user_abstraction_state`. It goes into `hl_info.py`.

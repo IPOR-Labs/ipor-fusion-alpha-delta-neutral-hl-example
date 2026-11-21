@@ -1,7 +1,7 @@
 """The strategy tick, offline.
 
 Two things are pinned here that nothing else can pin. First the *order* of the
-tick: the margin step and the funded check before the legs, and the hedge
+tick: the margin stage and the funded check before the legs, and the hedge
 sized from the spot position re-read after the swap rather than from the one
 asked for.
 Second the tick's log event, which is the operator's whole view of the
@@ -296,7 +296,7 @@ MARGIN_FLOOR_USD = Decimal(10)
 def step_of(
     margin: str, core_free: str, idle: str, target: Fraction = Fraction(100)
 ) -> MarginStep:
-    """The margin step at `margin`, free Core spot USDC `core_free` and idle
+    """The margin move at `margin`, free Core spot USDC `core_free` and idle
     USDC `idle` (USD strings), towards `target` ($100 unless given)."""
     return margin_step(
         target,
@@ -454,7 +454,7 @@ def test_a_margin_step_is_positive_exactly_when_it_moves(
         MarginStep(direction, Decimal(usd))
 
 
-# --- the margin step's reports ------------------------------------------------
+# --- the margin stage's reports -----------------------------------------------
 
 NO_MOVE = MarginStepReport(
     step=MarginStep("none", Decimal(0)), sent=None, error=None, uncertain=False
@@ -550,9 +550,9 @@ def test_a_move_tick_refuses_a_move_that_cannot_be_pending(
         MarginMoveTick(reads=tick_report(perp_report()).reads, margin=margin)
 
 
-# --- the margin step in the tick ----------------------------------------------
+# --- the margin stage in the tick ---------------------------------------------
 
-# What `StubSpotLeg` records for stages 2-5's reads: a tick its margin step
+# What `StubSpotLeg` records for stages 2-5's reads: a tick its margin stage
 # ended calls nothing else.
 SPOT_READS = ["read_idle_usdc", "read_position_ubtc", "usdc_per_ubtc"]
 
@@ -567,7 +567,7 @@ def margin_setup(
     transfer_raises: Exception | None = None,
     to_core_sends: Amount | None = None,
 ) -> tuple[AlphaBot, StubSpotLeg, StubVenue, StubCoreAccount]:
-    """A tick whose margin step sees `margin`, free Core spot USDC
+    """A tick whose margin stage sees `margin`, free Core spot USDC
     `core_free` and idle USDC `idle` (USD strings), with UBTC making
     `D` = 6 x `target`, so that `M` = `target`. Whole dollars of UBTC are
     exact units at `PRICE`. `hedged`: a short as large as the UBTC, so the
@@ -688,7 +688,7 @@ def fresh_vault(
 
 def test_a_freshly_funded_vault_trades() -> None:
     """The `fresh-done` row of `MARGIN_SCENARIOS`: after the two moves (and
-    Core's $1 activation fee) the margin step has nothing to do, and the legs
+    Core's $1 activation fee) the margin stage has nothing to do, and the legs
     run on the funded account, the spot leg buying."""
     strategy, spot, _, _ = fresh_vault("99", "0", "500")
     report = ran(strategy)
@@ -1338,7 +1338,7 @@ def test_the_next_tick_retries_a_failed_refresh() -> None:
 
 def margin_at_target(idle_usd: int, held_ubtc: int) -> Decimal:
     """A margin at the margin rule's target `M` (`alpha_bot`'s module
-    docstring), so that the margin step moves nothing in these tests about
+    docstring), so that the margin stage moves nothing in these tests about
     the legs.
 
     For `idle_usd` and `held_ubtc` with no Core spot USDC, it is
@@ -1505,7 +1505,7 @@ def fields(report: FullTick | MarginMoveTick) -> dict[str, object]:
 
 
 def move_tick(margin: MarginStepReport) -> MarginMoveTick:
-    """A tick ended by its margin step, with `tick_report`'s reads."""
+    """A tick ended by its margin stage, with `tick_report`'s reads."""
     return MarginMoveTick(reads=tick_report(perp_report()).reads, margin=margin)
 
 
@@ -1646,7 +1646,7 @@ def test_without_an_error_uncertain_is_not_a_claim() -> None:
     assert logged["perp_uncertain"] is None
 
 
-# --- the margin step in the event --------------------------------------------
+# --- the margin stage in the event -------------------------------------------
 
 MARGIN_KEYS = (
     "margin_direction",
@@ -1712,8 +1712,8 @@ def test_the_event_carries_the_margin_step(
 
 
 def test_a_move_tick_logs_the_reads_and_no_steps() -> None:
-    """Nothing stepped in a tick ended by its margin step, so the step
-    fields are None; what it read is what a full tick reads."""
+    """Nothing ran after the margin stage in a tick it ended, so the leg and
+    refresh fields are None; what it read is what a full tick reads."""
     full = tick_report(perp_report())
     ran_on = fields(full)
     ended = fields(move_tick(SENT_TO_CORE))

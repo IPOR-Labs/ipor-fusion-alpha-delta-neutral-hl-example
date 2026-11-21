@@ -168,7 +168,7 @@ setting.
 - Chain facts (tokens, decimals, router, fee tiers) come from `hyperevm.py`,
   never from the environment.
 - Fixed in code, not settings: `PERP_COIN` ("BTC"), `SPOT_MIN_TRADE_USD`
-  ($5), `PERP_MIN_TRADE_USD` ($10). The margin step's moves use the
+  ($5), `PERP_MIN_TRADE_USD` ($10). The margin moves use the
   larger of the two floors as well, so a larger floor also leaves a larger
   margin shortfall unmoved: at most 2 x that floor + the spot floor ($25
   with these values; the comment above the floors in `config.py`). It
@@ -222,14 +222,14 @@ changing the strategy. What a tick does, stage by stage, is in
     tick's event, and a refresh the NAV-jump breaker refuses would
     refuse again after every restart;
   - `transfer_to_core(usdc)` and `transfer_to_perp(usd)`: the margin
-    step's moves, EVM USDC to Core spot and Core spot to perp margin
+    moves, EVM USDC to Core spot and Core spot to perp margin
     (`CoreVenueVault` below), called by the tick's stage 6 through
     `AlphaBot._move_margin`.
 - `AlphaBot.tick` returns a `FullTick`, a `MarginMoveTick` when its
-  margin step sent a move or cannot tell whether it did, or a
+  margin stage sent a move or cannot tell whether it did, or a
   `SkippedTick` when it stopped at a pending action. A `FullTick` holds
   what stages 2-5 read and computed in `FullTick.reads` (a `TickReads`),
-  the margin step's outcome (`margin`, a `MarginStepReport`: no move, or
+  the margin stage's outcome (`margin`, a `MarginStepReport`: no move, or
   a refused one), and what each leg did; a `MarginMoveTick` holds the
   reads and the move. The tick event's `spot_ubtc` and `perp_short_btc`
   are `reads.held_ubtc` and `reads.short_btc`, from the top of the tick;
@@ -281,7 +281,7 @@ changing the strategy. What a tick does, stage by stage, is in
   closes, and differs from the NAV (market 55 counts the total) by the
   hold. The bot places no Core spot orders, so the hold is 0.
   `tick_reads` calls it, for the tick and for `vault-admin status` alike.
-- Margin step: `margin_step`, a pure function returning one `MarginStep`
+- Margin stage: `margin_step`, a pure function returning one `MarginStep`
   towards `M`: `to_core` (vault USDC to Core spot), `to_perp` (Core spot
   to the perp margin) or `none`. With `margin_shortfall = M - margin`, it
   refills Core spot first (`min(margin_shortfall - core_free, idle)`),
@@ -290,7 +290,7 @@ changing the strategy. What a tick does, stage by stage, is in
   Refilling first takes one move fewer when Core spot holds part of the
   shortfall. A move under the floor (`min_trade_usd`, as
   for the legs) is never sent. Excess margin (a negative shortfall) moves
-  nothing: the step never moves USDC back. Each move is checked against
+  nothing: `margin_step` never moves USDC back. Each move is checked against
   the floor alone, so a shortfall whose refill and move are each under the
   floor stays: up to two floors, whatever idle holds; up to two floors plus
   the spot leg's floor when idle is short too. It clears on a deposit or a
@@ -422,7 +422,7 @@ When changing how the bot hedges.
   coin and account since `since_ms` (epoch milliseconds, inclusive), as
   `FundingEntry` values. The tick does not read it.
 - `AlphaBot.tick` calls `account_value` and `read_short_btc` every tick;
-  after its margin step, it raises `CoreVenueError` on an unfunded account
+  after its margin stage, it raises `CoreVenueError` on an unfunded account
   when no move is under way (`unfunded_message`): an order there fails on
   Core a block later, unseen from HyperEVM. It logs `tick stopped:
   unfunded Core account` first, with the `tick` event's keys

@@ -23,7 +23,7 @@ value between the terms of `D` and leaves it alone, so the targets are a
 fixed point: a deposit raises them and gets deployed over the following
 ticks without anything having to track that it arrived.
 
-The margin step comes before the spot leg, since an order that grows the
+The margin stage comes before the spot leg, since an order that grows the
 short needs the margin first. It moves USDC one hop towards `M` (HyperEVM
 to Core spot, or Core spot to the perp margin), at most one move per tick.
 A sent move makes a Core action pending, so it ends the tick; the next
@@ -132,7 +132,7 @@ class CoreAccountProtocol(CoreAccountReads, Protocol):
     """What the tick needs from the vault's Core account beyond the perp leg:
     the reads of `CoreAccountReads`; the refresh of market 55
     (`refresh_core_market`), sent after both legs, as market 55 is a market
-    of the vault, not of a leg; and the margin step's moves
+    of the vault, not of a leg; and the margin moves
     (`transfer_to_core`, `transfer_to_perp`), as the USDC they move is the
     vault's.
 
@@ -174,7 +174,7 @@ class SentMove:
     """A margin move whose transaction was mined, as `SentOrder` is an
     order's."""
 
-    # What left the source, exact. Below the step's amount only for a
+    # What left the source, exact. Below the move's amount only for a
     # `to_core` whose vault held less USDC at the send than at the read.
     usd: Decimal
     tx: SentTx
@@ -186,7 +186,7 @@ class SentMove:
 
 @dataclass(frozen=True)
 class MarginStepReport:
-    """The outcome of the tick's margin step: what `margin_step` gave and
+    """The outcome of the tick's margin stage: what `margin_step` gave and
     what became of it.
 
     It records what happened; what the tick does next (stop, or go on to
@@ -231,7 +231,7 @@ class MarginStepReport:
 def smallest_fundable_usd(
     floor: Decimal, margin_leverage: int, core_free_usd: Decimal
 ) -> Decimal:
-    """The deployable capital `D` from which the margin step funds an unfunded
+    """The deployable capital `D` from which the margin stage funds an unfunded
     Core account holding `core_free_usd` on Core spot; `floor` is the move
     floor (`AppConfig.min_trade_usd`), L the leverage.
 
@@ -266,7 +266,7 @@ def unfunded_message(
     reads: TickReads, margin: MarginStepReport, floor: Decimal, ubtc_decimals: int
 ) -> str:
     """Why the tick stops on an unfunded margin account (`reads.margin_usd`,
-    0 or below), with what its margin step did instead of funding it;
+    0 or below), with what its margin stage did instead of funding it;
     `floor` as in `unfunded_hint`.
 
     The advice depends on why. A refused move: its reason, as capital is not
@@ -280,13 +280,13 @@ def unfunded_message(
     )
     if margin.error is not None:
         return (
-            f"{head}, and the margin step's {margin.step.direction} move of "
+            f"{head}, and the margin stage's {margin.step.direction} move of "
             f"${usd_to_str(margin.step.usd)} was refused: {margin.error}. The "
             f"next tick tries it again; act on the refusal. "
             f"{_CHECK_VAULT_ADDRESS_HINT}"
         )
     no_move = (
-        "the margin step moves nothing: the vault's USDC, on HyperEVM or on "
+        "the margin stage moves nothing: the vault's USDC, on HyperEVM or on "
         "Core spot, is under the floor of one move"
     )
     if int(reads.held_ubtc) == 0:
@@ -307,7 +307,7 @@ class CapitalTargets:
     """The margin rule's split of the vault's capital (`capital_targets`).
 
     `margin_target_usd` is what the perp account's value should be; the
-    tick's margin step moves USDC towards it."""
+    tick's margin stage moves USDC towards it."""
 
     deployable_usd: Fraction  # D
     spot_target_usd: Fraction  # S
@@ -379,7 +379,7 @@ class FullTick:
 
 @dataclass(frozen=True)
 class MarginMoveTick:
-    """A tick ended by its margin step: a move was sent, or its outcome is
+    """A tick ended by its margin stage: a move was sent, or its outcome is
     unknown. Either way the vault's Core action can be pending, so the legs
     and the refresh would only fail; the next ticks skip until it settles."""
 
@@ -389,7 +389,7 @@ class MarginMoveTick:
     def __post_init__(self) -> None:
         if not self.margin.may_be_pending:
             raise ValueError(
-                "MarginMoveTick with a margin step that cannot be pending: "
+                "MarginMoveTick with a margin stage that cannot be pending: "
                 "the tick goes on to the legs, as a FullTick"
             )
 
@@ -487,7 +487,7 @@ def tick_reads(
     )
 
 
-# Where the margin step moves USDC: "to_core" from the vault on HyperEVM to
+# Where the margin stage moves USDC: "to_core" from the vault on HyperEVM to
 # its Core spot balance, "to_perp" from Core spot to the perp margin; "none"
 # is no move.
 MarginDirection = Literal["to_core", "to_perp", "none"]
@@ -495,7 +495,7 @@ MarginDirection = Literal["to_core", "to_perp", "none"]
 
 @dataclass(frozen=True)
 class MarginStep:
-    """The margin step's one move (`margin_step`)."""
+    """The margin stage's one move (`margin_step`)."""
 
     direction: MarginDirection
     # USDC to move, floored to 6 decimals; 0 exactly when direction is "none".
@@ -528,8 +528,8 @@ def margin_step(
 
     A move under `floor_usd` is never sent: it is the floor the legs trade
     at (`min_trade_usd`), so a move of exactly the floor is sent. Excess
-    margin (a negative shortfall) moves nothing: this step never moves USDC
-    back.
+    margin (a negative shortfall) moves nothing: this function never
+    moves USDC back.
 
     Each move is checked against the floor alone, so a shortfall whose
     refill and move are each under the floor stays: up to two floors,
@@ -539,9 +539,9 @@ def margin_step(
     clears on a deposit or a price move.
 
     A refused refill blocks the move to perp: while `to_core` reaches the
-    floor it is the step returned, refused tick after tick, and the free
-    Core spot USDC never moves on. The step does not fall back to `to_perp`
-    while the refill is refused, for three reasons:
+    floor it is the move returned, refused tick after tick, and the free
+    Core spot USDC never moves on. This function does not fall back to
+    `to_perp` while the refill is refused, for three reasons:
 
     - Core spot rarely holds free USDC: the refill leaves none parked.
     - The tick holds spot increases back while a move is refused, which
@@ -660,7 +660,7 @@ def _margin_fields(report: MarginStepReport) -> dict[str, object]:
     }
 
 
-# The fields of what a tick does after its margin step (the legs, the
+# The fields of what a tick does after its margin stage (the legs, the
 # refresh): from the step reports in a `FullTick`, all None in a
 # `MarginMoveTick`, where nothing ran after it. A test holds the two kinds'
 # key sets equal.
@@ -694,9 +694,9 @@ def tick_fields(
 ) -> dict[str, object]:
     """The fields of the one event a tick logs: what an operator reads.
 
-    Three groups: what the tick read, its margin step, and what it did after
-    the margin step (the legs, the refresh). A `FullTick` ran to the end
-    and fills all three; a `MarginMoveTick` stopped at its margin step and
+    Three groups: what the tick read, its margin stage, and what it did after
+    the margin stage (the legs, the refresh). A `FullTick` ran to the end
+    and fills all three; a `MarginMoveTick` stopped at its margin stage and
     logs the third group's keys as None, so every tick event that ran past
     stage 1 has the same keys."""
     after_margin = (
@@ -717,7 +717,7 @@ def margin_step_fields(
     usdc_decimals: int,
 ) -> dict[str, object]:
     """`tick_fields`' three groups from their parts; `after_margin` None:
-    nothing ran after the margin step, and its keys are logged as None. The
+    nothing ran after the margin stage, and its keys are logged as None. The
     tick's stop on an unfunded account logs these too, so its event has the
     `tick` event's keys."""
     return {
@@ -780,7 +780,7 @@ def _target_fields(targets: CapitalTargets) -> dict[str, object]:
     """The margin rule's `D` and `M`, under the tick event's names. `S` is
     logged apart, as `spot_target_ubtc`: in the tick from the spot leg's
     step report (the target after the hold-back; None in a tick ended by
-    its margin step), in `status_fields` from the reads' `targets`."""
+    its margin stage), in `status_fields` from the reads' `targets`."""
     return {
         "deployable_usd": usd_to_str(targets.deployable_usd),
         "margin_target_usd": usd_to_str(targets.margin_target_usd),
@@ -1035,7 +1035,7 @@ class AlphaBot:
         # nothing on HyperEVM reports it: stop here instead. The check runs
         # every tick, so it also catches an account drained mid-run. The
         # raise ends the tick before `do_fusion` logs it, so the reads and
-        # the margin step (a refused move's error) are logged here.
+        # the margin stage (a refused move's error) are logged here.
         if not is_funded(reads.margin_usd):
             self.logger.error(
                 "tick stopped: unfunded Core account",
@@ -1182,7 +1182,7 @@ class AlphaBot:
         do not raise -- they arrive as `error` on the report and are logged in
         the event below -- except on an unfunded Core account: there `tick`
         logs `tick stopped: unfunded Core account` and raises. A tick ended by
-        its margin step logs the same `tick` event, its leg and refresh fields
+        its margin stage logs the same `tick` event, its leg and refresh fields
         None. A skipped tick logs an event of its own, so a filter on `tick`
         sees only ticks that ran."""
         report = self.tick()

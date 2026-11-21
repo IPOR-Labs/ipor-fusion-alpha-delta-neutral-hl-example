@@ -9,7 +9,7 @@ so which market and account are read is checked on the calldata instead.
 Orders go through the sandbox vault and the real order fuse. CoreWriter is
 real code on the fork, so a sent order is checked on the action it logs.
 
-The closing tests run strategy ticks (the hedge, the refresh, the margin step)
+The closing tests run strategy ticks (the hedge, the refresh, the margin stage)
 over the real spot leg and this venue.
 """
 
@@ -1317,7 +1317,7 @@ def _order_int(value: Decimal) -> int:
 # A short larger than one step buys: the hedge ahead of the spot leg.
 SHORT_AHEAD_BTC = Decimal("0.001")
 # A perp account value at the margin target `M` or above, which leaves the
-# margin step nothing to move. A value at or above
+# margin stage nothing to move. A value at or above
 # (idle + UBTC + Core spot USDC) / MARGIN_LEVERAGE is at or above `M`; the
 # vault holds no UBTC before the tick, and the test asserts the rest.
 TICK_PERP_ACCOUNT_VALUE_USDC = 25_000 * 10**hyperevm.USDC_DECIMALS
@@ -1532,7 +1532,7 @@ def test_a_tick_with_no_perp_order_refreshes_market_55(
     assert market_value.call(alpha_ctx) == CORE_SPOT_USDC + TICK_PERP_ACCOUNT_VALUE_USDC
 
 
-# the tick's margin step
+# the tick's margin stage
 
 
 def _margin_shortfall(idle_usdc: int, perp_account_value_usdc: int) -> Fraction:
@@ -1545,7 +1545,7 @@ def _margin_shortfall(idle_usdc: int, perp_account_value_usdc: int) -> Fraction:
 
 
 def _assert_premises_of_a_margin_tick(alpha_ctx: Web3Context, sandbox: Sandbox) -> int:
-    """The premises both margin-step tests share; returns the vault's idle
+    """The premises both margin-stage tests share; returns the vault's idle
     USDC."""
     stored = sandbox.vault.total_assets_in_market(HYPERCORE_MARKET)
     assert stored.call(alpha_ctx) == 0, (
@@ -1650,8 +1650,8 @@ def test_the_tick_moves_usdc_to_core_and_the_next_tick_skips(
 
 
 # The shortfall the next test sets up: between PERP_MIN_TRADE_USD ($10, the
-# margin step's floor) and the Core spot USDC, so Core spot covers it and the
-# step moves it to perp.
+# margin stage's floor) and the Core spot USDC, so Core spot covers it and the
+# stage moves it to perp.
 PERP_MOVE_SHORTFALL_USD = 60
 
 
@@ -1662,7 +1662,8 @@ def test_the_tick_moves_core_spot_usdc_to_perp(
     spot_leg: SpotLeg,
     trading_stubs: AnvilForkContainer,
 ):
-    """Core spot USDC covers the shortfall, so the step moves it to perp."""
+    """Core spot USDC covers the shortfall, so the margin stage moves it to
+    perp."""
     idle = _assert_premises_of_a_margin_tick(alpha_ctx, funded_sandbox)
     # The perp account value that leaves the shortfall s: with L =
     # MARGIN_LEVERAGE, M - value = s and M = (idle + Core spot + value) /

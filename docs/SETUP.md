@@ -410,7 +410,7 @@ is its own Hyper Core account. For anyone choosing `V` or changing
     between two refreshes. Each tick refreshes market 55
     (`SCHEDULE_INTERVAL_SECONDS`, 60 s by default). BTC's largest 1-hour
     range in 208 days was 6.64 %.
-  - NAV-jump floor, and a small vault: the margin step leaves up to two
+  - NAV-jump floor, and a small vault: the margin stage leaves up to two
     `PERP_MIN_TRADE_USD` ($10) of the margin unfilled (`margin_step`), so
     the stored value can sit $20 under `M`. The trip move is then
     `max(V / 100, 50 % × (M - $20)) / S`: 2.5 % for `V` = `D` = $160,
@@ -606,9 +606,9 @@ Start the alpha bot; what startup checks; what a tick does and logs.
      funding move it, and so does a change in the hold of a Core spot
      order (none with this bot). Also the unhedged delta: the UBTC's value
      minus the short's (`spot_ahead_usd`);
-  6. margin step: at most one move of USDC towards `M`, along HyperEVM ->
-     Core spot -> perp margin. It runs before the spot leg, because an
-     order that grows the short needs the margin first.
+  6. margin stage: at most one move of USDC towards `M`, along
+     HyperEVM -> Core spot -> perp margin. It runs before the spot leg,
+     because an order that grows the short needs the margin first.
      - With a shortfall (`M` minus `margin_usd`), it first refills Core
        spot from idle USDC, as far as idle goes (`to_core`, the deposit
        fuse). On a later tick it moves Core spot's free USDC to perp
@@ -729,18 +729,18 @@ Start the alpha bot; what startup checks; what a tick does and logs.
 | `core_usdc` | the vault's USDC on Core spot, exact to Core's wei decimals for USDC (`weiDecimals`, 8): deposited, not yet margin. |
 | `core_usdc_free` | the part of `core_usdc` a move to perp margin can take, exact as `core_usdc`: Core holds the rest (`hold`) for open spot orders. Below `core_usdc` only while the vault has such orders. |
 | `deployable_usd` | `D` of stage 5: the capital the targets split. Jumps: a deposit or a withdrawal, or a change in the hold of a Core spot order (none with this bot); drifts: the BTC price, the hedge's PnL and funding. Negative only with the Core account below zero, which the tick funds or stops at (stage 6). |
-| `margin_target_usd` | `M` of stage 5. `margin_usd` stays below it by less than 2 floors of `min_trade_usd` (2 floors plus `SPOT_MIN_TRADE_USD` when idle USDC is short too; stage 6). Further below, tick after tick: the margin step is not moving (see `margin_error`). |
+| `margin_target_usd` | `M` of stage 5. `margin_usd` stays below it by less than 2 floors of `min_trade_usd` (2 floors plus `SPOT_MIN_TRADE_USD` when idle USDC is short too; stage 6). Further below, tick after tick: the margin stage is not moving (see `margin_error`). |
 | `spot_tx_hash` | the swap's transaction, `0x`-prefixed. |
 | `spot_gas_used` | gas used by that transaction; `null` with no swap. Must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
-| `margin_direction` | the margin step's move (stage 6): `to_core`, `to_perp`, or `none` (no move needed, or each part under the floor). |
+| `margin_direction` | the margin move (stage 6): `to_core`, `to_perp`, or `none` (no move needed, or each part under the floor). |
 | `margin_step_usd` | the move, exact to 6 decimals; `null` for `none`. |
 | `margin_sent_usd` | what left the source, exact; `null` when nothing was sent. Below `margin_step_usd`: a `to_core` that found less USDC in the vault than the tick read (a redeem in between). |
-| `margin_error` | set: the move failed; the legs ran with spot increases held back (`spot_held_by`), and the next tick tries again. Repeated: a real problem. A `to_core` refused every tick also keeps Core spot USDC off the margin: the margin step tries the refill first and moves nothing to perp meanwhile; check the deposit path to Core. A `to_perp` above the market's margin transfer cap (`MaxUsdClassTransferUsd6`, `V`) is refused every tick, and spot increases stay held back meanwhile: the margin step does not split a move, and it needs one above `V` only when `D` exceeds 6 x `V`. |
+| `margin_error` | set: the move failed; the legs ran with spot increases held back (`spot_held_by`), and the next tick tries again. Repeated: a real problem. A `to_core` refused every tick also keeps Core spot USDC off the margin: the margin stage tries the refill first and moves nothing to perp meanwhile; check the deposit path to Core. A `to_perp` above the market's margin transfer cap (`MaxUsdClassTransferUsd6`, `V`) is refused every tick, and spot increases stay held back meanwhile: the margin stage does not split a move, and it needs one above `V` only when `D` exceeds 6 x `V`. |
 | `margin_uncertain` | `true`: the outcome of the failed move is unknown; it may have applied, so the tick stopped. `null` without `margin_error`. |
 | `margin_tx_hash` | the move's transaction (the vault's `execute`), `0x`-prefixed; `null` with no move, or when sending it raised. A move that mined but sent nothing shows its hash only in `margin_error`. |
 | `margin_gas_used` | gas used by that transaction; `null` with none. Must fit a small block ([Small and big blocks](#small-and-big-blocks)). |
 
-A tick ended by its margin step (a sent or uncertain move) logs the
+A tick ended by its margin stage (a sent or uncertain move) logs the
 same `tick` event: the read fields and the `margin_*` fields are set,
 every leg and refresh field (`spot_*` but `spot_ubtc`, `perp_*` but
 `perp_short_btc`, `refresh_*`, `spot_held_by`) is `null`. The next ticks log

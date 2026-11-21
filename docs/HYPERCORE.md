@@ -1,7 +1,7 @@
 # Delta-neutral alpha bot: Hyper Core facts
 
 Facts about Hyper Core that the code relies on or an extension needs,
-measured on mainnet. For anyone changing the perp leg, the margin step or
+measured on mainnet. For anyone changing the perp leg, the margin stage or
 the vault's guards ([DEVELOPMENT.md](DEVELOPMENT.md)), extending them
 ([EXTENDING.md](EXTENDING.md)), or weighing the strategy's risks.
 
