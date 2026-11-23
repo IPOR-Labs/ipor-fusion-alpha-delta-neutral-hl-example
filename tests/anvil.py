@@ -21,9 +21,13 @@ from web3.types import RPCEndpoint
 
 logger = logging.getLogger(__name__)
 
-# The pinned IPOR foundry image (2024-12) predates anvil's eth_simulateV1
-# support (foundry PR #10227), which VaultSimulator needs — use current.
-ANVIL_IMAGE = "ghcr.io/foundry-rs/foundry:stable"
+# Foundry 1.5.1, the `stable` tag as of 2025-12-22, pinned by digest so the
+# suite runs against the same anvil until someone moves the pin. VaultSimulator
+# needs eth_simulateV1, which anvil supports since foundry PR #10227.
+ANVIL_IMAGE = (
+    "ghcr.io/foundry-rs/foundry"
+    "@sha256:043752653d5be351c71709091b3db97c4421c907eb40ea294195e7f532aadf46"
+)
 ANVIL_HTTP_PORT = 8545
 # Where anvil keeps its fork cache when run as root in the foundry image.
 ANVIL_CACHE_MOUNT = "/root/.foundry/cache"
