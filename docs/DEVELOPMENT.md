@@ -53,6 +53,10 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   FORK_PROVIDER_URL=https://rpc.hyperliquid.xyz/evm uv run pytest
   ```
 
+  That public endpoint is rate-limited, and a run with a cold fork cache
+  can fail with `-32005: rate limited`. Rerun with `FORK_CACHE_DIR` set
+  (below): anvil keeps what it already fetched, so each rerun fetches
+  less. Or fork a private endpoint.
 - Without Docker or `FORK_PROVIDER_URL`: `uv run pytest -m 'not fork'` runs
   only the tests that need no fork. `tests/conftest.py` marks every test that
   uses the fork (fixture `anvil`) as `fork`.
