@@ -256,7 +256,7 @@ class SpotLeg:
         return self._executor
 
     def _deadline(self) -> int:
-        timestamp = self._ctx.web3.eth.get_block("latest").get("timestamp")
+        timestamp = self._ctx.get_block("latest").get("timestamp")
         if timestamp is None:
             raise RuntimeError("node returned a block without a timestamp")
         return int(timestamp) + DEADLINE_BUFFER_SECONDS
