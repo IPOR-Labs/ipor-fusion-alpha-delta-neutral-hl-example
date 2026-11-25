@@ -66,7 +66,9 @@ The HyperEVM fork, Docker, `FORK_PROVIDER_URL`. Before every commit.
   then `configure_vault`: roles, fuses, substrates, dependency graph,
   Hyper Core pre-hooks, price sources), the same code `vault-admin
   provision` runs on mainnet. Its Hyper Core guards are `SANDBOX_GUARDS`
-  (`tests/conftest.py`): `V` is the deposit, the order cap is sized for
+  (`tests/conftest.py`). `V` is `SANDBOX_EXPECTED_TVL_USD6` ($100,000),
+  above the deposit, `DEPOSIT_USDC` ($20,000), so that the stubbed Core
+  positions fit under the perp position cap. The order cap is sized for
   `DEFAULT_MAX_STEP_USD`. The tests check the gas of each of its
   transactions against mainnet's block limits: only the clone may need a
   big block.
