@@ -12,7 +12,7 @@ from ipor_fusion import parse_checksum_address, parse_fuse_address
 from ipor_fusion.hypercore import HyperCoreAsset
 from web3 import Web3
 
-# IPOR Fusion deployment (team registry, verified on-chain)
+# IPOR Fusion deployment (verified on-chain)
 FUSION_FACTORY = Web3.to_checksum_address("0x6bBc827F34b4e862d15215ABd4AC0E3886181665")
 SWAPPER_FUSE = parse_fuse_address("0xf7B343351bDD33E9Ec09f7ad4051887281779c69")
 SWAPPER_BALANCE_FUSE = parse_fuse_address("0x139dc435B3023Afb75FB1ffD1064481e68Ccba19")
