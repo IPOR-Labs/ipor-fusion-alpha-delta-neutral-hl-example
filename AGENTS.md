@@ -23,10 +23,17 @@ uv run ruff format ./ ; uv run ruff check ./
 
 ## Implementation policy
 
-- **All EVM interaction goes through the `ipor_fusion` SDK**
-  ([IPOR-Labs/ipor-fusion.py](https://github.com/IPOR-Labs/ipor-fusion.py))
-  – no raw web3 in this repo.
-- **Missing SDK surface is added to the SDK**, never as one-off code here.
+- **Contract calls and transactions go through the `ipor_fusion` SDK**
+  ([IPOR-Labs/ipor-fusion.py](https://github.com/IPOR-Labs/ipor-fusion.py)).
+  Plain node reads the SDK does not offer use `ctx.web3`, e.g. native
+  balance, gas price, nonce and HyperEVM's `eth_usingBigBlocks`.
+  `config.node_identity` builds its own `Web3` for the startup checks,
+  before any context exists. A release newer than the one `pyproject.toml`
+  pins may cover these reads: check its changelog and prefer it where it
+  does. Tests may use web3 directly for anvil cheat codes, funding and
+  receipts.
+- **Missing SDK surface for contract calls and transactions is added to the
+  SDK**, never as one-off code here.
 - **Hyper Core is not "on-chain" in that sense.** Core has no contracts.
   The alpha bot reaches it from HyperEVM: reads through precompiles, orders
   queued through CoreWriter by the vault's fuses, both via `ipor_fusion`.
@@ -42,8 +49,9 @@ uv run ruff format ./ ; uv run ruff check ./
   to the wrong address, and the exchange reports "account does not exist",
   never "bad domain".
 
-  So: EVM, and Core from EVM → `ipor_fusion`; Core's own API →
-  `hyperliquid-python-sdk`. Two SDKs, neither reimplemented.
+  So: EVM contracts and transactions, and Core from EVM → `ipor_fusion`;
+  Core's own API → `hyperliquid-python-sdk`. Two SDKs, neither
+  reimplemented.
 
 ## Terminology
 
