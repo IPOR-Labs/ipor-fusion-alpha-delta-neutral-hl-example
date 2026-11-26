@@ -20,6 +20,11 @@ dependencies = [
 alpha-bot = "delta_neutral_alpha.main:main"
 vault-admin = "delta_neutral_alpha.vault_admin:run"
 
+[project.urls]
+Repository = "https://github.com/IPOR-Labs/ipor-fusion-alpha-delta-neutral"
+Issues = "https://github.com/IPOR-Labs/ipor-fusion-alpha-delta-neutral/issues"
+"Fusion SDK" = "https://github.com/IPOR-Labs/ipor-fusion.py"
+
 [build-system]
 requires = ["uv_build>=0.13.4,<0.14"]
 build-backend = "uv_build"
