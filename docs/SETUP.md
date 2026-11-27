@@ -369,6 +369,15 @@ is its own Hyper Core account. For anyone choosing `V` or changing
     any of the six, with the same error. An older vault accepts it.
   - `verify` checks the hook on each of the eight functions, and the
     vault's role and its delay.
+- IPOR's Fuse Whitelist: the on-chain registry of the fuses IPOR has
+  reviewed, each with its state (active, deprecated or removed;
+  [Fuse Versioning](https://ipor.io/docs/build-on-fusion/developer-guide/fuse-versioning)).
+  The IPOR app reads it.
+  - On HyperEVM: `0x2b7514E5Da526FF8CA9bC5A612D38c3250aAD147`
+    (`IporFusionFuseWhitelistProxy` in IPOR's `ipor-abi` repository).
+  - To read the market-55 fuses and their states with the SDK:
+    `ipor_fusion.fuse_whitelist_for_chain` for the contract, then
+    `ipor_fusion.read_market_fuses` with market 55.
 - Substrates: Core USDC (token 0, priced as `hyperevm.USDC`), the BTC perp
   (`hyperevm.BTC_PERP_ASSET`, 0), and the guards below, sized from `V` and
   `MAX_STEP_USD`. Those marked "(default)" are not granted and keep their
@@ -1099,7 +1108,8 @@ and pitfall below has been tried on HyperEVM mainnet.
 - `PlasmaVault.add_fuses` with the `HyperCoreSendFuse`
   `0x0C7b6788716eD1563De79743C2b7690D82f7C999`:
   - It belongs to the same market-55 set as the fuses `provision` adds.
-  - IPOR's Fuse Whitelist lists that set as deprecated, and a replacement
+  - [IPOR's Fuse Whitelist](#the-hyper-core-market) lists that set as
+    deprecated, and a replacement
     set as active.
   - Do not add the replacement's send fuse. Each set's fuses and
     pre-hooks keep the vault's pending-action state together, so a vault

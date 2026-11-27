@@ -514,7 +514,8 @@ important (the scale at the top) and a rough size. Most have an entry in
 ### Moving to the replacement market-55 set
 
 - What: provision and drive the vault with the market-55 deployment that
-  IPOR's Fuse Whitelist lists as active, in place of the deprecated one
+  [IPOR's Fuse Whitelist](SETUP.md#the-hyper-core-market) lists as
+  active, in place of the deprecated one
   the code uses.
 - What blocks it: the SDK. `CoreVenueVault` reads the vault's pending
   Core action through the SDK's `HyperCorePendingReader`, at the address

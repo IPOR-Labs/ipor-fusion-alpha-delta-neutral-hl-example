@@ -70,8 +70,9 @@ section lists what the code does not do and the risks no code removes.
   can be wrong ([Account modes](docs/HYPERCORE.md#account-modes);
   [a startup check](docs/EXTENDING.md#liquidation-monitoring)).
 - **The Hyper Core fuses are deprecated.** `provision` adds the market-55
-  fuses and pre-hooks that IPOR's Fuse Whitelist lists as deprecated; the
-  alpha bot and `vault-admin` use them. The IPOR app warns
+  fuses and pre-hooks that
+  [IPOR's Fuse Whitelist](docs/SETUP.md#the-hyper-core-market) lists as deprecated;
+  the alpha bot and `vault-admin` use them. The IPOR app warns
   the vault's Atomist about deprecated fuses. A vault cannot mix them with
   the replacement set
   ([Add the route from Core back to HyperEVM](docs/SETUP.md#3-add-the-route-from-core-back-to-hyperevm);
