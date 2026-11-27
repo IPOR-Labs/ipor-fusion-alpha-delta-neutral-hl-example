@@ -519,17 +519,17 @@ example; the importance uses the scale at the top.
 
 ### Checking `CoreVenue` conformance automatically
 
-- What: run `uv run pyright` in CI, or compare each `CoreVenue` method's
-  signature with the implementation's in a test (`inspect.signature`).
+- What: compare each `CoreVenue` method's signature with the
+  implementation's in a test (`inspect.signature`).
 - Why: pyright is the only check that `CoreVenueVault` and the test
   stubs take the protocol's arguments. The tests' `isinstance` against
   the `runtime_checkable` protocol checks method names only. Pyright runs
-  when someone runs it ([DEVELOPMENT, Checks](DEVELOPMENT.md#checks)).
+  in CI ([DEVELOPMENT, Checks](DEVELOPMENT.md#checks)), but not under a
+  local `pytest`.
 - Also: `_leg` in `tests/test_perp_leg.py` passes the stub under
   `# type: ignore[arg-type]`, which hides a stub that drifted from the
-  protocol as well.
-- Importance: nice to have. Rough size: 10-30 lines for a CI job, 30-60
-  for a test.
+  protocol from pyright as well.
+- Importance: nice to have. Rough size: 30-60 lines.
 
 ### One alpha bot per vault
 

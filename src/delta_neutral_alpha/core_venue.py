@@ -133,8 +133,8 @@ class CoreVenue(Protocol):
     `runtime_checkable` so a test stub can be checked with `isinstance` in the
     offline suite. That check is names-only -- it passes an object whose methods
     take the wrong arguments -- so pyright remains the real conformance check;
-    the runtime one exists because it runs under `pytest`, which gates a release,
-    while the type check runs when someone remembers."""
+    the runtime one exists because it also runs under a local `pytest`, while
+    pyright runs in CI and when someone runs it."""
 
     # reads. `address` may be any Core account -- reads are public; the leg
     # passes the holder EOA. The writes below act on the venue's own signing

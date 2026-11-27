@@ -55,7 +55,7 @@ def test_stub_satisfies_the_protocol() -> None:
     # Two checks of one thing, and neither is redundant. The annotation is
     # pyright's: it catches a changed *signature*, which is the quiet drift.
     # The isinstance is names-only and so strictly weaker -- but it runs under
-    # pytest, while pyright runs when someone remembers.
+    # every pytest, while pyright runs in CI and when someone runs it.
     venue: CoreVenue = StubVenue()
     assert isinstance(venue, CoreVenue)
 

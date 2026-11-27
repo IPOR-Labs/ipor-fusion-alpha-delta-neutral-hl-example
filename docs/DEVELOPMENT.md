@@ -39,6 +39,10 @@ Formatter, linter, type checker. Before every commit.
 
 - `uv run ruff format ./ ; uv run ruff check ./`
 - `uv run pyright`
+- GitHub Actions runs these and the offline tests (`pytest -m 'not fork'`,
+  see "Running the tests") on every pull request and every push to
+  `main`: `.github/workflows/checks.yml`. The fork suite runs only
+  locally, as it needs Docker and an RPC endpoint.
 
 ## Running the tests
 
