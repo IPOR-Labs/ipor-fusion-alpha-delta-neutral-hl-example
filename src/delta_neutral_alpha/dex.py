@@ -66,6 +66,10 @@ def exact_input_calldata(
 
 
 class _UniversalTokenSwapperFuseView(ContractWrapper):
+    """The one contract read outside the SDK (AGENTS.md, "Implementation
+    policy"): the pinned `ipor_fusion` has no getter for the fuse's
+    `EXECUTOR()`. Once a release has one, use it instead."""
+
     def executor(self) -> Call[ChecksumAddress]:
         # public immutable EXECUTOR, set in the fuse's constructor -- one per
         # fuse deployment, shared by every vault using it.

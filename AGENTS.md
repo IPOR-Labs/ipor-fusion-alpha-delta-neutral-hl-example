@@ -33,7 +33,10 @@ uv run ruff format ./ ; uv run ruff check ./
   does. Tests may use web3 directly for anvil cheat codes, funding and
   receipts.
 - **Missing SDK surface for contract calls and transactions is added to the
-  SDK**, never as one-off code here.
+  SDK**, never as one-off code here. One exception: `dex.read_executor`
+  reads the swapper fuse's `EXECUTOR()` through a local `ContractWrapper`,
+  because the SDK release `pyproject.toml` pins has no getter for it. Once
+  a release has one, raise the pin, use the getter and delete the wrapper.
 - **Hyper Core is not "on-chain" in that sense.** Core has no contracts.
   The alpha bot reaches it from HyperEVM: reads through precompiles, orders
   queued through CoreWriter by the vault's fuses, both via `ipor_fusion`.
