@@ -1096,12 +1096,16 @@ and pitfall below has been tried on HyperEVM mainnet.
 
 `provision` grants no way back from Core. Add it, in two calls:
 
-- `PlasmaVault.add_fuses` with the `HyperCoreSendFuse` IPOR's Fuse
-  Whitelist lists as active for market 55 on HyperEVM
-  (`0x0C7b6788716eD1563De79743C2b7690D82f7C999`; check that the
-  whitelist still lists it as active before you use it). A redeployed
-  copy is not whitelisted, and the IPOR app shows what it holds as
-  unknown.
+- `PlasmaVault.add_fuses` with the `HyperCoreSendFuse`
+  `0x0C7b6788716eD1563De79743C2b7690D82f7C999`:
+  - It belongs to the same market-55 set as the fuses `provision` adds.
+  - IPOR's Fuse Whitelist lists that set as deprecated, and a replacement
+    set as active.
+  - Do not add the replacement's send fuse. Each set's fuses and
+    pre-hooks keep the vault's pending-action state together, so a vault
+    uses one set only.
+  - A redeployed copy of a send fuse is not whitelisted, and the IPOR
+    app shows what it holds as unknown.
 - `PlasmaVault.grant_market_substrates` for market 55. The grant replaces
   the whole list, so pass the substrates the market has now
   (`PlasmaVault.get_market_substrates`) plus three:

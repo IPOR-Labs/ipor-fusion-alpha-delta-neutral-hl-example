@@ -17,9 +17,12 @@ SWAPPER_FUSE = parse_fuse_address("0xf7B343351bDD33E9Ec09f7ad4051887281779c69")
 SWAPPER_BALANCE_FUSE = parse_fuse_address("0x139dc435B3023Afb75FB1ffD1064481e68Ccba19")
 ERC20_BALANCE_FUSE = parse_fuse_address("0x57d317872297deC31B95d52EB1a889f0Bfe85c2F")
 
-# Hyper Core market (55): the official deployment in ipor-abi, bytecode checked
-# against the contracts' source 2026-10-23. Not the send and builder-fee fuses:
-# the strategy neither sends from Core nor pays a builder.
+# Hyper Core market (55): IPOR's deployment of 2026-10-22, bytecode checked
+# against the contracts' source 2026-10-23. IPOR's Fuse Whitelist lists it as
+# deprecated since 2026-11-20 (README, "Status and known limits").
+#
+# The strategy neither sends from Core nor pays a builder, so it leaves out
+# the send and builder-fee fuses.
 HYPERCORE_BALANCE_FUSE = parse_fuse_address(
     "0xbEd25202529DCD2a05f7D8944B10779b6dbc6Fa6"
 )

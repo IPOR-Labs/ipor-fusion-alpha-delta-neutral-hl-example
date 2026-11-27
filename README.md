@@ -69,6 +69,13 @@ section lists what the code does not do and the risks no code removes.
   mode, the margin moves and the vault's valuation of its Core account
   can be wrong ([Account modes](docs/HYPERCORE.md#account-modes);
   [a startup check](docs/EXTENDING.md#liquidation-monitoring)).
+- **The Hyper Core fuses are deprecated.** `provision` adds the market-55
+  fuses and pre-hooks that IPOR's Fuse Whitelist lists as deprecated; the
+  alpha bot and `vault-admin` use them. The IPOR app warns
+  the vault's Atomist about deprecated fuses. A vault cannot mix them with
+  the replacement set
+  ([Add the route from Core back to HyperEVM](docs/SETUP.md#3-add-the-route-from-core-back-to-hyperevm);
+  [moving to the replacement](docs/EXTENDING.md#moving-to-the-replacement-market-55-set)).
 - **Only Hyperliquid's own HyperEVM node is accepted.** The alpha bot and
   `vault-admin` take a node whose client version does not start with
   "hyperliquid evm" for a fork, and refuse it. Some RPC providers run

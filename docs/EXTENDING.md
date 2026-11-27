@@ -34,7 +34,7 @@ read [SETUP.md](SETUP.md).
 - [Smaller extensions](#smaller-extensions) – one entry per smaller
   limit: order outcomes, transfer outcomes, liquidation recovery, swap
   minimums, gas, RPC errors, the guards, `vault-admin`, provisioning,
-  batched reads.
+  batched reads, the replacement market-55 set.
 - [Further ideas](#further-ideas) – smaller changes that need a decision
   first: type checks, one alpha bot per vault, stall reports, keys from
   a file, the trade floors, the hedge's residual.
@@ -510,6 +510,33 @@ important (the scale at the top) and a rough size. Most have an entry in
 - Keep `_decoded`'s rule: a failed sub-call raises, and is never re-read
   alone. Check that the pending-state read works as a sub-call.
 - Importance: nice to have. Rough size: 80-150 lines.
+
+### Moving to the replacement market-55 set
+
+- What: provision and drive the vault with the market-55 deployment that
+  IPOR's Fuse Whitelist lists as active, in place of the deprecated one
+  the code uses.
+- What blocks it: the SDK. `CoreVenueVault` reads the vault's pending
+  Core action through the SDK's `HyperCorePendingReader`, at the address
+  in `HYPERCORE_PENDING_READERS`. The SDK pins the deprecated set's
+  reader, and decodes only its `pendingState()`, 23 ABI words. The
+  replacement's reader returns 29: its pending action has six more fields,
+  for the rewards. Check the SDK's changelog for a release that pins and
+  decodes it.
+- The set moves whole. A set's fuses and its pre-hooks keep the vault's
+  pending-action state together, so a vault never mixes two sets. Once
+  an SDK release supports the replacement:
+  - replace the `HYPERCORE_*_FUSE` and `HYPERCORE_*_PRE_HOOK` constants in
+    `hyperevm.py` with the replacement's addresses. IPOR's `ipor-abi`
+    repository lists them; the Fuse Whitelist says which are active;
+  - raise the SDK minimum in `pyproject.toml` to that release;
+  - provision a fresh vault: an existing one keeps the fuses and
+    pre-hooks it was given;
+  - run the fork suite, which provisions its sandbox vault from those
+    constants.
+- Importance: required before production. Rough size: 20-50 lines here,
+  plus the SDK's part
+  ([Working against an unreleased SDK](#working-against-an-unreleased-sdk)).
 
 ## Further ideas
 
