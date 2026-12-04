@@ -12,6 +12,9 @@ no limit below is planned to be lifted. The alpha bot has run on HyperEVM
 mainnet, from a freshly provisioned vault to a hedged position. This
 section lists what the code does not do and the risks no code removes.
 
+Provided as is, without warranty of any kind (see [LICENSE](LICENSE)). If you
+run it with real funds, you run it at your own risk.
+
 ### Limits of the current code
 
 - **Margin only goes up.** Margin above its target stays on Hyper Core,
