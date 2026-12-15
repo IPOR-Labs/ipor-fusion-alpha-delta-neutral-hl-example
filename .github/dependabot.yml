@@ -1,0 +1,16 @@
+# The CI actions only. The alpha bot's own dependencies (uv.lock) are left
+# alone on purpose: development has stopped, so they get no updates (README).
+# A release must be a week old before Dependabot proposes it, as in the other
+# IPOR repositories.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      # One PR for all action bumps.
+      github-actions:
+        patterns: ["*"]

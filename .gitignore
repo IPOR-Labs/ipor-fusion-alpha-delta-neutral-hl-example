@@ -1,6 +1,36 @@
+### Confidential ###
 .env
-.venv
-__pycache__
+.env.*
+!.env.example
+*.pem
+*.key
+
+### Python ###
+.venv/
+__pycache__/
+*.py[cod]
+dist/
+.pytest_cache/
+.ruff_cache/
+
+### IntelliJ IDEA ###
+.idea/
+*.iws
+*.iml
+*.ipr
+
+### VS Code ###
+.vscode/
+
+### macOS ###
+.DS_Store
+
+### Claude Code ###
+.claude/settings.local.json
+
+### Run output ###
+*.log
+
 # Editor backups, autosaves and locks (Emacs, Vim)
 *~
 \#*#
