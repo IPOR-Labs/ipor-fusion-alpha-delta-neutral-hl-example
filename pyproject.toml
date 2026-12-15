@@ -21,8 +21,8 @@ alpha-bot = "delta_neutral_alpha.main:main"
 vault-admin = "delta_neutral_alpha.vault_admin:run"
 
 [project.urls]
-Repository = "https://github.com/IPOR-Labs/ipor-fusion-alpha-delta-neutral"
-Issues = "https://github.com/IPOR-Labs/ipor-fusion-alpha-delta-neutral/issues"
+Repository = "https://github.com/IPOR-Labs/ipor-fusion-alpha-delta-neutral-hl-example"
+Issues = "https://github.com/IPOR-Labs/ipor-fusion-alpha-delta-neutral-hl-example/issues"
 "Fusion SDK" = "https://github.com/IPOR-Labs/ipor-fusion.py"
 
 [build-system]
